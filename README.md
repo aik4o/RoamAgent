@@ -141,4 +141,4 @@ cd apps/android && flutter analyze && flutter test
 
 See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for all integrated open-source libraries and models (`faster-whisper`, `OpenAI Whisper`, `sherpa-onnx`, `SenseVoice`, `pypinyin`, `Rust/Axum/Tokio`, `Flutter`).
 
-Licensed under the [MIT License](LICENSE).
+Licensed under the [GNU General Public License v3.0 (GPL-3.0)](LICENSE).
