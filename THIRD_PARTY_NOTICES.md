@@ -9,7 +9,7 @@ This project incorporates or integrates with the following open-source projects 
   - Purpose: Ultra-low-latency local ONNX runtime used for real-time live streaming preview while speaking.
 - **SenseVoice** (`FunAudioLLM/SenseVoice`, `SenseVoiceSmall` INT8)
   - URL: https://github.com/FunAudioLLM/SenseVoice
-  - License: Apache-2.0 License
+  - License: MIT License (source code) / FunASR Model License Agreement (pretrained model weights; downloaded locally by the user on demand and not redistributed in this repository)
   - Purpose: Multilingual (Chinese, English, Japanese, Korean, Cantonese) real-time speech recognition model for live streaming input preview.
 - **faster-whisper** (`SYSTRAN/faster-whisper`)
   - URL: https://github.com/SYSTRAN/faster-whisper
