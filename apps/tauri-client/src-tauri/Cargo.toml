@@ -1,0 +1,22 @@
+[package]
+name = "agent-bridge-tauri"
+version = "0.1.0"
+edition = "2021"
+description = "Unified Rust + Tauri 2 Desktop & Android Client for AgentBridge"
+
+[lib]
+name = "agent_bridge_tauri_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+bridge-protocol = { path = "../../../crates/bridge-protocol" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tauri = { version = "2", features = [] }
+
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+bridge-hub = { path = "../../../crates/bridge-hub" }
+tokio = { version = "1", features = ["rt-multi-thread", "sync"] }

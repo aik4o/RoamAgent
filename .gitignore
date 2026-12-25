@@ -1,0 +1,31 @@
+# Build & distribution artifacts
+target/
+dist/
+packages/*/dist/
+node_modules/
+*.tsbuildinfo
+*.log
+__pycache__/
+*.pyc
+*.pyo
+
+# Flutter / Android generated & local machine files
+apps/android/build/
+apps/android/.dart_tool/
+apps/android/.idea/
+apps/android/.flutter-plugins
+apps/android/.flutter-plugins-dependencies
+apps/android/.metadata
+apps/android/android/.gradle/
+apps/android/android/.kotlin/
+apps/android/android/local.properties
+apps/android/android/app/debug/
+apps/android/android/app/profile/
+apps/android/android/app/release/
+apps/tauri-client/src-tauri/target/
+
+# Local machine overrides & shortcuts
+.cargo/config.toml
+*.url
+.DS_Store
+Thumbs.db

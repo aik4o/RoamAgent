@@ -1,0 +1,129 @@
+use std::env;
+use std::path::PathBuf;
+
+use bridge_hub::antigravity_adapter::{spawn_antigravity_adapter, AntigravityConfig};
+use bridge_hub::codex_adapter::spawn_codex_adapter;
+use bridge_hub::{start_hub, HubConfig};
+
+struct CliOptions {
+    hub: HubConfig,
+    print_qr: bool,
+    enable_codex: bool,
+    enable_antigravity: bool,
+    antigravity_ls_address: Option<String>,
+    antigravity_csrf_token: Option<String>,
+}
+
+fn default_auth_path() -> Option<PathBuf> {
+    let home = env::var_os("USERPROFILE").or_else(|| env::var_os("HOME"))?;
+    Some(PathBuf::from(home).join(".agent-bridge").join("devices.json"))
+}
+
+fn parse_args() -> CliOptions {
+    let mut cfg = HubConfig {
+        auth_store_path: default_auth_path(),
+        ..HubConfig::default()
+    };
+    let mut print_qr = true;
+    let mut enable_codex = true;
+    let mut enable_antigravity = true;
+    let mut antigravity_ls_address = None;
+    let mut antigravity_csrf_token = None;
+
+    let mut args = env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--host" => {
+                if let Some(v) = args.next() {
+                    cfg.host = v;
+                }
+            }
+            "--port" => {
+                if let Some(v) = args.next() {
+                    if let Ok(p) = v.parse::<u16>() {
+                        cfg.port = p;
+                    }
+                }
+            }
+            "--public-url" => {
+                cfg.public_url = args.next();
+            }
+            "--no-qr" => {
+                print_qr = false;
+            }
+            "--no-codex" => {
+                enable_codex = false;
+            }
+            "--no-antigravity" => {
+                enable_antigravity = false;
+            }
+            "--antigravity-ls-address" => {
+                antigravity_ls_address = args.next();
+            }
+            "--antigravity-csrf-token" => {
+                antigravity_csrf_token = args.next();
+            }
+            _ => {}
+        }
+    }
+    CliOptions {
+        hub: cfg,
+        print_qr,
+        enable_codex,
+        enable_antigravity,
+        antigravity_ls_address,
+        antigravity_csrf_token,
+    }
+}
+
+#[tokio::main]
+async fn main() {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "bridge_hub=info".into()),
+        )
+        .init();
+
+    let opts = parse_args();
+    let hub = match start_hub(opts.hub).await {
+        Ok(h) => h,
+        Err(err) => {
+            eprintln!("Failed to start AgentBridge Rust Hub: {err}");
+            std::process::exit(1);
+        }
+    };
+
+    if opts.enable_codex {
+        spawn_codex_adapter(hub.bus());
+    }
+    if opts.enable_antigravity {
+        if let Some(ag_cfg) = AntigravityConfig::from_env_and_args(
+            opts.antigravity_ls_address,
+            opts.antigravity_csrf_token,
+        ) {
+            spawn_antigravity_adapter(hub.bus(), ag_cfg);
+        }
+    }
+
+    let payload = hub.pairing_payload();
+    let ts_ep = bridge_hub::network::detect_tailscale_endpoint(hub.addr.port());
+    println!();
+    println!("============================================================");
+    println!("  AgentBridge Rust Hub 已启动");
+    println!("  电脑扫码配对页:  http://127.0.0.1:{}/pair", hub.addr.port());
+    println!("  本地适配器总线:  ws://127.0.0.1:{}/ws/v1/adapter", hub.addr.port());
+    match ts_ep {
+        Some(ts) => println!("  Tailscale 外网:  {ts} (已就绪，外网 4G/5G 可直连)"),
+        None => println!("  Tailscale 外网:  未检测到（安装并登录 Tailscale 后自动解锁外网直连）"),
+    }
+    println!("  手机候选地址:    {}", payload.endpoints.join(", "));
+    println!("============================================================");
+    if opts.print_qr {
+        println!("{}", hub.terminal_qr());
+    }
+
+    let _ = tokio::signal::ctrl_c().await;
+    println!("\n正在关闭 AgentBridge Rust Hub...");
+    hub.shutdown().await;
+}

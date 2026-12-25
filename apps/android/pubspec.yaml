@@ -1,0 +1,25 @@
+name: agent_bridge_android
+description: "Unified Remote Agent Control Android Companion (DeepSeek Harness real-time bidirectional sync)"
+publish_to: 'none'
+version: 0.1.0+1
+
+environment:
+  sdk: ^3.10.0
+
+dependencies:
+  flutter:
+    sdk: flutter
+  cupertino_icons: ^1.0.8
+  http: ^1.2.2
+  web_socket_channel: ^3.0.1
+  mobile_scanner: ^6.0.2
+  shared_preferences: ^2.3.3
+  flutter_markdown_plus: ^1.1.0
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0
+
+flutter:
+  uses-material-design: true

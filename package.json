@@ -1,0 +1,13 @@
+{
+  "name": "remote-agent-control",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Unified remote Agent control hub (DeepSeek Harness first, extensible to Antigravity & Codex) + Android companion app",
+  "type": "module",
+  "scripts": {
+    "build": "pnpm --filter @agent-bridge/protocol build && pnpm --filter @agent-bridge/hub-core build && pnpm --filter @agent-bridge/dsh-bridge-plugin build",
+    "test": "pnpm --filter @agent-bridge/dsh-bridge-plugin test",
+    "install:dsh-desktop": "dsh plugin --profile desktop add ./packages/dsh-bridge-plugin",
+    "install:dsh-web": "dsh plugin --profile web add ./packages/dsh-bridge-plugin"
+  }
+}

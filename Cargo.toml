@@ -1,0 +1,14 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/bridge-protocol",
+    "crates/bridge-hub",
+]
+exclude = [
+    "apps/tauri-client/src-tauri",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"

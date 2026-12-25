@@ -1,0 +1,28 @@
+{
+  "name": "@agent-bridge/dsh-bridge-plugin",
+  "version": "0.1.0",
+  "description": "Native DeepSeek Harness Cordis plugin providing real-time bidirectional sync with the AgentBridge Android app",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "node --test dist/__tests__/*.test.js"
+  },
+  "dependencies": {
+    "@agent-bridge/hub-core": "workspace:*",
+    "@agent-bridge/protocol": "workspace:*",
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "@types/ws": "^8.5.13",
+    "typescript": "^5.8.0"
+  }
+}

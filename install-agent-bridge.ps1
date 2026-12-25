@@ -1,0 +1,90 @@
+﻿param(
+  [int]$Port = 19527,
+  [switch]$NoStart
+)
+
+$ErrorActionPreference = 'Stop'
+$root = Split-Path -Parent $MyInvocation.MyCommand.Path
+$distExe = Join-Path $root 'dist\agent-bridge-hub.exe'
+$releaseExe = 'E:\agent-bridge-target\release\agent-bridge-hub.exe'
+$silentVbs = Join-Path $root 'start-hub-silent.vbs'
+
+Write-Host "=== AgentBridge 一键安装与开机自启配置 ===" -ForegroundColor Cyan
+
+# 1. Ensure Rust Hub binary exists
+if (-not (Test-Path $distExe)) {
+  if (Test-Path $releaseExe) {
+    New-Item -ItemType Directory -Force -Path (Join-Path $root 'dist') | Out-Null
+    Copy-Item -Force $releaseExe $distExe
+  } else {
+    Write-Host "未找到 dist\agent-bridge-hub.exe，正在编译..." -ForegroundColor Yellow
+    Push-Location $root
+    cargo build --release --bin agent-bridge-hub
+    Pop-Location
+    New-Item -ItemType Directory -Force -Path (Join-Path $root 'dist') | Out-Null
+    Copy-Item -Force $releaseExe $distExe
+  }
+}
+Write-Host "[1/4] Rust Hub 后台服务就绪: $distExe" -ForegroundColor Green
+
+# 2. Auto-register DeepSeek Harness desktop plugin if ~/.dsh/profiles/desktop exists
+$dshProfileDir = Join-Path $env:USERPROFILE '.dsh\profiles\desktop'
+$dshPatchFile = Join-Path $dshProfileDir 'cordis.patch.yml'
+$pluginEntry = Join-Path $root 'packages\dsh-bridge-plugin\dist\index.js'
+if ((Test-Path $dshProfileDir) -and (Test-Path $pluginEntry)) {
+  $pluginDirNormalized = (Join-Path $root 'packages\dsh-bridge-plugin').Replace('\', '/')
+  $existing = if (Test-Path $dshPatchFile) { Get-Content $dshPatchFile -Raw -Encoding UTF8 } else { '' }
+  if ($existing -notmatch 'dsh-bridge-plugin') {
+    if (Test-Path $dshPatchFile) {
+      Copy-Item -Force $dshPatchFile "$dshPatchFile.agent-bridge.bak"
+    }
+    $snippet = "`n  $pluginDirNormalized`:`n    hubUrl: ws://127.0.0.1:$Port/ws/v1/adapter`n    agentId: deepseek-harness`n    displayName: DeepSeek Harness`n"
+    if ($existing -match '(?m)^plugins:\s*$') {
+      $updated = $existing.TrimEnd() + $snippet
+    } else {
+      $updated = ($existing.TrimEnd() + "`nplugins:" + $snippet).TrimStart()
+    }
+    Set-Content -Path $dshPatchFile -Value $updated -Encoding UTF8
+    Write-Host "[2/4] 已自动注册 DeepSeek Harness 桌面端插件" -ForegroundColor Green
+  } else {
+    Write-Host "[2/4] DeepSeek Harness 插件已配置，跳过重复写入" -ForegroundColor Green
+  }
+} else {
+  Write-Host "[2/4] 未检测到 DeepSeek Harness 配置目录（Codex / Antigravity 无需插件，已原生支持）" -ForegroundColor DarkGray
+}
+
+# 3. Register Windows logon silent autostart (HKCU Run, no UAC needed)
+$runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+$cmdVal = "wscript.exe `"$silentVbs`""
+Set-ItemProperty -Path $runKey -Name 'AgentBridgeHub' -Value $cmdVal
+Write-Host "[3/4] 已配置 Windows 开机静默自启 (HKCU\...\Run\AgentBridgeHub)" -ForegroundColor Green
+
+# Create clickable shortcut to open pairing QR page
+$urlShortcut = Join-Path $root '打开扫码配对页.url'
+Set-Content -Path $urlShortcut -Value "[InternetShortcut]`r`nURL=http://127.0.0.1:$Port/pair`r`n" -Encoding ASCII
+
+# 4. Windows Firewall rule for LAN Wi-Fi access (requires admin)
+$isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+if ($isAdmin) {
+  $existingRule = Get-NetFirewallRule -DisplayName 'AgentBridge Hub (TCP 19527)' -ErrorAction SilentlyContinue
+  if (-not $existingRule) {
+    New-NetFirewallRule -DisplayName 'AgentBridge Hub (TCP 19527)' -Direction Inbound -Protocol TCP -LocalPort $Port -Action Allow | Out-Null
+  }
+  Write-Host "[4/4] 已放行 Windows 防火墙 TCP $Port 端口（支持局域网 Wi-Fi 直连）" -ForegroundColor Green
+} else {
+  Write-Host "[4/4] 提示：若需同一 Wi-Fi 局域网免 USB 直连，可右键管理员 PowerShell 执行一次：" -ForegroundColor Yellow
+  Write-Host "      New-NetFirewallRule -DisplayName 'AgentBridge Hub (TCP $Port)' -Direction Inbound -Protocol TCP -LocalPort $Port -Action Allow" -ForegroundColor White
+}
+
+if (-not $NoStart) {
+  $running = Get-Process agent-bridge-hub -ErrorAction SilentlyContinue
+  if (-not $running) {
+    Start-Process wscript.exe -ArgumentList "`"$silentVbs`""
+    Start-Sleep -Seconds 2
+    Write-Host "已在后台静默启动 AgentBridge Rust Hub。" -ForegroundColor Green
+  } else {
+    Write-Host "AgentBridge Rust Hub 已在后台运行中（PID: $($running.Id -join ', ')）。" -ForegroundColor Green
+  }
+}
+
+Write-Host "`n安装完成！配对二维码页: http://127.0.0.1:$Port/pair" -ForegroundColor Cyan

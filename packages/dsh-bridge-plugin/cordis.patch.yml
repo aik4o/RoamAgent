@@ -1,0 +1,11 @@
+# DeepSeek Harness 启动补丁：连接本机 Rust Hub（默认模式）
+# 先启动 Rust Hub: cargo run --release --bin agent-bridge-hub
+# 再启动 DeepSeek Harness:
+#   dsh web --patch "E:\远程agent控制软件\packages\dsh-bridge-plugin\cordis.patch.yml"
+#   dsh desktop --patch "E:\远程agent控制软件\packages\dsh-bridge-plugin\cordis.patch.yml"
+- insert:
+    - id: agent-bridge-dsh
+      name: 'E:/远程agent控制软件/packages/dsh-bridge-plugin/dist/index.js'
+      config:
+        mode: 'rust-hub'
+        hubUrl: 'ws://127.0.0.1:19527/ws/v1/adapter'

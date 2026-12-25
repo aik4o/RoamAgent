@@ -1,0 +1,241 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1" />
+  <title>AgentBridge</title>
+  <style>
+    * { box-sizing: border-box; }
+    :root { color-scheme: dark; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: #0b1120;
+      color: #e2e8f0;
+      height: 100vh;
+      display: flex;
+      flex-direction: column;
+    }
+    header {
+      padding: 12px 16px;
+      background: #111827;
+      border-bottom: 1px solid #1f2937;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .dot { width: 9px; height: 9px; border-radius: 50%; display: inline-block; margin-right: 8px; }
+    .dot.ok { background: #22c55e; }
+    .dot.wait { background: #f59e0b; }
+    .layout { flex: 1; display: flex; min-height: 0; }
+    aside {
+      width: 280px;
+      border-right: 1px solid #1f2937;
+      background: #0f172a;
+      display: flex;
+      flex-direction: column;
+      overflow-y: auto;
+    }
+    main { flex: 1; display: flex; flex-direction: column; min-width: 0; }
+    .messages { flex: 1; overflow-y: auto; padding: 16px; display: flex; flex-direction: column; gap: 10px; }
+    .msg { max-width: 82%; padding: 10px 14px; border-radius: 14px; line-height: 1.5; white-space: pre-wrap; word-break: break-word; }
+    .msg.user { align-self: flex-end; background: #2563eb; color: #fff; }
+    .msg.assistant { align-self: flex-start; background: #1e293b; }
+    .msg.tool { align-self: flex-start; background: #172033; font-size: 13px; color: #cbd5e1; }
+    .composer { padding: 10px 14px; border-top: 1px solid #1f2937; display: flex; gap: 8px; background: #111827; }
+    textarea {
+      flex: 1; resize: none; background: #1e293b; color: #f8fafc; border: 1px solid #334155;
+      border-radius: 12px; padding: 10px 12px; font-size: 14px; min-height: 44px; max-height: 140px;
+    }
+    button {
+      background: #2563eb; color: #fff; border: none; border-radius: 10px;
+      padding: 8px 14px; font-size: 13px; cursor: pointer;
+    }
+    button.sec { background: #334155; }
+    button.danger { background: #991b1b; padding: 4px 8px; font-size: 12px; }
+    .ws-head {
+      padding: 10px 12px 4px; font-size: 12px; color: #94a3b8;
+      display: flex; justify-content: space-between; align-items: center;
+    }
+    .sess-row {
+      padding: 10px 12px; cursor: pointer; display: flex; align-items: center;
+      justify-content: space-between; gap: 8px; border-left: 3px solid transparent;
+    }
+    .sess-row:hover { background: #1e293b; }
+    .sess-row.active { background: #1e293b; border-left-color: #3b82f6; }
+    .pair-box { max-width: 440px; margin: 72px auto; padding: 24px; background: #111827; border-radius: 16px; border: 1px solid #1f2937; }
+    .pair-box input { width: 100%; padding: 10px; border-radius: 8px; border: 1px solid #334155; background: #1e293b; color: #fff; margin: 12px 0; }
+    @media (max-width: 720px) {
+      .layout { flex-direction: column; }
+      aside { width: 100%; max-height: 36vh; border-right: none; border-bottom: 1px solid #1f2937; }
+    }
+  </style>
+</head>
+<body>
+  <div id="root"></div>
+  <script>
+    const STORAGE_KEY = 'agent_bridge_tauri_host_v1';
+    let cfg = null;
+    try { cfg = JSON.parse(localStorage.getItem(STORAGE_KEY) || 'null'); } catch {}
+    let ws = null, connected = false, snapshot = { workspaces: [], sessions: [], agents: [], pendingApprovals: [] };
+    let activeSessionId = null, messages = [], hasMore = false, nextBeforeSeq = null, streamText = '';
+
+    function parsePairUri(raw) {
+      const s = raw.trim();
+      if (s.startsWith('agentbridge://')) {
+        const u = new URL(s);
+        const d = u.searchParams.get('d');
+        const b64 = d.replace(/-/g, '+').replace(/_/g, '/');
+        return JSON.parse(atob(b64));
+      }
+      return JSON.parse(s);
+    }
+
+    async function pair(raw) {
+      const payload = parsePairUri(raw);
+      for (const ep of payload.endpoints) {
+        try {
+          const r = await fetch(ep + '/api/v1/pair', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ pairToken: payload.pairToken, deviceName: 'Tauri Client' }),
+          });
+          if (r.ok) {
+            const data = await r.json();
+            cfg = { endpoint: ep, token: data.token, hostName: data.hostName };
+            localStorage.setItem(STORAGE_KEY, JSON.stringify(cfg));
+            connectWs();
+            return;
+          }
+        } catch {}
+      }
+      alert('无法连接到主机，请确认电脑已启动 agent-bridge-hub');
+    }
+
+    async function api(method, path, body) {
+      const r = await fetch(cfg.endpoint + path, {
+        method,
+        headers: {
+          authorization: 'Bearer ' + cfg.token,
+          ...(body ? { 'content-type': 'application/json' } : {}),
+        },
+        body: body ? JSON.stringify(body) : undefined,
+      });
+      if (!r.ok) throw new Error(await r.text());
+      return r.json();
+    }
+
+    function connectWs() {
+      if (!cfg) { render(); return; }
+      const wsUrl = cfg.endpoint.replace(/^http/, 'ws') + '/ws/v1/stream?token=' + encodeURIComponent(cfg.token);
+      ws = new WebSocket(wsUrl);
+      ws.onopen = () => { connected = true; render(); };
+      ws.onclose = () => { connected = false; render(); setTimeout(connectWs, 2500); };
+      ws.onmessage = (ev) => {
+        const msg = JSON.parse(ev.data);
+        if (msg.type === 'snapshot') { snapshot = msg.snapshot; render(); }
+        else if (msg.type === 'session.upsert') {
+          snapshot.sessions = [msg.session, ...snapshot.sessions.filter(s => s.id !== msg.session.id)];
+          render();
+        } else if (msg.type === 'session.remove') {
+          snapshot.sessions = snapshot.sessions.filter(s => s.id !== msg.sessionId);
+          if (activeSessionId === msg.sessionId) { activeSessionId = null; messages = []; }
+          render();
+        } else if (msg.type === 'message.stream_delta' && msg.sessionId === activeSessionId) {
+          streamText += msg.delta; render();
+        } else if (msg.type === 'message.committed' && msg.sessionId === activeSessionId) {
+          streamText = '';
+          messages = [...messages.filter(m => m.seq !== msg.message.seq), msg.message].sort((a,b) => a.seq - b.seq);
+          render();
+        }
+      };
+    }
+
+    async function openSession(s) {
+      if (activeSessionId && ws?.readyState === 1) {
+        ws.send(JSON.stringify({ type: 'session.unsubscribe', agentId: s.agentId, sessionId: activeSessionId }));
+      }
+      activeSessionId = s.id;
+      streamText = '';
+      if (ws?.readyState === 1) {
+        ws.send(JSON.stringify({ type: 'session.subscribe', agentId: s.agentId, sessionId: s.id }));
+      }
+      const page = await api('GET', `/api/v1/agents/${encodeURIComponent(s.agentId)}/sessions/${encodeURIComponent(s.id)}/messages?limit=25`);
+      messages = page.messages; hasMore = page.hasMore; nextBeforeSeq = page.nextBeforeSeq;
+      render();
+    }
+
+    async function createSession(workspaceId) {
+      const agentId = snapshot.agents[0]?.id || 'deepseek-harness';
+      const { session } = await api('POST', `/api/v1/agents/${encodeURIComponent(agentId)}/sessions`, { workspaceId });
+      await openSession(session);
+    }
+
+    async function deleteSession(s, e) {
+      e.stopPropagation();
+      if (!confirm(`删除会话「${s.title}」？（电脑端也会同步删除）`)) return;
+      await api('DELETE', `/api/v1/agents/${encodeURIComponent(s.agentId)}/sessions/${encodeURIComponent(s.id)}`);
+    }
+
+    async function sendPrompt() {
+      const box = document.getElementById('promptInput');
+      const text = box.value.trim();
+      const s = snapshot.sessions.find(x => x.id === activeSessionId);
+      if (!text || !s) return;
+      box.value = '';
+      await api('POST', `/api/v1/agents/${encodeURIComponent(s.agentId)}/sessions/${encodeURIComponent(s.id)}/messages`, { text });
+    }
+
+    function render() {
+      const root = document.getElementById('root');
+      if (!cfg) {
+        root.innerHTML = `<div class="pair-box">
+          <h2>AgentBridge (Rust / Tauri)</h2>
+          <p style="color:#94a3b8;font-size:13px">粘贴电脑配对页 (http://127.0.0.1:19527/pair) 的配对串即可连接：</p>
+          <input id="pairIn" placeholder="agentbridge://pair?d=..." />
+          <button onclick="pair(document.getElementById('pairIn').value)">连接电脑 Rust Hub</button>
+        </div>`;
+        return;
+      }
+      const active = snapshot.sessions.find(s => s.id === activeSessionId);
+      root.innerHTML = `
+        <header>
+          <div><span class="dot ${connected ? 'ok' : 'wait'}"></span><strong>${cfg.hostName}</strong></div>
+          <div style="display:flex;gap:8px">
+            <button onclick="createSession(snapshot.workspaces[0]?.id)">+ 新建会话</button>
+            <button class="sec" onclick="localStorage.removeItem('${STORAGE_KEY}');cfg=null;render()">断开</button>
+          </div>
+        </header>
+        <div class="layout">
+          <aside>
+            ${snapshot.workspaces.map(w => `
+              <div class="ws-head">
+                <span>${w.title}</span>
+                <button class="sec" style="padding:2px 8px" onclick="createSession('${w.id}')">+</button>
+              </div>
+              ${snapshot.sessions.filter(s => s.workspaceId === w.id).map(s => `
+                <div class="sess-row ${s.id === activeSessionId ? 'active' : ''}" onclick='openSession(${JSON.stringify(s)})'>
+                  <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${s.title}</span>
+                  <button class="danger" onclick='deleteSession(${JSON.stringify(s)}, event)'>删</button>
+                </div>
+              `).join('')}
+            `).join('')}
+          </aside>
+          <main>
+            <div class="messages">
+              ${messages.map(m => `<div class="msg ${m.role}">${m.blocks.map(b => b.text || b.outputPreview || b.argumentsPreview || '').join('\n')}</div>`).join('')}
+              ${streamText ? `<div class="msg assistant">${streamText}▍</div>` : ''}
+            </div>
+            ${active ? `<div class="composer">
+              <textarea id="promptInput" placeholder="输入指令（实时同步桌面端）..."></textarea>
+              <button onclick="sendPrompt()">发送</button>
+            </div>` : ''}
+          </main>
+        </div>`;
+    }
+
+    if (cfg) connectWs(); else render();
+  </script>
+</body>
+</html>
