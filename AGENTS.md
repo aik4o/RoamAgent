@@ -1,0 +1,55 @@
+# AGENTS.md
+
+RoamAgent（AgentBridge）是面向电脑原生桌面 AI Agent 的移动端双向控制网关。修改代码前先读 [架构总图](docs/architecture.md) 与 [术语表](docs/glossary.md)；修改文档与决策记录必须遵守 [文档标准](docs/AGENTS.md) 与 [Agent Notes 规范](.agents/notes/README.md)。
+
+## 不可逾越红线
+
+- **严禁调整或格式化无关代码**：仅做最小化精准改动，绝不对未修改的代码行重新排版、重排导入或全局格式化。
+- **严禁绕过安全与权限边界**：第三方桌面 Agent 仅使用公开、文档化接口，禁止读取私有 daemon 文件。Antigravity 允许[本机服务自动发现](.agents/notes/implemented/architecture/2026-12-26-antigravity-discovery.md)、[原对话发送](.agents/notes/implemented/architecture/2026-12-26-antigravity-local-connect.md)及[原对话交互提问的读取、答复与核验](.agents/notes/implemented/bug-fix/2026-12-26-antigravity-question-response.md)。提问接口仅限本机，不处理权限审批。
+- **严禁明文降级 E2EE v2**：已协商 E2EE v2 的 WebSocket 与 RPC 通道禁止回退明文，且必须严格校验单调递增序号防重放。
+- **严禁提交凭证与密钥**：`~/.agent-bridge/` 下的配对密钥、Tunnel Token、`voice_polish.json` API Key 及 `antigravity-live.env` 绝不写入仓库。
+- **Windows 后台进程脱离拉起**：重启或部署 `agent-bridge-hub.exe`、`cloudflared.exe` 时，必须通过 WMI `Win32_Process.Create` 拉起 `start-hub-silent.vbs`，避免被终端 Job Object 连带终止，详见 [事故复盘 0001](docs/postmortem/0001-windows-job-object-kills-background-hub.md)。
+
+## 代码与变更审查前必读
+
+修改网关路由、WebSocket 协议、隧道穿透、Android 状态管理、子进程生命周期或语音管线前，先读 [防御性模式清单](docs/defensive-patterns.md)。
+
+## 仓库布局
+
+```text
+crates/bridge-protocol/    Rust 共享多 Agent 协议类型
+crates/bridge-hub/         Rust Hub（HTTP/WS 网关、E2EE v2、配对、穿透、Agent 适配、语音服务）
+packages/dsh-bridge-plugin/ DeepSeek Harness 原生 Cordis 插件（TypeScript）
+apps/android/              Flutter Android 移动端（含原生 16kHz PCM 录音通道）
+scripts/                   本地语音 ASR Worker（Two-Pass）与文档门禁脚本
+docs/                      现行架构、术语表、防御模式、事故复盘与文档标准（docs/AGENTS.md）
+.agents/notes/             架构与功能决策记录：为什么改、否决了什么方案（.agents/notes/README.md）
+```
+
+## 常用构建与验证命令
+
+改动完成后只跑与改动面匹配的验证，并如实报告实际执行过的命令：
+
+```powershell
+# Rust Hub 编译与测试
+cargo test --workspace
+cargo build --release --bin agent-bridge-hub
+
+# DeepSeek Harness 插件构建与测试
+pnpm --filter @agent-bridge/dsh-bridge-plugin test
+
+# Android 静态检查与打包
+cd apps/android; flutter analyze
+.\build-android-apk.ps1
+
+# 文档门禁（改动任何 Markdown 或 AGENTS.md 后必跑）
+python scripts/verify_docs.py
+```
+
+## 文档同步触发规则
+
+- **改动当前架构、端口、协议或模块职责**：同步更新 [docs/architecture.md](docs/architecture.md)。
+- **引入新领域概念或重命名核心术语**：先登记到 [docs/glossary.md](docs/glossary.md)，全仓统一用词。
+- **做出有取舍的设计决策或否决某技术路线**：同一次提交新增或更新 `.agents/notes/`（纯样式微调或机械改动免写）。
+- **修完隐蔽、高代价或系统性 Bug**：补充一篇 `docs/postmortem/` 复盘，并把新护栏沉淀到 [docs/defensive-patterns.md](docs/defensive-patterns.md) 或自动化测试。
+- **用户可感知的功能新增、修复或破坏性变更**：当次同步追加到 [CHANGELOG.md](CHANGELOG.md) 的 `Unreleased` 段落。

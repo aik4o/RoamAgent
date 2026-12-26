@@ -3,10 +3,14 @@ import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:flutter_markdown_plus/flutter_markdown_plus.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:agent_bridge_android/models/bridge_models.dart';
 import 'package:agent_bridge_android/screens/workspace_home_screen.dart';
 import 'package:agent_bridge_android/services/app_settings.dart';
+import 'package:agent_bridge_android/services/app_updater.dart';
+import 'package:agent_bridge_android/services/bridge_client.dart';
 import 'package:agent_bridge_android/services/bridge_controller.dart';
 import 'package:agent_bridge_android/services/e2ee_v2.dart';
 
@@ -107,6 +111,43 @@ void main() {
 
     settings.dispose();
     reloaded.dispose();
+  });
+
+  test('AppSettings isolates and persists per-session input drafts across restarts', () async {
+    SharedPreferences.setMockInitialValues({});
+
+    final settings = AppSettings();
+    await settings.load();
+
+    const kSessionA = 'host::pc1::session::codex::s-a';
+    const kSessionB = 'host::pc1::session::codex::s-b';
+    const kNewChat = 'host::pc1::new::codex::ws-1';
+
+    settings.setInputDraft(kSessionA, '草稿 A：检查接口');
+    settings.setInputDraft(kNewChat, '新对话草稿');
+    expect(settings.inputDraftFor(kSessionA), '草稿 A：检查接口');
+    expect(settings.inputDraftFor(kSessionB), '');
+    expect(settings.inputDraftFor(kNewChat), '新对话草稿');
+
+    await settings.flushInputDrafts();
+
+    // Simulate app kill / reboot by creating a brand-new AppSettings instance
+    final restarted = AppSettings();
+    await restarted.load();
+    expect(restarted.inputDraftFor(kSessionA), '草稿 A：检查接口');
+    expect(restarted.inputDraftFor(kSessionB), '');
+    expect(restarted.inputDraftFor(kNewChat), '新对话草稿');
+
+    // Sending or clearing a session removes only that session's draft
+    await restarted.removeInputDraft(kSessionA);
+    final afterRemove = AppSettings();
+    await afterRemove.load();
+    expect(afterRemove.inputDraftFor(kSessionA), '');
+    expect(afterRemove.inputDraftFor(kNewChat), '新对话草稿');
+
+    settings.dispose();
+    restarted.dispose();
+    afterRemove.dispose();
   });
 
   testWidgets('Markdown wide table scrolls horizontally with readable bounded column widths',
@@ -233,5 +274,158 @@ void main() {
     final s2cFrame = await E2eeV2.sealWsFrame(kS2c, 's2c', kid, 1, utf8.encode('{"type":"pong"}'));
     expect(await wsState.openIncoming(s2cFrame), '{"type":"pong"}');
     expect(await wsState.openIncoming(s2cFrame), isNull);
+  });
+
+  test('AppUpdater compares GitHub release versions and build numbers accurately', () {
+    expect(
+      AppUpdater.isRemoteNewer(
+        localVersionName: '0.1.0',
+        localBuildNumber: 1,
+        remoteTag: 'v0.1.101',
+        remoteBuildNumber: 101,
+      ),
+      isTrue,
+    );
+    expect(
+      AppUpdater.isRemoteNewer(
+        localVersionName: '0.1.105',
+        localBuildNumber: 105,
+        remoteTag: 'v0.1.105',
+        remoteBuildNumber: 105,
+      ),
+      isFalse,
+    );
+    expect(
+      AppUpdater.isRemoteNewer(
+        localVersionName: '0.1.106',
+        localBuildNumber: 106,
+        remoteTag: 'v0.1.105',
+        remoteBuildNumber: 105,
+      ),
+      isFalse,
+    );
+  });
+
+  testWidgets('UserQuestionCard renders ABCD options and submits selected choice', (tester) async {
+    String? submitted;
+    final block = MessageBlock.fromJson({
+      'type': 'user_question',
+      'callId': 'q-1',
+      'questions': [
+        {
+          'question': '请选择一个测试选项：',
+          'options': ['方案一', '方案二', '方案三', '方案四'],
+          'isMultiSelect': false,
+        },
+      ],
+    });
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: SingleChildScrollView(
+            child: UserQuestionCard(
+              block: block,
+              answered: false,
+              onSubmit: (ans, answers) async {
+                expect(answers, [{'selectedIndices': [1]}]);
+                submitted = ans;
+              },
+            ),
+          ),
+        ),
+      ),
+    );
+
+    expect(find.text('A'), findsOneWidget);
+    expect(find.text('B'), findsOneWidget);
+    expect(find.text('C'), findsOneWidget);
+    expect(find.text('D'), findsOneWidget);
+    expect(find.text('方案二'), findsOneWidget);
+
+    await tester.tap(find.text('方案二'));
+    await tester.pump();
+    await tester.tap(find.text('提交回答'));
+    await tester.pumpAndSettle();
+
+    expect(submitted, 'B. 方案二');
+    expect(find.text('已回答'), findsOneWidget);
+  });
+
+  testWidgets('Antigravity submits structured choices and only accepts a matching receipt', (tester) async {
+    final requests = <Map<String, dynamic>>[];
+    final client = BridgeClient(httpClient: MockClient((req) async {
+      expect(req.url.path, '/api/v1/agents/antigravity/sessions/test/messages');
+      requests.add(jsonDecode(utf8.decode(req.bodyBytes)) as Map<String, dynamic>);
+      final id = requests.length == 1 ? 'another' : 'ask:2:example';
+      return http.Response(jsonEncode({'answered': true, 'callId': id}), 200);
+    }));
+    client.setConfig(const PairedHostConfig(
+      id: 'test', hostName: 'test', activeEndpoint: 'http://127.0.0.1', endpoints: [], token: 'test',
+    ));
+    final controller = BridgeController(client: client);
+    addTearDown(controller.dispose);
+    final session = BridgeSessionSummary.fromJson({'agentId': 'antigravity', 'id': 'test'});
+    const block = MessageBlock(
+      type: 'user_question', callId: 'ask:2:example',
+      questions: [
+        UserQuestionItem(question: '颜色', options: ['红', '蓝']),
+        UserQuestionItem(question: '水果', options: ['苹果', '梨', '香蕉'], isMultiSelect: true),
+      ],
+    );
+    await tester.pumpWidget(MaterialApp(home: Scaffold(body: SingleChildScrollView(
+      child: UserQuestionCard(
+        block: block, answered: false,
+        onSubmit: (text, answers) async {
+          await controller.submitQuestionAnswer(session, block, text, answers);
+        },
+      ),
+    ))));
+    Future<void> tap(Finder finder) async {
+      await tester.ensureVisible(finder);
+      await tester.tap(finder);
+      await tester.pumpAndSettle();
+    }
+    await tap(find.text('蓝'));
+    await tap(find.text('香蕉'));
+    await tap(find.text('苹果'));
+    await tap(find.text('其他 / 自定义输入').last);
+    await tester.enterText(find.byType(TextField), '葡萄');
+    await tester.pumpAndSettle();
+    await tap(find.text('提交回答'));
+    expect(requests.single, {
+      'questionAnswer': {
+        'callId': 'ask:2:example',
+        'answers': [
+          {'selectedIndices': [1]},
+          {'selectedIndices': [0, 2], 'writeInResponse': '葡萄'},
+        ],
+      },
+    });
+    expect(find.text('已回答'), findsNothing);
+    expect(find.textContaining('未确认'), findsOneWidget);
+    await tap(find.text('提交回答'));
+    expect(requests.length, 2);
+    expect(find.text('已回答'), findsOneWidget);
+    expect(find.textContaining('未确认'), findsNothing);
+
+    await controller.submitQuestionAnswer(session,
+      const MessageBlock(type: 'user_question', name: 'inline_choices'), 'A. 文本', []);
+    expect(requests.last, {'text': 'A. 文本', 'mode': 'queue'});
+  });
+
+  test('extractInlineChoiceQuestion detects plain-text ABCD options', () {
+    const md = '''
+你想先验证哪一项？
+A. 语音识别准确率
+B. 多会话输入框记忆
+C. 互动选择题卡片
+D. 自动更新弹窗
+''';
+    final q = extractInlineChoiceQuestion(md);
+    expect(q, isNotNull);
+    expect(q!.options.length, 4);
+    expect(q.options[0], '语音识别准确率');
+    expect(q.options[3], '自动更新弹窗');
   });
 }

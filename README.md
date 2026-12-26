@@ -13,7 +13,7 @@ Most existing remote coding tools only wrap CLI/SSH terminals. **RoamAgent** is 
 - **Unified Multi-Agent Sync（一端统管多款原生桌面 Agent）**
   - **DeepSeek Harness** — In-process Cordis desktop plugin (`packages/dsh-bridge-plugin`) with live session/workspace sync, streaming deltas, and tool approval cards.
   - **OpenAI Codex Desktop (GPT)** — Built-in Rust adapter over official `codex app-server --stdio` + shared `~/.codex` projects & threads.
-  - **Antigravity（反重力）** — Built-in Rust adapter over local `ConversationService`, project summaries, and paginated transcript tailing.
+  - **Antigravity（反重力）** — Built-in Rust adapter with paginated transcripts and in-place user messages via local Connect RPC.
 - **Invisible Rust Background Hub（无感 Rust 后台服务 + 远程唤醒）**
   - Single lightweight Rust binary (`crates/bridge-hub`) running silently on Windows startup (<20 MB RAM, no extra desktop window).
   - **Remote Launch**: Even when a desktop Agent isn't open yet, tap **Launch（启动）** on your phone to wake up the native desktop app on your PC.
@@ -42,7 +42,7 @@ flowchart LR
     Phone <-- "HTTPS / WSS\n(LAN / Tailscale / USB)" --> Hub
     Hub <-- "Loopback WS" --> DSH
     Hub <-- "stdio JSON-RPC" --> Codex
-    Hub <-- "Local Connect API" --> AG
+    Hub <-- "Local Connect RPC" --> AG
     Hub <-- "stdio JSONL" --> ASR
 ```
 
@@ -91,6 +91,14 @@ cargo build --release --bin agent-bridge-hub
 
 Open `http://127.0.0.1:19527/pair` on your PC to view the pairing QR code (install and sign in to [Tailscale](https://tailscale.com) on both PC and phone for automatic 4G/5G access).
 
+#### Antigravity 原对话发送（Windows）
+
+Windows 上的 Hub 默认[自动发现 Antigravity 本机服务](.agents/notes/implemented/architecture/2026-12-26-antigravity-discovery.md)。反重力重启或更换端口、令牌后，Hub 在下次轮询或请求时重新识别，无需手改配置或重启 Hub。
+
+如需固定连接，可在启动时显式指定 `--antigravity-ls-address` 和 `--antigravity-csrf-token`。在没有 daemon 目录的旧版环境中仍可使用 `~/.agent-bridge/antigravity-live.env` 中的 `ANTIGRAVITY_LS_ADDRESS` 和 `ANTIGRAVITY_CSRF_TOKEN`。请勿将凭证提交至仓库。
+
+手机端打开已有对话即可追问。此功能依赖 [Antigravity 未公开的本机接口](.agents/notes/implemented/architecture/2026-12-26-antigravity-local-connect.md)，桌面端升级可能影响兼容性。若发送结果不明，请先查看原对话，避免重复发送。
+
 ### 2. Optional: Enable Local Two-Stage Voice Input / 启用本地两阶段语音输入
 
 ```powershell
@@ -134,6 +142,18 @@ cd apps/android && flutter analyze && flutter test
 - [x] Two-stage local ZH/EN/JA context-aware voice input
 - [ ] Docker container & dev-environment management module
 - [ ] iOS / macOS / Linux native companion builds
+
+---
+
+## Documentation & Governance / 文档与工程治理
+
+- [AGENTS.md](AGENTS.md) — AI 协作常驻宪章、红线与常用验证命令
+- [docs/architecture.md](docs/architecture.md) — 当前生效的系统架构总图
+- [docs/glossary.md](docs/glossary.md) — 领域唯一权威术语表
+- [docs/defensive-patterns.md](docs/defensive-patterns.md) — 防御性开发与 Review 清单
+- [docs/postmortem/](docs/postmortem/README.md) — 典型事故复盘与护栏记录
+- [.agents/notes/](.agents/notes/README.md) — 重大设计决策记录（为什么改、否决了什么方案）
+- [CHANGELOG.md](CHANGELOG.md) — 版本更新记录
 
 ---
 

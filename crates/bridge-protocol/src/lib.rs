@@ -94,6 +94,17 @@ pub enum MessageBlock {
         #[serde(rename = "totalChars")]
         total_chars: usize,
     },
+    #[serde(rename = "user_question")]
+    UserQuestion {
+        #[serde(rename = "callId")]
+        call_id: String,
+        questions: Value,
+        #[serde(default)]
+        answered: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "answerSummary")]
+        answer_summary: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

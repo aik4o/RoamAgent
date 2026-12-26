@@ -6,14 +6,19 @@ import android.content.pm.PackageManager
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.view.WindowManager
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.atomic.AtomicBoolean
@@ -69,6 +74,42 @@ class MainActivity : FlutterActivity() {
                         pendingPairingUri = null
                         result.success(uri)
                     }
+                    "getAppVersionInfo" -> {
+                        try {
+                            val pkgInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                packageManager.getPackageInfo(
+                                    packageName,
+                                    PackageManager.PackageInfoFlags.of(0)
+                                )
+                            } else {
+                                @Suppress("DEPRECATION")
+                                packageManager.getPackageInfo(packageName, 0)
+                            }
+                            val code = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                                pkgInfo.longVersionCode
+                            } else {
+                                @Suppress("DEPRECATION")
+                                pkgInfo.versionCode.toLong()
+                            }
+                            result.success(
+                                mapOf(
+                                    "versionName" to (pkgInfo.versionName ?: "0.1.0"),
+                                    "versionCode" to code.toInt()
+                                )
+                            )
+                        } catch (e: Exception) {
+                            result.success(mapOf("versionName" to "0.1.0", "versionCode" to 1))
+                        }
+                    }
+                    "getUpdatesCacheDir" -> {
+                        val dir = File(cacheDir, "updates")
+                        if (!dir.exists()) dir.mkdirs()
+                        result.success(dir.absolutePath)
+                    }
+                    "installApk" -> {
+                        val path = call.argument<String>("path") ?: ""
+                        handleInstallApk(path, result)
+                    }
                     "setKeepScreenOn" -> {
                         val enabled = call.argument<Boolean>("enabled") ?: false
                         runOnUiThread {
@@ -82,8 +123,16 @@ class MainActivity : FlutterActivity() {
                     }
                     "startRecording" -> handleStartRecording(result)
                     "peekRecording" -> handlePeekRecording(result)
+                    "peekPcmDelta" -> {
+                        val offset = call.argument<Int>("offset") ?: 0
+                        handlePeekPcmDelta(offset, result)
+                    }
                     "getAudioLevel" -> result.success(lastLevel)
                     "stopRecording" -> handleStopRecording(result)
+                    "stopRecordingDelta" -> {
+                        val offset = call.argument<Int>("offset") ?: 0
+                        handleStopRecordingDelta(offset, result)
+                    }
                     "cancelRecording" -> {
                         stopRecorderInternal()
                         pcmBuffer = null
@@ -235,6 +284,54 @@ class MainActivity : FlutterActivity() {
         )
     }
 
+    private fun handlePeekPcmDelta(offset: Int, result: MethodChannel.Result) {
+        val out = pcmBuffer
+        if (!isRecording.get() || out == null) {
+            result.success(null)
+            return
+        }
+        val pcm = synchronized(out) { out.toByteArray() }
+        val total = pcm.size - (pcm.size % 2)
+        val safeOffset = offset.coerceIn(0, total)
+        val deltaLen = total - safeOffset
+        val delta = if (deltaLen > 0) pcm.copyOfRange(safeOffset, total) else ByteArray(0)
+        val durationMs = (total * 1000L) / (SAMPLE_RATE * 2L)
+        result.success(
+            mapOf(
+                "pcm" to delta,
+                "nextOffset" to total,
+                "level" to lastLevel,
+                "durationMs" to durationMs.toInt()
+            )
+        )
+    }
+
+    private fun handleStopRecordingDelta(offset: Int, result: MethodChannel.Result) {
+        stopRecorderInternal()
+        lastLevel = 0.0
+        val out = pcmBuffer
+        pcmBuffer = null
+        if (out == null) {
+            result.error("NO_AUDIO", "未采集到音频", null)
+            return
+        }
+        val pcm = synchronized(out) { out.toByteArray() }
+        val total = pcm.size - (pcm.size % 2)
+        if (total <= 0) {
+            result.error("NO_AUDIO", "录音为空，请重试", null)
+            return
+        }
+        val safeOffset = offset.coerceIn(0, total)
+        val delta = if (total > safeOffset) pcm.copyOfRange(safeOffset, total) else ByteArray(0)
+        result.success(
+            mapOf(
+                "pcm" to delta,
+                "offset" to safeOffset,
+                "totalBytes" to total
+            )
+        )
+    }
+
     private fun handleStopRecording(result: MethodChannel.Result) {
         stopRecorderInternal()
         lastLevel = 0.0
@@ -274,6 +371,41 @@ class MainActivity : FlutterActivity() {
         System.arraycopy(header.array(), 0, wav, 0, 44)
         System.arraycopy(pcm, 0, wav, 44, pcm.size)
         return wav
+    }
+
+    private fun handleInstallApk(path: String, result: MethodChannel.Result) {
+        val file = File(path)
+        if (!file.exists() || !file.isFile) {
+            result.error("APK_NOT_FOUND", "找不到下载的安装包文件", null)
+            return
+        }
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !packageManager.canRequestPackageInstalls()) {
+                val permIntent = Intent(
+                    Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                    Uri.parse("package:$packageName")
+                ).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                startActivity(permIntent)
+                result.error("NEED_INSTALL_PERM", "请先开启“允许安装未知应用”权限，然后再次点击立即更新", null)
+                return
+            }
+            val apkUri = FileProvider.getUriForFile(
+                this,
+                "$packageName.fileprovider",
+                file
+            )
+            val intent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(apkUri, "application/vnd.android.package-archive")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(intent)
+            result.success(true)
+        } catch (e: Exception) {
+            result.error("INSTALL_ERROR", "无法调起系统安装器: ${e.message}", null)
+        }
     }
 
     override fun onDestroy() {

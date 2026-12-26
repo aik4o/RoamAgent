@@ -72,6 +72,11 @@ fn find_deepseek_target(custom: &HashMap<String, String>) -> Option<String> {
     find_first_existing(&candidates)
 }
 
+#[cfg(windows)]
+pub(crate) fn antigravity_executable() -> Option<PathBuf> {
+    find_antigravity_target(&load_custom_paths()).map(PathBuf::from)
+}
+
 fn find_antigravity_target(custom: &HashMap<String, String>) -> Option<String> {
     if let Some(p) = custom.get("antigravity") {
         if !p.trim().is_empty() {

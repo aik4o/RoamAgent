@@ -113,6 +113,9 @@ async fn main() {
         }
     };
 
+    // Pre-warm local voice ASR worker immediately on Hub startup (zero cold start on first tap)
+    hub.state.voice.prewarm();
+
     spawn_managed_tunnel(
         Arc::clone(&hub.state.tunnel),
         Arc::clone(&hub.state.public_url),

@@ -1,0 +1,97 @@
+name: Release Android APK
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "apps/android/**"
+      - "crates/bridge-protocol/**"
+      - ".github/workflows/android-auto-release.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Configure optional release keystore
+        working-directory: apps/android/android
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_STORE_PASS: ${{ secrets.ANDROID_STORE_PASS }}
+          ANDROID_KEY_PASS: ${{ secrets.ANDROID_KEY_PASS }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          chmod +x gradlew || true
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > app/release-keystore.jks
+            cat <<EOF > key.properties
+            storePassword=${ANDROID_STORE_PASS}
+            keyPassword=${ANDROID_KEY_PASS}
+            keyAlias=${ANDROID_KEY_ALIAS}
+            storeFile=release-keystore.jks
+            EOF
+          fi
+
+      - name: Compute build metadata
+        id: meta
+        run: |
+          BUILD_NUM=$((100 + GITHUB_RUN_NUMBER))
+          VERSION_NAME="0.1.${BUILD_NUM}"
+          SHORT_SHA="${GITHUB_SHA::7}"
+          echo "build_num=${BUILD_NUM}" >> "$GITHUB_OUTPUT"
+          echo "version_name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
+          echo "short_sha=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+
+      - name: Install Flutter dependencies and run checks
+        working-directory: apps/android
+        run: |
+          flutter pub get
+          flutter analyze --no-pub
+          flutter test
+
+      - name: Build Android Release APK
+        working-directory: apps/android
+        run: |
+          flutter build apk --release \
+            --build-name="${{ steps.meta.outputs.version_name }}" \
+            --build-number="${{ steps.meta.outputs.build_num }}" \
+            --dart-define=APP_BUILD_NUMBER="${{ steps.meta.outputs.build_num }}" \
+            --dart-define=APP_VERSION_NAME="${{ steps.meta.outputs.version_name }}" \
+            --dart-define=APP_COMMIT_SHA="${{ steps.meta.outputs.short_sha }}" \
+            --dart-define=GITHUB_REPO="${{ github.repository }}"
+          cp build/app/outputs/flutter-apk/app-release.apk AgentBridge-android.apk
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="v${{ steps.meta.outputs.version_name }}"
+          TITLE="RoamAgent Android ${TAG} (${{ steps.meta.outputs.short_sha }})"
+          COMMIT_MSG="$(git log -1 --pretty=%B | head -n 10)"
+          NOTES=$(printf "自动构建发布（Build #%s · Commit %s）\n\n最近更新：\n%s" \
+            "${{ steps.meta.outputs.build_num }}" \
+            "${{ steps.meta.outputs.short_sha }}" \
+            "${COMMIT_MSG}")
+          gh release create "$TAG" "apps/android/AgentBridge-android.apk#AgentBridge-android.apk" \
+            --title "$TITLE" \
+            --notes "$NOTES" \
+            --latest

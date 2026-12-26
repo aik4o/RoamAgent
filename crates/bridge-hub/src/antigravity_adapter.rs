@@ -15,14 +15,36 @@ use tokio::sync::{mpsc, RwLock};
 
 use crate::adapter_bus::HubBus;
 
+#[cfg(windows)]
+mod discovery;
+mod questions;
+
 const AGENT_ID: &str = "antigravity";
+const LANGUAGE_SERVICE: &str = "exa.language_server_pb.LanguageServerService";
 const PREVIEW_MAX_CHARS: usize = 600;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct AntigravityConfig {
     pub ls_address: Option<String>,
     pub csrf_token: Option<String>,
     pub app_data_dir: PathBuf,
+}
+
+#[derive(PartialEq)]
+struct LocalConnection {
+    address: std::net::SocketAddr,
+    csrf: reqwest::header::HeaderValue,
+}
+
+impl LocalConnection {
+    fn new(address: std::net::SocketAddr, token: &str) -> Option<Self> {
+        if !address.ip().is_loopback() || address.port() == 0 || token.trim().is_empty() {
+            return None;
+        }
+        let mut csrf = reqwest::header::HeaderValue::from_str(token).ok()?;
+        csrf.set_sensitive(true);
+        Some(Self { address, csrf })
+    }
 }
 
 impl AntigravityConfig {
@@ -35,6 +57,13 @@ impl AntigravityConfig {
                 let home = env::var_os("USERPROFILE").or_else(|| env::var_os("HOME"))?;
                 Some(PathBuf::from(home).join(".gemini").join("antigravity"))
             })?;
+
+        // Command-line overrides are explicit. The startup environment can
+        // contain a previous instance's port and token, so discovery wins over it.
+        #[cfg(windows)]
+        if ls_address.is_none() && csrf_token.is_none() && app_data_dir.join("daemon").is_dir() {
+            return Some(Self { app_data_dir, ls_address: None, csrf_token: None });
+        }
 
         let ls = ls_address.or_else(|| {
             env::var("ANTIGRAVITY_LS_ADDRESS")
@@ -59,7 +88,20 @@ impl AntigravityConfig {
     }
 
     fn has_live_api(&self) -> bool {
-        self.ls_address.is_some() && self.csrf_token.is_some()
+        (self.ls_address.is_some() && self.csrf_token.is_some())
+            || (cfg!(windows) && self.ls_address.is_none() && self.csrf_token.is_none())
+    }
+
+    async fn connection(&self) -> Option<LocalConnection> {
+        #[cfg(windows)]
+        if self.ls_address.is_none() && self.csrf_token.is_none() {
+            let dir = self.app_data_dir.join("daemon");
+            return tokio::task::spawn_blocking(move || discovery::discover(&dir)).await.ok()?;
+        }
+        LocalConnection::new(
+            local_endpoint(self.ls_address.as_deref()?)?,
+            self.csrf_token.as_deref()?,
+        )
     }
 }
 
@@ -405,8 +447,93 @@ fn load_sessions_from_sqlite_fallback(db_path: &Path) -> Vec<BridgeSessionSummar
     out
 }
 
-fn parse_transcript_line(line: &str, full_detail: bool) -> Option<BridgeMessage> {
-    let val = serde_json::from_str::<Value>(line).ok()?;
+fn is_user_question_tool(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "ask_question" | "askuserquestion" | "ask_user_question" | "request_user_input"
+    )
+}
+
+fn parse_user_question_args(args: &Value) -> Option<Value> {
+    let raw_q = args.get("questions")?;
+    let parsed_q: Value = match raw_q {
+        Value::Array(_) => raw_q.clone(),
+        Value::String(s) => serde_json::from_str::<Value>(s).ok()?,
+        _ => return None,
+    };
+    let arr = parsed_q.as_array()?;
+    let mut normalized = Vec::new();
+    for item in arr {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let question = obj
+            .get("question")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+        if question.is_empty() {
+            continue;
+        }
+        let is_multi = obj
+            .get("is_multi_select")
+            .or_else(|| obj.get("isMultiSelect"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let options: Vec<String> = obj
+            .get("options")
+            .and_then(|v| v.as_array())
+            .map(|opts| {
+                opts.iter()
+                    .filter_map(|o| match o {
+                        Value::String(s) => {
+                            let t = s.trim();
+                            (!t.is_empty()).then(|| t.to_string())
+                        }
+                        Value::Object(m) => m
+                            .get("label")
+                            .or_else(|| m.get("text"))
+                            .or_else(|| m.get("value"))
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(String::from),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        normalized.push(json!({
+            "question": question,
+            "options": options,
+            "isMultiSelect": is_multi,
+        }));
+    }
+    if normalized.is_empty() {
+        None
+    } else {
+        Some(Value::Array(normalized))
+    }
+}
+
+fn extract_question_answer_lines(text: &str) -> Option<String> {
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| {
+            l.strip_prefix('A').and_then(|s| s.split_once(':'))
+                .is_some_and(|(n, _)| n.parse::<usize>().is_ok_and(|i| i > 0))
+        })
+        .collect();
+    if !lines.first().is_some_and(|l| l.starts_with("A1:")) {
+        None
+    } else {
+        Some(lines.join("\n"))
+    }
+}
+
+fn parse_transcript_line(val: &Value, full_detail: bool) -> Option<BridgeMessage> {
     let step_idx = val.get("step_index").and_then(|v| v.as_i64())?;
     let seq = step_idx + 1;
     let time = val
@@ -468,11 +595,20 @@ fn parse_transcript_line(line: &str, full_detail: bool) -> Option<BridgeMessage>
                         .and_then(|v| v.as_str())
                         .map(String::from)
                         .unwrap_or_else(|| format!("tc_{seq}_{i}"));
-                    let args_str = tc
-                        .get("args")
-                        .or_else(|| tc.get("arguments"))
-                        .map(|v| v.to_string())
-                        .unwrap_or_default();
+                    let args_val = tc.get("args").or_else(|| tc.get("arguments"));
+                    if is_user_question_tool(&name) {
+                        if let Some(questions) = args_val.and_then(parse_user_question_args) {
+                            blocks.push(MessageBlock::UserQuestion {
+                                // Each tool occupies a step after its planner, in call order.
+                                call_id: questions::call_id(seq + i as i64, &questions),
+                                questions,
+                                answered: false,
+                                answer_summary: None,
+                            });
+                            continue;
+                        }
+                    }
+                    let args_str = args_val.map(|v| v.to_string()).unwrap_or_default();
                     let (arg_prev, arg_trunc, _) = truncate_preview(&args_str, limit);
                     blocks.push(MessageBlock::ToolCall {
                         call_id,
@@ -542,6 +678,44 @@ fn parse_transcript_line(line: &str, full_detail: bool) -> Option<BridgeMessage>
     }
 }
 
+fn parse_transcript_str(raw: &str, full_detail: bool) -> Vec<BridgeMessage> {
+    let mut msgs = Vec::new();
+    let mut results = HashMap::new();
+    for val in raw.lines().filter_map(|line| serde_json::from_str::<Value>(line).ok()) {
+        let Some(msg) = parse_transcript_line(&val, full_detail) else { continue };
+        if val["status"] == "DONE"
+            && matches!(msg.blocks.first(), Some(MessageBlock::ToolResult { is_error: false, .. }))
+        {
+            if let Some(summary) = val["content"].as_str().filter(|s| s.contains("A1:"))
+                .and_then(extract_question_answer_lines)
+            {
+                results.insert(msg.seq - 1, (msgs.len(), summary));
+            }
+        }
+        msgs.push(msg);
+    }
+    // Associate only the exact completed tool step, including when JSONL lines arrive out of order.
+    let mut linked = Vec::new();
+    for msg in &mut msgs {
+        for block in &mut msg.blocks {
+            if let MessageBlock::UserQuestion { call_id, answered, answer_summary, .. } = block {
+                if let Some((idx, summary)) = questions::step_index(call_id).and_then(|i| results.remove(&i)) {
+                    *answered = true;
+                    *answer_summary = Some(summary);
+                    linked.push((idx, call_id.clone()));
+                }
+            }
+        }
+    }
+    for (idx, id) in linked {
+        if let MessageBlock::ToolResult { call_id, name, .. } = &mut msgs[idx].blocks[0] {
+            *call_id = id;
+            *name = Some("ask_question".into());
+        }
+    }
+    msgs
+}
+
 fn read_transcript_messages(app_data_dir: &Path, session_id: &str, full_detail: bool) -> Vec<BridgeMessage> {
     let logs_dir = app_data_dir
         .join("brain")
@@ -556,10 +730,7 @@ fn read_transcript_messages(app_data_dir: &Path, session_id: &str, full_detail: 
     let Ok(raw) = std::fs::read_to_string(&path) else {
         return Vec::new();
     };
-    raw.lines()
-        .filter(|l| !l.trim().is_empty())
-        .filter_map(|l| parse_transcript_line(l, full_detail))
-        .collect()
+    parse_transcript_str(&raw, full_detail)
 }
 
 fn conversation_json_to_summary(conv: &Value) -> Option<BridgeSessionSummary> {
@@ -631,46 +802,107 @@ fn conversation_json_to_summary(conv: &Value) -> Option<BridgeSessionSummary> {
     })
 }
 
-impl AntigravityAdapterState {
-    async fn call_conversation_service(&self, method: &str, body: Value) -> Result<Value, String> {
-        let ls = self
-            .cfg
-            .ls_address
-            .as_deref()
-            .ok_or_else(|| "Antigravity 本地服务地址未配置 (ANTIGRAVITY_LS_ADDRESS)".to_string())?;
-        let csrf = self
-            .cfg
-            .csrf_token
-            .as_deref()
-            .ok_or_else(|| "Antigravity CSRF Token 未配置 (ANTIGRAVITY_CSRF_TOKEN)".to_string())?;
+fn local_endpoint(address: &str) -> Option<std::net::SocketAddr> {
+    let addr = if let Some(port) = address.strip_prefix("localhost:") {
+        std::net::SocketAddr::from(([127, 0, 0, 1], port.parse().ok()?))
+    } else {
+        address.parse().ok()?
+    };
+    (addr.ip().is_loopback() && addr.port() != 0).then_some(addr)
+}
 
-        let url = format!("http://{ls}/product.v1.ConversationService/{method}");
+fn local_client() -> reqwest::Result<Client> {
+    Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .build()
+}
+
+impl AntigravityAdapterState {
+    async fn require_connection(&self) -> Result<LocalConnection, String> {
+        self.cfg.connection().await.ok_or_else(|| {
+            "未找到可用的 Antigravity 本机服务，请确认桌面端已启动并完成初始化".into()
+        })
+    }
+
+    async fn call_connect(
+        &self,
+        connection: &LocalConnection,
+        service: &str,
+        method: &str,
+        body: Value,
+        timeout: Duration,
+    ) -> Result<Value, String> {
         let res = self
             .http
-            .post(&url)
-            .header("Content-Type", "application/json")
+            .post(format!("http://{}/{service}/{method}", connection.address))
             .header("Connect-Protocol-Version", "1")
-            .header("x-antigravity-csrf-token", csrf)
+            .header("x-antigravity-csrf-token", connection.csrf.clone())
             .json(&body)
-            .timeout(Duration::from_secs(15))
+            .timeout(timeout)
             .send()
             .await
-            .map_err(|e| format!("Antigravity API 请求失败: {e}"))?;
+            .map_err(|_| format!("Antigravity {method} 请求失败，请检查本机服务与端口"))?;
 
         let status = res.status();
-        let text = res.text().await.unwrap_or_default();
-        if !status.is_success() {
-            return Err(format!("Antigravity API HTTP {}: {}", status.as_u16(), text));
+        if status != reqwest::StatusCode::OK {
+            return Err(format!("Antigravity {method} HTTP {}", status.as_u16()));
         }
-        serde_json::from_str(&text).map_err(|e| format!("Antigravity JSON 解析失败: {e}"))
+        res.json().await.map_err(|_| format!("Antigravity {method} 响应无效"))
+    }
+
+    async fn call_conversation_service(&self, method: &str, body: Value) -> Result<Value, String> {
+        let conn = self.require_connection().await?;
+        self.call_connect(&conn, "product.v1.ConversationService", method, body, Duration::from_secs(15))
+            .await
+    }
+
+    async fn send_user_message(&self, sid: &str, text: &str) -> Result<(), String> {
+        let conn = self.require_connection().await?;
+        // Both requests must finish within the Hub's 20-second RPC deadline.
+        let models = self
+            .call_connect(&conn, LANGUAGE_SERVICE, "GetAvailableModels", json!({}), Duration::from_secs(4))
+            .await?;
+        let model = models
+            .pointer("/response/defaultAgentModelId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "Antigravity 未返回默认模型，消息未发送".to_string())?;
+
+        if self.require_connection().await? != conn {
+            return Err("Antigravity 服务已切换，消息未发送，请重试".into());
+        }
+        let receipt = self
+            .call_connect(
+                &conn,
+                LANGUAGE_SERVICE,
+                "SendUserCascadeMessage",
+                json!({
+                    "cascadeId": sid,
+                    "items": [{ "text": text }],
+                    "cascadeConfig": { "plannerConfig": { "planModel": model } },
+                }),
+                Duration::from_secs(12),
+            )
+            .await
+            .map_err(|err| format!("{err}，请先检查原对话，避免重复发送"))?;
+        if receipt != json!({}) {
+            return Err("Antigravity 发送回执异常，请先检查原对话，避免重复发送".into());
+        }
+        Ok(())
     }
 
     async fn list_sessions_internal(&self) -> Result<Vec<BridgeSessionSummary>, String> {
-        if self.cfg.has_live_api() {
+        if let Some(conn) = self.cfg.connection().await {
             match self
-                .call_conversation_service(
+                .call_connect(
+                    &conn,
+                    "product.v1.ConversationService",
                     "ListConversations",
                     json!({ "pageSize": 100, "includeArchived": false }),
+                    Duration::from_secs(15),
                 )
                 .await
             {
@@ -1048,157 +1280,23 @@ impl AntigravityAdapterState {
                     .get("sessionId")
                     .and_then(|v| v.as_str())
                     .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| "Missing sessionId".to_string())?
-                    .to_string();
+                    .filter(|s| uuid::Uuid::try_parse(s).is_ok())
+                    .ok_or_else(|| "Antigravity 对话 ID 无效".to_string())?;
+                if let Some(answer) = params.get("questionAnswer") {
+                    if params.get("text").is_some() {
+                        return Err("提问答复不能同时发送普通消息".into());
+                    }
+                    return self.answer_question(sid, answer).await;
+                }
                 let text = params
                     .get("text")
                     .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| "消息内容不能为空".to_string())?
-                    .to_string();
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| "消息内容不能为空".to_string())?;
 
-                let mut project_id = self
-                    .last_sessions
-                    .read()
-                    .await
-                    .get(&sid)
-                    .and_then(|s| s.workspace_id.clone());
-                let mut orig_title = self
-                    .last_sessions
-                    .read()
-                    .await
-                    .get(&sid)
-                    .map(|s| s.title.clone())
-                    .unwrap_or_else(|| "对话".into());
-                let mut environment_id: Option<String> = None;
-
-                if let Ok(conv) = self
-                    .call_conversation_service("GetConversation", json!({ "conversationId": sid }))
-                    .await
-                {
-                    if let Some(pid) = conv
-                        .get("metadata")
-                        .and_then(|m| m.get("projectId"))
-                        .and_then(|v| v.as_str())
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty() && *s != "outside-of-project")
-                    {
-                        project_id = Some(pid.to_string());
-                    }
-                    if let Some(eid) = conv
-                        .get("metadata")
-                        .and_then(|m| m.get("environmentId"))
-                        .and_then(|v| v.as_str())
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
-                        environment_id = Some(eid.to_string());
-                    }
-                    if let Some(s) = conversation_json_to_summary(&conv) {
-                        if !s.title.trim().is_empty() {
-                            orig_title = s.title;
-                        }
-                    }
-                }
-
-                let dir = self.cfg.app_data_dir.clone();
-                let sid_clone = sid.clone();
-                let (transcript_path_str, recent_excerpt) = tokio::task::spawn_blocking(move || {
-                    let transcript_path = dir
-                        .join("brain")
-                        .join(&sid_clone)
-                        .join(".system_generated")
-                        .join("logs")
-                        .join("transcript.jsonl");
-                    let msgs = read_transcript_messages(&dir, &sid_clone, false);
-                    let mut lines = Vec::new();
-                    for m in msgs.iter().rev().take(10).collect::<Vec<_>>().into_iter().rev() {
-                        let text_only: Vec<&str> = m
-                            .blocks
-                            .iter()
-                            .filter_map(|b| match b {
-                                MessageBlock::Text { text } if !text.trim().is_empty() => {
-                                    Some(text.trim())
-                                }
-                                _ => None,
-                            })
-                            .collect();
-                        if !text_only.is_empty() {
-                            let role_label = if m.role == "user" { "用户" } else { "助手" };
-                            let joined = text_only.join("\n");
-                            let (snippet, _, _) = truncate_preview(&joined, 320);
-                            lines.push(format!("[{role_label}] {snippet}"));
-                        }
-                    }
-                    (
-                        transcript_path.to_string_lossy().to_string(),
-                        lines.join("\n"),
-                    )
-                })
-                .await
-                .unwrap_or_default();
-
-                let base_title = orig_title
-                    .trim_start_matches("续: ")
-                    .trim_start_matches("续:")
-                    .trim();
-                let (clean_base, _, _) = truncate_preview(base_title, 48);
-                let next_title = format!("续: {clean_base}");
-
-                let full_prompt = if recent_excerpt.is_empty() {
-                    format!(
-                        "（续接原对话 {sid}，完整记录见 {transcript_path_str}）\n\n{text}"
-                    )
-                } else {
-                    format!(
-                        "请续接之前的对话（原对话 ID: {sid}，完整记录见 {transcript_path_str}）。\n最近对话摘录：\n{recent_excerpt}\n\n用户的新追问：\n{text}"
-                    )
-                };
-
-                let mut body = serde_json::Map::new();
-                if let Some(pid) = &project_id {
-                    if !pid.starts_with("custom-") {
-                        body.insert("projectId".into(), json!(pid));
-                        if let Some(eid) = &environment_id {
-                            body.insert("environmentId".into(), json!(eid));
-                        }
-                    }
-                }
-                body.insert("title".into(), json!(next_title));
-                body.insert("prompt".into(), json!([{ "text": full_prompt }]));
-
-                let res = self
-                    .call_conversation_service("CreateConversation", Value::Object(body))
-                    .await?;
-                let conv = res
-                    .get("conversation")
-                    .ok_or_else(|| "CreateConversation returned no conversation".to_string())?;
-                let summary = conversation_json_to_summary(conv)
-                    .ok_or_else(|| "Invalid conversation payload".to_string())?;
-
-                self.last_sessions
-                    .write()
-                    .await
-                    .insert(summary.id.clone(), summary.clone());
-                self.bus
-                    .handle_adapter_frame(
-                        AGENT_ID,
-                        AdapterToHubFrame::GlobalEvent {
-                            event: json!({
-                                "type": "session.upsert",
-                                "session": summary,
-                            }),
-                        },
-                    )
-                    .await;
-
-                Ok(json!({
-                    "ok": true,
-                    "continued": true,
-                    "session": summary,
-                }))
+                self.send_user_message(sid, text).await?;
+                // Android switches conversations if the acknowledgement contains a session.
+                Ok(json!({ "ok": true }))
             }
             "cancelSession" => Err("Antigravity 本地接口暂不支持远程中断运行中的对话".into()),
             _ => Err(format!("Unsupported Antigravity RPC method: {method}")),
@@ -1345,13 +1443,14 @@ impl AntigravityAdapterState {
 pub fn spawn_antigravity_adapter(bus: Arc<HubBus>, cfg: AntigravityConfig) {
     tokio::spawn(async move {
         let live = cfg.has_live_api();
+        let Ok(http) = local_client() else {
+            tracing::error!("Antigravity 本机 HTTP 客户端初始化失败");
+            return;
+        };
         let state = Arc::new(AntigravityAdapterState {
             bus: Arc::clone(&bus),
             cfg,
-            http: Client::builder()
-                .no_proxy()
-                .build()
-                .unwrap_or_else(|_| Client::new()),
+            http,
             followed_sessions: RwLock::new(HashMap::new()),
             last_workspaces: RwLock::new(HashMap::new()),
             last_sessions: RwLock::new(HashMap::new()),
@@ -1459,4 +1558,282 @@ pub fn spawn_antigravity_adapter(bus: Arc<HubBus>, cfg: AntigravityConfig) {
             });
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::{HeaderMap, StatusCode, Uri};
+    use axum::{Json, Router};
+
+    const SID: &str = "10cb11bd-ea66-4ff9-b43b-6d35cfe530f9";
+    const MODELS: &str = "/exa.language_server_pb.LanguageServerService/GetAvailableModels";
+    const SEND: &str = "/exa.language_server_pb.LanguageServerService/SendUserCascadeMessage";
+
+    #[test]
+    fn only_loopback_endpoints_accept_credentials() {
+        assert_eq!(local_endpoint("localhost:1234"), local_endpoint("127.0.0.1:1234"));
+        assert!(local_endpoint("127.0.0.1:1234").is_some());
+        for host in ["host:80", "127.0.0.1:0", "localhost:80@host", "192.0.2.1:1234"] {
+            assert!(local_endpoint(host).is_none());
+        }
+    }
+
+    async fn mock_adapter(
+        model: &str,
+        send_status: StatusCode,
+        receipt: Value,
+    ) -> (AntigravityAdapterState, mpsc::UnboundedReceiver<(String, HeaderMap, Value)>) {
+        let models = json!({"response": {"defaultAgentModelId": model}});
+        mock_service(move |path| match path {
+            MODELS => (StatusCode::OK, models.clone()),
+            SEND => (send_status, receipt.clone()),
+            _ => (StatusCode::NOT_FOUND, json!({})),
+        }).await
+    }
+
+    async fn mock_service(
+        respond: impl Fn(&str) -> (StatusCode, Value) + Clone + Send + Sync + 'static,
+    ) -> (AntigravityAdapterState, mpsc::UnboundedReceiver<(String, HeaderMap, Value)>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let app = Router::new().fallback(move |uri: Uri, headers: HeaderMap, Json(body): Json<Value>| {
+            let _ = tx.send((uri.path().to_string(), headers, body));
+            let (status, result) = respond(uri.path());
+            async move { (status, Json(result)) }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let state = AntigravityAdapterState {
+            bus: HubBus::new("test".into()),
+            cfg: AntigravityConfig {
+                ls_address: Some(address.to_string()),
+                csrf_token: Some("test-only".into()),
+                app_data_dir: PathBuf::new(),
+            },
+            http: local_client().unwrap(),
+            followed_sessions: RwLock::default(),
+            last_workspaces: RwLock::default(),
+            last_sessions: RwLock::default(),
+        };
+        (state, rx)
+    }
+
+    #[tokio::test]
+    async fn sends_literal_text_once_to_original_conversation() {
+        let (state, mut calls) = mock_adapter("dynamic-model", StatusCode::OK, json!({})).await;
+        let text = "继续\n\"原文\" & %USERPROFILE% 🚀";
+        let params = json!({"sessionId": SID, "text": text, "mode": "queue"});
+        assert_eq!(state.handle_rpc("sendMessage", params).await.unwrap(), json!({"ok": true}));
+        let (path, _, body) = calls.try_recv().unwrap();
+        assert_eq!(path, MODELS);
+        assert_eq!(body, json!({}));
+        let (path, headers, body) = calls.try_recv().unwrap();
+        assert_eq!(path, SEND);
+        assert_eq!(headers["content-type"], "application/json");
+        assert_eq!(headers["connect-protocol-version"], "1");
+        assert_eq!(headers["x-antigravity-csrf-token"], "test-only");
+        assert_eq!(body, json!({
+            "cascadeId": SID,
+            "items": [{"text": text}],
+            "cascadeConfig": {"plannerConfig": {"planModel": "dynamic-model"}},
+        }));
+        assert!(calls.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn missing_model_or_blank_text_never_sends() {
+        let (state, mut calls) = mock_adapter(" ", StatusCode::OK, json!({})).await;
+        for text in [" ", "继续"] {
+            let params = json!({"sessionId": SID, "text": text});
+            assert!(state.handle_rpc("sendMessage", params).await.is_err());
+        }
+        assert_eq!(calls.try_recv().unwrap().0, MODELS);
+        assert!(calls.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn failed_send_never_retries_or_creates_another_conversation() {
+        for status in [StatusCode::BAD_REQUEST, StatusCode::NOT_FOUND, StatusCode::OK] {
+            let (state, mut calls) = mock_adapter("model", status, json!({"error": "private"})).await;
+            let params = json!({"sessionId": SID, "text": "继续"});
+            let err = state.handle_rpc("sendMessage", params).await.unwrap_err();
+            assert!(!err.contains("private"));
+            assert_eq!(calls.try_recv().unwrap().0, MODELS);
+            assert_eq!(calls.try_recv().unwrap().0, SEND);
+            assert!(calls.try_recv().is_err());
+        }
+    }
+
+    const STEPS: &str = "/exa.language_server_pb.LanguageServerService/GetCascadeTrajectorySteps";
+    const ANSWER: &str = "/exa.language_server_pb.LanguageServerService/HandleCascadeUserInteraction";
+
+    fn question_fixture() -> (Value, Value, Value) {
+        let spec = json!({"questions": [
+            {"question":"颜色", "options":[{"id":"r","text":"红"},{"id":"b","text":"蓝"}]},
+            {"question":"水果", "isMultiSelect":true,
+             "options":[{"id":"42","text":"苹果"},{"id":"x","text":"梨"}]}
+        ]});
+        let params = json!({"sessionId":SID,"questionAnswer":{
+            "callId": questions::call_id(12, &parse_user_question_args(&spec).unwrap()),
+            "answers":[{"selectedIndices":[1]},{"selectedIndices":[0,1],"writeInResponse":"香蕉"}]
+        }});
+        let step = json!({
+            "type":"CORTEX_STEP_TYPE_ASK_QUESTION","status":"CORTEX_STEP_STATUS_WAITING",
+            "metadata":{"sourceTrajectoryStepInfo":{"cascadeId":SID,"trajectoryId":"traj","stepIndex":12}},
+            "requestedInteraction":{"askQuestion":spec}
+        });
+        let expected = json!({"stepIndex":12,"trajectoryId":"traj","askQuestion":{"responses":[
+            {"question":"颜色","selectedOptionIds":["b"]},
+            {"question":"水果","selectedOptionIds":["42","x"],"writeInResponse":"香蕉"}
+        ]}});
+        (params, step, expected)
+    }
+
+    #[tokio::test]
+    async fn submits_option_ids_once_and_checks_the_completed_interaction() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        for confirmed in [true, false] {
+            let (params, waiting, expected) = question_fixture();
+            let posted = Arc::new(AtomicBool::new(false));
+            let mut done = waiting.clone();
+            done["status"] = json!("CORTEX_STEP_STATUS_DONE");
+            done["completedInteractions"] = json!([{"response": expected}]);
+            if !confirmed {
+                done["completedInteractions"][0]["response"]["askQuestion"]["responses"][0]["selectedOptionIds"] = json!(["r"]);
+            }
+            let (state, mut calls) = mock_service(move |path| match path {
+                STEPS => {
+                    let current = if posted.load(Ordering::SeqCst) { &done } else { &waiting };
+                    (StatusCode::OK, json!({"steps":[current]}))
+                }
+                ANSWER => {
+                    posted.store(true, Ordering::SeqCst);
+                    (StatusCode::OK, json!({}))
+                }
+                _ => (StatusCode::BAD_REQUEST, json!({})),
+            }).await;
+            let result = state.handle_rpc("sendMessage", params.clone()).await;
+            if confirmed {
+                assert_eq!(result.unwrap(), json!({"answered":true,"callId":params["questionAnswer"]["callId"]}));
+            } else {
+                assert!(result.is_err());
+            }
+            for (endpoint, body) in [
+                (STEPS, json!({"cascadeId":SID,"stepOffset":12})),
+                (ANSWER, json!({"cascadeId":SID,"interaction":expected})),
+                (STEPS, json!({"cascadeId":SID,"stepOffset":12})),
+            ] {
+                let (path, _, actual) = calls.try_recv().unwrap();
+                assert_eq!(path, endpoint);
+                assert_eq!(actual, body);
+            }
+            assert!(calls.try_recv().is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn stale_invalid_and_permission_requests_never_send() {
+        for cause in ["done", "permission", "changed", "wrong_step", "empty", "multiple", "out_of_range"] {
+            let (mut params, mut step, _) = question_fixture();
+            let selection = &mut params["questionAnswer"]["answers"][0]["selectedIndices"];
+            match cause {
+                "done" => step["status"] = json!("CORTEX_STEP_STATUS_DONE"),
+                "permission" => step["requestedInteraction"] = json!({"permission":{}}),
+                "changed" => step["requestedInteraction"]["askQuestion"]["questions"][0]["options"][1]["text"] = json!("绿"),
+                "wrong_step" => step["metadata"]["sourceTrajectoryStepInfo"]["stepIndex"] = json!(13),
+                "empty" => *selection = json!([]),
+                "multiple" => *selection = json!([0,1]),
+                _ => *selection = json!([2]),
+            }
+            let (state, mut calls) = mock_service(move |_| (StatusCode::OK, json!({"steps":[step]}))).await;
+            assert!(state.handle_rpc("sendMessage", params).await.is_err(), "{cause}");
+            assert_eq!(calls.try_recv().unwrap().0, STEPS);
+            assert!(calls.try_recv().is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn ambiguous_answer_never_retries_or_falls_back_to_chat() {
+        let (params, step, _) = question_fixture();
+        let (state, mut calls) = mock_service(move |path| match path {
+            STEPS => (StatusCode::OK, json!({"steps":[step]})),
+            _ => (StatusCode::INTERNAL_SERVER_ERROR, json!({})),
+        }).await;
+        assert!(state.handle_rpc("sendMessage", params).await.is_err());
+        assert_eq!(calls.try_recv().unwrap().0, STEPS);
+        assert_eq!(calls.try_recv().unwrap().0, ANSWER);
+        assert!(calls.try_recv().is_err());
+    }
+
+    #[test]
+    fn only_a_matching_completed_tool_result_resolves_a_question() {
+        let planner = json!({"step_index":10,"type":"PLANNER_RESPONSE","tool_calls":[
+            {"name":"update_steps"},
+            {"name":"ask_question","args":{"questions":[{"question":"选哪个？","options":["一","二"]}]}}
+        ]});
+        let other = json!({"step_index":11,"source":"MODEL","type":"GENERIC","status":"DONE","content":"A1: 其他输出"});
+        let text = json!({"step_index":13,"source":"USER_EXPLICIT","type":"USER_INPUT","content":"B. 二"});
+        let prefix = format!("{planner}\n{other}\n{text}");
+        let msgs = parse_transcript_str(&prefix, false);
+        assert!(matches!(msgs[0].blocks[1], MessageBlock::UserQuestion { answered:false, .. }));
+        let result = json!({"step_index":12,"source":"MODEL","type":"GENERIC","status":"DONE","content":"A1: 二"});
+        let msgs = parse_transcript_str(&format!("{prefix}\n{result}"), false);
+        let MessageBlock::UserQuestion { call_id, answered:true, .. } = &msgs[0].blocks[1] else { panic!() };
+        assert_eq!(questions::step_index(call_id), Some(12));
+        assert!(matches!(&msgs[3].blocks[0], MessageBlock::ToolResult {call_id:id, ..} if id==call_id));
+    }
+
+    #[test]
+    fn parses_antigravity_ask_question_and_marks_answered() {
+        let q_json = serde_json::to_string(&json!([
+            {
+                "question": "请选择一个方案",
+                "options": ["选项一", "选项二", "选项三", "选项四"],
+                "is_multi_select": false
+            }
+        ]))
+        .unwrap();
+        let line1 = json!({
+            "step_index": 10,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "created_at": "2026-12-26T14:00:00Z",
+            "tool_calls": [{
+                "name": "ask_question",
+                "args": { "questions": q_json }
+            }]
+        })
+        .to_string();
+        let unanswered = parse_transcript_str(&line1, false);
+        assert_eq!(unanswered.len(), 1);
+        match &unanswered[0].blocks[0] {
+            MessageBlock::UserQuestion { questions, answered, .. } => {
+                assert!(!answered);
+                assert_eq!(questions.as_array().unwrap().len(), 1);
+                assert_eq!(questions[0]["options"].as_array().unwrap().len(), 4);
+            }
+            other => panic!("expected UserQuestion, got {other:?}"),
+        }
+
+        let line2 = json!({
+            "step_index": 11,
+            "source": "MODEL",
+            "type": "GENERIC",
+            "status": "DONE",
+            "created_at": "2026-12-26T14:01:00Z",
+            "content": "Duration: 5s\nA1: 选项二"
+        })
+        .to_string();
+        let combined = format!("{line1}\n{line2}");
+        let resolved = parse_transcript_str(&combined, false);
+        match &resolved[0].blocks[0] {
+            MessageBlock::UserQuestion { answered, answer_summary, .. } => {
+                assert!(*answered);
+                assert_eq!(answer_summary.as_deref(), Some("A1: 选项二"));
+            }
+            other => panic!("expected answered UserQuestion, got {other:?}"),
+        }
+    }
 }

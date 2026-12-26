@@ -1,0 +1,8 @@
+{
+  "AGENTS.md": { "target": 2600, "ceiling": 3200 },
+  "docs/AGENTS.md": { "target": 2600, "ceiling": 3500 },
+  "docs/architecture.md": { "target": 4400, "ceiling": 5600 },
+  "docs/glossary.md": { "target": 2800, "ceiling": 4200 },
+  "docs/defensive-patterns.md": { "target": 3200, "ceiling": 4800 },
+  ".agents/notes/README.md": { "target": 2800, "ceiling": 4000 }
+}

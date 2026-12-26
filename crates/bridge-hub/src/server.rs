@@ -26,7 +26,11 @@ use crate::e2ee::{
 use crate::network::{discover_detailed_endpoints, discover_endpoints};
 use crate::pairing::{encode_pairing_uri, render_pairing_page_html, render_terminal_qr};
 use crate::tunnel::{TunnelConfig, TunnelController};
-use crate::voice::{VoiceAsrService, VoiceTranscribeRequest};
+use crate::voice::{
+    load_voice_asr_config, load_voice_polish_config, save_voice_asr_config,
+    save_voice_polish_config, voice_asr_info_json, voice_polish_public_json, VoiceAsrConfig,
+    VoiceAsrService, VoicePolishConfig, VoiceTranscribeRequest,
+};
 
 #[derive(Clone)]
 pub struct AppState {
@@ -231,6 +235,8 @@ fn build_router(state: AppState) -> Router {
         .route("/api/v1/host/agents", get(get_host_agents))
         .route("/api/v1/host/agents/{agent_id}/launch", post(post_launch_host_agent))
         .route("/api/v1/host/tunnel", get(get_host_tunnel).post(post_host_tunnel))
+        .route("/api/v1/host/voice-asr", get(get_voice_asr).post(post_voice_asr))
+        .route("/api/v1/host/voice-polish", get(get_voice_polish).post(post_voice_polish))
         .route(
             "/api/v1/voice/transcribe",
             post(post_voice_transcribe).layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
@@ -689,6 +695,43 @@ async fn dispatch_e2ee_inner(
                 Err(e) => (400, json!({ "error": format!("Invalid tunnel config: {e}") })),
             }
         }
+        ("GET", ["api", "v1", "host", "voice-asr"]) => {
+            let cfg = load_voice_asr_config();
+            (200, voice_asr_info_json(&cfg))
+        }
+        ("POST", ["api", "v1", "host", "voice-asr"]) => {
+            let Some(val) = body else {
+                return (400, json!({ "error": "Missing voice ASR config body" }));
+            };
+            match serde_json::from_value::<VoiceAsrConfig>(val) {
+                Ok(cfg) => match save_voice_asr_config(cfg) {
+                    Ok(saved) => {
+                        if saved.provider == "local_sensevoice" {
+                            state.voice.prewarm();
+                        }
+                        (200, voice_asr_info_json(&saved))
+                    }
+                    Err(e) => (400, json!({ "error": e })),
+                },
+                Err(e) => (400, json!({ "error": format!("Invalid voice ASR config: {e}") })),
+            }
+        }
+        ("GET", ["api", "v1", "host", "voice-polish"]) => {
+            let cfg = load_voice_polish_config();
+            (200, voice_polish_public_json(&cfg))
+        }
+        ("POST", ["api", "v1", "host", "voice-polish"]) => {
+            let Some(val) = body else {
+                return (400, json!({ "error": "Missing voice polish config body" }));
+            };
+            match serde_json::from_value::<VoicePolishConfig>(val) {
+                Ok(cfg) => match save_voice_polish_config(cfg) {
+                    Ok(saved) => (200, voice_polish_public_json(&saved)),
+                    Err(e) => (400, json!({ "error": e })),
+                },
+                Err(e) => (400, json!({ "error": format!("Invalid voice polish config: {e}") })),
+            }
+        }
         ("POST", ["api", "v1", "voice", "transcribe"]) => {
             let Some(val) = body else {
                 return (400, json!({ "error": "Missing body" }));
@@ -1080,6 +1123,55 @@ async fn post_host_tunnel(
             let live_url = state.public_url.read().await.clone();
             Json(state.tunnel.info_json(live_url).await).into_response()
         }
+        Err(msg) => err_response(400, msg),
+    }
+}
+
+async fn get_voice_asr(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(e) = require_auth(&state, &headers) {
+        return e;
+    }
+    let cfg = load_voice_asr_config();
+    Json(voice_asr_info_json(&cfg)).into_response()
+}
+
+async fn post_voice_asr(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<VoiceAsrConfig>,
+) -> Response {
+    if let Err(e) = require_auth(&state, &headers) {
+        return e;
+    }
+    match save_voice_asr_config(body) {
+        Ok(saved) => {
+            if saved.provider == "local_sensevoice" {
+                state.voice.prewarm();
+            }
+            Json(voice_asr_info_json(&saved)).into_response()
+        }
+        Err(msg) => err_response(400, msg),
+    }
+}
+
+async fn get_voice_polish(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(e) = require_auth(&state, &headers) {
+        return e;
+    }
+    let cfg = load_voice_polish_config();
+    Json(voice_polish_public_json(&cfg)).into_response()
+}
+
+async fn post_voice_polish(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<VoicePolishConfig>,
+) -> Response {
+    if let Err(e) = require_auth(&state, &headers) {
+        return e;
+    }
+    match save_voice_polish_config(body) {
+        Ok(saved) => Json(voice_polish_public_json(&saved)).into_response(),
         Err(msg) => err_response(400, msg),
     }
 }
@@ -1530,6 +1622,17 @@ async fn handle_mobile_ws(
         }
     });
 
+    let (voice_tx, mut voice_rx) = mpsc::unbounded_channel::<Value>();
+    let voice_svc = Arc::clone(&state.voice);
+    let tx_voice = tx.clone();
+    let voice_worker = tokio::spawn(async move {
+        while let Some(val) = voice_rx.recv().await {
+            if let Some(reply) = voice_svc.handle_ws_frame(val).await {
+                let _ = tx_voice.send(reply.to_string());
+            }
+        }
+    });
+
     let mut last_c2s_seq: u64 = 0;
     while let Some(Ok(msg)) = stream.next().await {
         if let Message::Text(text) = msg {
@@ -1573,10 +1676,17 @@ async fn handle_mobile_ws(
                             .await;
                     }
                 }
+            } else if let Ok(val) = serde_json::from_str::<Value>(plain_str.as_str()) {
+                let kind = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                if kind.starts_with("voice.") {
+                    let _ = voice_tx.send(val);
+                }
             }
         }
     }
 
+    drop(voice_tx);
+    voice_worker.abort();
     state.bus.unregister_client(&client_id).await;
     writer.abort();
 }

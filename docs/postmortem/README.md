@@ -1,0 +1,12 @@
+# 事故复盘（Post-mortems）
+
+本目录记录本不该漏到真实使用中的隐蔽、高代价或系统性故障。它与 [Agent Notes](../../.agents/notes/README.md) 的区别在于：Agent Notes 记录主动的设计取舍，而 Postmortem 面向已发生的事故，回答四个问题：**坏了什么 → 底层根因机制 → 为什么当时的防线没拦住 → 新增了什么硬性护栏**。
+
+每篇复盘必须以 **30 秒摘要（Executive summary）** 开头，随后给出根因、逃逸分析与可复查的护栏链接。
+
+| 编号 | 标题 | 核心护栏 |
+|---|---|---|
+| [0001](0001-windows-job-object-kills-background-hub.md) | Windows 终端 Job Object 连带杀掉后台 Rust Hub 与隧道进程 | WMI 脱离会话拉起 + [防御模式 #1](../defensive-patterns.md) |
+| [0002](0002-proxy-not-propagated-breaks-rendezvous.md) | 系统代理未透传导致 `ntfy.sh` 无线寻址通道失效 | `start-hub-silent.vbs` 代理注入 + [防御模式 #2](../defensive-patterns.md) |
+| [0003](0003-voice-worker-startup-timeout-loop.md) | 语音模型冷加载 29.8 秒撞上 20 秒启动超时引发反复重启死循环 | 启动即回报 `ready` + 后台预热 + [防御模式 #6](../defensive-patterns.md) |
+| [0004](0004-antigravity-question-ack.md) | 手机显示已回答，反重力仍在等待 | 绑定提问步骤并核对工具完成记录 |

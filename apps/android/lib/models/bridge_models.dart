@@ -238,14 +238,49 @@ class BridgeSessionSummary {
       );
 }
 
+class UserQuestionItem {
+  final String question;
+  final List<String> options;
+  final bool isMultiSelect;
+
+  const UserQuestionItem({
+    required this.question,
+    required this.options,
+    this.isMultiSelect = false,
+  });
+
+  factory UserQuestionItem.fromJson(Map<String, dynamic> json) {
+    final rawOpts = json['options'];
+    final opts = <String>[];
+    if (rawOpts is List) {
+      for (final o in rawOpts) {
+        if (o is String && o.trim().isNotEmpty) {
+          opts.add(o.trim());
+        } else if (o is Map) {
+          final label = (o['label'] ?? o['text'] ?? o['value'] ?? '').toString().trim();
+          if (label.isNotEmpty) opts.add(label);
+        }
+      }
+    }
+    return UserQuestionItem(
+      question: (json['question'] ?? '').toString().trim(),
+      options: opts,
+      isMultiSelect: json['isMultiSelect'] == true || json['is_multi_select'] == true,
+    );
+  }
+}
+
 class MessageBlock {
-  final String type; // text | reasoning | tool_call | tool_result
+  final String type; // text | reasoning | tool_call | tool_result | user_question
   final String text;
   final String callId;
   final String name;
   final bool isError;
   final bool truncated;
   final int totalChars;
+  final List<UserQuestionItem> questions;
+  final bool answered;
+  final String? answerSummary;
 
   const MessageBlock({
     required this.type,
@@ -255,16 +290,67 @@ class MessageBlock {
     this.isError = false,
     this.truncated = false,
     this.totalChars = 0,
+    this.questions = const [],
+    this.answered = false,
+    this.answerSummary,
   });
+
+  static List<UserQuestionItem> parseQuestionsValue(dynamic raw) {
+    dynamic decoded = raw;
+    if (raw is String && raw.trim().isNotEmpty) {
+      try {
+        decoded = jsonDecode(raw);
+      } catch (_) {
+        return const [];
+      }
+    }
+    if (decoded is! List) return const [];
+    return decoded
+        .whereType<Map>()
+        .map((m) => UserQuestionItem.fromJson(m.cast<String, dynamic>()))
+        .where((q) => q.question.isNotEmpty)
+        .toList();
+  }
 
   factory MessageBlock.fromJson(Map<String, dynamic> json) {
     final type = (json['type'] ?? 'text').toString();
+    if (type == 'user_question') {
+      return MessageBlock(
+        type: 'user_question',
+        callId: (json['callId'] ?? '').toString(),
+        questions: parseQuestionsValue(json['questions']),
+        answered: json['answered'] == true,
+        answerSummary: json['answerSummary']?.toString(),
+      );
+    }
     if (type == 'tool_call') {
+      final name = (json['name'] ?? 'tool').toString();
+      final preview = (json['argumentsPreview'] ?? '').toString();
+      final lower = name.toLowerCase();
+      if (lower == 'ask_question' ||
+          lower == 'askuserquestion' ||
+          lower == 'ask_user_question' ||
+          lower == 'request_user_input') {
+        try {
+          final parsedArgs = jsonDecode(preview);
+          if (parsedArgs is Map) {
+            final qs = parseQuestionsValue(parsedArgs['questions']);
+            if (qs.isNotEmpty) {
+              return MessageBlock(
+                type: 'user_question',
+                callId: (json['callId'] ?? '').toString(),
+                name: name,
+                questions: qs,
+              );
+            }
+          }
+        } catch (_) {}
+      }
       return MessageBlock(
         type: type,
         callId: (json['callId'] ?? '').toString(),
-        name: (json['name'] ?? 'tool').toString(),
-        text: (json['argumentsPreview'] ?? '').toString(),
+        name: name,
+        text: preview,
         truncated: json['argumentsTruncated'] == true,
       );
     }
@@ -568,4 +654,113 @@ class HostTunnelInfo {
           .toList(),
     );
   }
+}
+
+class VoiceAsrConfig {
+  final String provider;
+  final String providerName;
+  final String baseUrl;
+  final String model;
+  final String apiKey;
+  final bool apiKeySet;
+  final String apiKeyHint;
+
+  const VoiceAsrConfig({
+    this.provider = 'local_sensevoice',
+    this.providerName = '',
+    this.baseUrl = '',
+    this.model = '',
+    this.apiKey = '',
+    this.apiKeySet = false,
+    this.apiKeyHint = '',
+  });
+
+  Map<String, dynamic> toRequestJson() => {
+        'provider': provider,
+        'baseUrl': baseUrl,
+        'model': model,
+        'apiKey': apiKey,
+      };
+
+  factory VoiceAsrConfig.fromJson(Map<String, dynamic> json) => VoiceAsrConfig(
+        provider: (json['provider'] ?? 'local_sensevoice').toString(),
+        providerName: (json['providerName'] ?? '').toString(),
+        baseUrl: (json['baseUrl'] ?? '').toString(),
+        model: (json['model'] ?? '').toString(),
+        apiKeySet: json['apiKeySet'] == true,
+        apiKeyHint: (json['apiKeyHint'] ?? '').toString(),
+      );
+}
+
+class VoiceAsrProviderInfo {
+  final String id;
+  final String name;
+  final String category;
+  final String badge;
+  final String summary;
+  final String requirements;
+  final String defaultBaseUrl;
+  final String defaultModel;
+  final bool requiresApiKey;
+  final bool editableEndpoint;
+  final bool available;
+
+  const VoiceAsrProviderInfo({
+    required this.id,
+    required this.name,
+    required this.category,
+    required this.badge,
+    required this.summary,
+    required this.requirements,
+    required this.defaultBaseUrl,
+    required this.defaultModel,
+    required this.requiresApiKey,
+    required this.editableEndpoint,
+    required this.available,
+  });
+
+  factory VoiceAsrProviderInfo.fromJson(Map<String, dynamic> json) => VoiceAsrProviderInfo(
+        id: (json['id'] ?? '').toString(),
+        name: (json['name'] ?? json['id'] ?? '').toString(),
+        category: (json['category'] ?? 'free_cloud').toString(),
+        badge: (json['badge'] ?? '').toString(),
+        summary: (json['summary'] ?? '').toString(),
+        requirements: (json['requirements'] ?? '').toString(),
+        defaultBaseUrl: (json['defaultBaseUrl'] ?? '').toString(),
+        defaultModel: (json['defaultModel'] ?? '').toString(),
+        requiresApiKey: json['requiresApiKey'] == true,
+        editableEndpoint: json['editableEndpoint'] == true,
+        available: json['available'] == true,
+      );
+}
+
+class HostVoiceAsrInfo {
+  final VoiceAsrConfig config;
+  final bool localAvailable;
+  final List<VoiceAsrProviderInfo> providers;
+
+  const HostVoiceAsrInfo({
+    required this.config,
+    required this.localAvailable,
+    required this.providers,
+  });
+
+  String get currentProviderName {
+    if (config.providerName.isNotEmpty) return config.providerName;
+    for (final p in providers) {
+      if (p.id == config.provider) return p.name;
+    }
+    return config.provider;
+  }
+
+  factory HostVoiceAsrInfo.fromJson(Map<String, dynamic> json) => HostVoiceAsrInfo(
+        config: VoiceAsrConfig.fromJson(
+          (json['config'] as Map?)?.cast<String, dynamic>() ?? const <String, dynamic>{},
+        ),
+        localAvailable: json['localAvailable'] == true,
+        providers: (json['providers'] as List? ?? const [])
+            .whereType<Map>()
+            .map((e) => VoiceAsrProviderInfo.fromJson(e.cast<String, dynamic>()))
+            .toList(),
+      );
 }

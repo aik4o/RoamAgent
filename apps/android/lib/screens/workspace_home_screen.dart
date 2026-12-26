@@ -38,19 +38,21 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
   String? _selectedAgentId;
   String? _drawerAgentFilter;
   String _drawerQuery = '';
+  String? _activeDraftKey;
+  bool _restoringDraft = false;
+  bool _pendingInitialDraftRestore = false;
 
   static const _deviceChannel = MethodChannel('agent_bridge/device');
 
   bool _loadingSession = false;
   bool _sending = false;
+  bool _hasInputText = false;
   bool _recording = false;
   bool _transcribing = false;
-  bool _partialBusy = false;
   double _micLevel = 0.0;
-  String _voiceBaseText = '';
-  String _lastLiveDraft = '';
+  DateTime? _recordingStartedAt;
+  int _recordingSeconds = 0;
   String? _voiceNotice;
-  Timer? _liveStreamTimer;
   Timer? _micLevelTimer;
   Timer? _voiceNoticeTimer;
   String? _sessionError;
@@ -66,9 +68,105 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
       reverseDuration: const Duration(milliseconds: 95),
     )..addListener(_onDrawerAnimChanged);
     _lastHostId = widget.controller.hostConfig?.id;
+    _input.addListener(_onInputChanged);
     _scroll.addListener(_onScroll);
     widget.controller.addListener(_onControllerChanged);
+    widget.settings.addListener(_onSettingsChanged);
     _syncDefaultSelections();
+    _activeDraftKey = _currentDraftKey();
+    if (_activeDraftKey != null) {
+      if (widget.settings.draftsLoaded) {
+        final saved = widget.settings.inputDraftFor(_activeDraftKey!);
+        if (saved.isNotEmpty) {
+          _setInputTextFromDraft(saved);
+        }
+      } else {
+        _pendingInitialDraftRestore = true;
+      }
+    }
+  }
+
+  String _sessionDraftKey(String hostId, String agentId, String sessionId) =>
+      'host::$hostId::session::$agentId::$sessionId';
+
+  String? _currentDraftKey() {
+    final hostId = widget.controller.hostConfig?.id ?? _lastHostId;
+    if (hostId == null || hostId.isEmpty) return null;
+    final sid = _activeSessionId;
+    if (sid != null && sid.isNotEmpty) {
+      return _sessionDraftKey(hostId, _effectiveAgentId, sid);
+    }
+    return 'host::$hostId::new::$_effectiveAgentId::${_selectedWorkspaceId ?? ''}';
+  }
+
+  void _setInputTextFromDraft(String text) {
+    _restoringDraft = true;
+    _input.value = TextEditingValue(
+      text: text,
+      selection: TextSelection.collapsed(offset: text.length),
+    );
+    _restoringDraft = false;
+    final hasText = text.isNotEmpty;
+    if (hasText != _hasInputText && mounted) {
+      setState(() => _hasInputText = hasText);
+    } else {
+      _hasInputText = hasText;
+    }
+  }
+
+  void _onInputChanged() {
+    final hasText = _input.text.isNotEmpty;
+    if (hasText != _hasInputText && mounted) {
+      setState(() => _hasInputText = hasText);
+    } else {
+      _hasInputText = hasText;
+    }
+    if (_restoringDraft) return;
+    final key = _activeDraftKey ?? _currentDraftKey();
+    if (key == null) return;
+    _activeDraftKey = key;
+    widget.settings.setInputDraft(key, _input.text);
+  }
+
+  void _clearInputText() {
+    _input.value = TextEditingValue.empty;
+    if (_hasInputText && mounted) {
+      setState(() => _hasInputText = false);
+    } else {
+      _hasInputText = false;
+    }
+    final key = _activeDraftKey ?? _currentDraftKey();
+    if (key != null) {
+      unawaited(widget.settings.removeInputDraft(key));
+    }
+  }
+
+  void _onSettingsChanged() {
+    if (!_pendingInitialDraftRestore || !widget.settings.draftsLoaded) return;
+    _pendingInitialDraftRestore = false;
+    final key = _activeDraftKey ?? _currentDraftKey();
+    if (key == null) return;
+    _activeDraftKey = key;
+    if (_input.text.isEmpty) {
+      final saved = widget.settings.inputDraftFor(key);
+      if (saved.isNotEmpty) {
+        _setInputTextFromDraft(saved);
+      }
+    }
+  }
+
+  void _syncDraftContext({bool saveCurrent = true, bool flush = true}) {
+    final nextKey = _currentDraftKey();
+    if (nextKey == _activeDraftKey) return;
+    if (saveCurrent && _activeDraftKey != null) {
+      widget.settings.setInputDraft(_activeDraftKey!, _input.text);
+    }
+    _activeDraftKey = nextKey;
+    final restored = nextKey == null ? '' : widget.settings.inputDraftFor(nextKey);
+    _setInputTextFromDraft(restored);
+    if (flush) {
+      widget.settings.flushInputDrafts();
+    }
   }
 
   void _onDrawerAnimChanged() {
@@ -99,7 +197,13 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
 
   void _onControllerChanged() {
     final currentHostId = widget.controller.hostConfig?.id;
+    var hostSwitched = false;
     if (currentHostId != _lastHostId) {
+      hostSwitched = true;
+      if (_activeDraftKey != null) {
+        widget.settings.setInputDraft(_activeDraftKey!, _input.text);
+        widget.settings.flushInputDrafts();
+      }
       _lastHostId = currentHostId;
       setState(() {
         _activeSessionId = null;
@@ -110,16 +214,42 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
         _sessionError = null;
       });
     }
+    final prevAgent = _selectedAgentId;
+    final prevWorkspace = _selectedWorkspaceId;
     _syncDefaultSelections();
+    if (hostSwitched) {
+      _syncDraftContext(saveCurrent: false);
+    } else if (_activeSessionId == null &&
+        (prevAgent != _selectedAgentId || prevWorkspace != _selectedWorkspaceId)) {
+      final nextKey = _currentDraftKey();
+      if (nextKey != _activeDraftKey) {
+        if (_input.text.isEmpty) {
+          _syncDraftContext(saveCurrent: false, flush: false);
+        } else {
+          final oldKey = _activeDraftKey;
+          _activeDraftKey = nextKey;
+          if (oldKey != null) {
+            widget.settings.setInputDraft(oldKey, '');
+          }
+          if (nextKey != null) {
+            widget.settings.setInputDraft(nextKey, _input.text);
+          }
+        }
+      }
+    }
     // If the currently open session was deleted/archived (from desktop or mobile),
     // smoothly fall back to a fresh new-chat composer.
     if (_activeSessionId != null &&
         !widget.controller.sessions.any((s) => s.id == _activeSessionId)) {
+      if (_activeDraftKey != null) {
+        widget.settings.removeInputDraft(_activeDraftKey!);
+      }
       widget.controller.setActiveViewingSession(null);
       setState(() {
         _activeSessionId = null;
         _sessionError = null;
       });
+      _syncDraftContext(saveCurrent: false);
     }
   }
 
@@ -212,6 +342,9 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
   }
 
   Future<void> _selectExistingSession(BridgeSessionSummary session) async {
+    if (_recording) {
+      unawaited(_cancelVoiceRecording());
+    }
     final previous = _activeSession;
     if (previous != null && previous.id != session.id) {
       widget.controller.closeSession(previous);
@@ -227,6 +360,7 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
       _olderLoadArmed = true;
       _lastOlderLoadAt = null;
     });
+    _syncDraftContext();
     if (_isDrawerOpen || _drawerController.value > 0) {
       _closeDrawer();
     }
@@ -248,6 +382,9 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
   }
 
   void _startNewChat({String? agentId, String? workspaceId, bool closeDrawer = false}) {
+    if (_recording) {
+      unawaited(_cancelVoiceRecording());
+    }
     final previous = _activeSession;
     if (previous != null) {
       widget.controller.closeSession(previous);
@@ -269,29 +406,10 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
         _selectedWorkspaceId = agentWs.isNotEmpty ? agentWs.first.id : null;
       }
     });
+    _syncDraftContext();
     if (closeDrawer && (_isDrawerOpen || _drawerController.value > 0)) {
       _closeDrawer();
     }
-  }
-
-  String _buildVoiceContextSnippet() {
-    final active = _activeSession;
-    final parts = <String>[];
-    if (active != null && active.title.isNotEmpty) {
-      parts.add(active.title);
-      final msgs = widget.controller.messagesFor(active.id);
-      final recent = msgs.length > 4 ? msgs.sublist(msgs.length - 4) : msgs;
-      for (final m in recent) {
-        for (final b in m.blocks) {
-          if (b.type == 'text' && b.text.trim().isNotEmpty) {
-            final clean = b.text.replaceAll(RegExp(r'\s+'), ' ').trim();
-            parts.add(clean.length > 120 ? clean.substring(0, 120) : clean);
-          }
-        }
-      }
-    }
-    final joined = parts.join(' | ');
-    return joined.length > 360 ? joined.substring(joined.length - 360) : joined;
   }
 
   String _composeVoiceText(String base, String speech) {
@@ -301,9 +419,13 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
     return '$base $cleanSpeech';
   }
 
+  String _formatRecordingDuration(int seconds) {
+    final m = (seconds ~/ 60).toString().padLeft(2, '0');
+    final s = (seconds % 60).toString().padLeft(2, '0');
+    return '$m:$s';
+  }
+
   void _stopVoiceTimers() {
-    _liveStreamTimer?.cancel();
-    _liveStreamTimer = null;
     _micLevelTimer?.cancel();
     _micLevelTimer = null;
   }
@@ -317,74 +439,40 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
     });
   }
 
-  Future<void> _pollLivePartial() async {
-    if (!_recording || _partialBusy) return;
-    _partialBusy = true;
-    try {
-      final peek = await _deviceChannel.invokeMapMethod<String, dynamic>('peekRecording');
-      if (!_recording || peek == null) return;
-      final wav = peek['wav'];
-      if (wav is! Uint8List || wav.length < 3244) return;
-      final vocab = <String>[
-        for (final w in widget.controller.workspaces.take(12)) w.title,
-        for (final a in widget.controller.agents) a.displayName,
-      ];
-      final res = await widget.controller.transcribeVoice(
-        wavBytes: wav,
-        mode: 'partial',
-        language: widget.settings.voiceLanguage,
-        projectTitle: _selectedWorkspace?.title,
-        agentName: _shortAgentName(_effectiveAgentId),
-        recentContext: _buildVoiceContextSnippet(),
-        vocabHints: vocab,
-      );
-      if (!_recording || !mounted) return;
-      final partial = (res['text'] ?? '').toString().trim();
-      if (partial.isNotEmpty) {
-        _lastLiveDraft = partial;
-        final next = _composeVoiceText(_voiceBaseText, partial);
-        if (_input.text != next) {
-          _input.text = next;
-          _input.selection = TextSelection.collapsed(offset: next.length);
-        }
-      }
-    } catch (_) {
-      // Live preview failure is non-fatal; next tick or final pass will recover
-    } finally {
-      _partialBusy = false;
-    }
-  }
-
   Future<void> _toggleVoiceRecording() async {
     if (_transcribing || _sending) return;
     if (!_recording) {
       try {
         await _deviceChannel.invokeMethod('startRecording');
         if (!mounted) return;
-        _voiceBaseText = _input.text;
-        _lastLiveDraft = '';
-        _partialBusy = false;
+        _recordingStartedAt = DateTime.now();
         _voiceNoticeTimer?.cancel();
         setState(() {
           _recording = true;
+          _recordingSeconds = 0;
           _micLevel = 0.0;
           _voiceNotice = null;
         });
 
-        // Smooth live mic level bar (every 120ms)
-        _micLevelTimer = Timer.periodic(const Duration(milliseconds: 120), (_) async {
+        // Smooth live mic level bar & recording timer (every 150ms) — never overwrites input text
+        _micLevelTimer = Timer.periodic(const Duration(milliseconds: 150), (_) async {
           if (!_recording || !mounted) return;
+          final elapsed = _recordingStartedAt == null
+              ? 0
+              : DateTime.now().difference(_recordingStartedAt!).inSeconds;
           try {
             final lvl = await _deviceChannel.invokeMethod<double>('getAudioLevel');
-            if (_recording && mounted && lvl != null) {
-              setState(() => _micLevel = lvl.clamp(0.0, 1.0));
+            if (_recording && mounted) {
+              setState(() {
+                if (lvl != null) _micLevel = lvl.clamp(0.0, 1.0);
+                _recordingSeconds = elapsed;
+              });
             }
-          } catch (_) {}
-        });
-
-        // Real-time streaming preview while speaking (every 750ms)
-        _liveStreamTimer = Timer.periodic(const Duration(milliseconds: 750), (_) {
-          _pollLivePartial();
+          } catch (_) {
+            if (_recording && mounted && elapsed != _recordingSeconds) {
+              setState(() => _recordingSeconds = elapsed);
+            }
+          }
         });
       } on PlatformException catch (e) {
         if (mounted) {
@@ -402,59 +490,48 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
       return;
     }
 
-    // Stop recording -> run Stage 2 context-aware smart polish on full audio
+    // Stop recording -> submit complete 16kHz WAV to configured ASR provider
     _stopVoiceTimers();
+    _recordingStartedAt = null;
     setState(() {
       _recording = false;
       _transcribing = true;
       _micLevel = 0.0;
+      _recordingSeconds = 0;
     });
     try {
-      final raw = await _deviceChannel.invokeMethod<Uint8List>('stopRecording');
-      if (raw == null || raw.length < 44) {
-        throw Exception('未检测到有效语音');
+      final wav = await _deviceChannel.invokeMethod<Uint8List>('stopRecording');
+      if (wav == null || wav.length < 1644) {
+        throw Exception('录音时间过短，请重试');
       }
-      final vocab = <String>[
-        for (final w in widget.controller.workspaces.take(12)) w.title,
-        for (final a in widget.controller.agents) a.displayName,
-      ];
       final res = await widget.controller.transcribeVoice(
-        wavBytes: raw,
+        wavBytes: wav,
         mode: 'final',
-        draftText: _lastLiveDraft,
         language: widget.settings.voiceLanguage,
-        projectTitle: _selectedWorkspace?.title,
-        agentName: _shortAgentName(_effectiveAgentId),
-        recentContext: _buildVoiceContextSnippet(),
-        vocabHints: vocab,
       );
       if (!mounted) return;
       final finalText = (res['text'] ?? '').toString().trim();
-      final effective = finalText.isNotEmpty ? finalText : _lastLiveDraft;
-      if (effective.isEmpty) {
+      if (finalText.isEmpty) {
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(content: Text('未识别到清晰语音，请靠近麦克风重试')),
         );
       } else {
-        final next = _composeVoiceText(_voiceBaseText, effective);
-        _input.text = next;
-        _input.selection = TextSelection.collapsed(offset: next.length);
-        final polished = res['polished'] == true ||
-            (_lastLiveDraft.isNotEmpty && effective != _lastLiveDraft);
-        if (polished) {
-          _showVoiceNotice('已结合上下文智能精修');
-        }
+        // Append to CURRENT input text (respecting any manual edits or deletions)
+        final next = _composeVoiceText(_input.text, finalText);
+        _input.value = TextEditingValue(
+          text: next,
+          selection: TextSelection.collapsed(offset: next.length),
+        );
+        final label = (res['engineLabel'] ?? '').toString().trim();
+        final ms = (res['durationMs'] as num?)?.toInt();
+        final prefix = label.isNotEmpty ? label : '识别完成';
+        _showVoiceNotice(ms != null ? '$prefix (${ms}ms)' : prefix);
       }
     } catch (e) {
       if (mounted) {
-        // Keep any live draft already shown instead of discarding user speech
-        if (_lastLiveDraft.isNotEmpty) {
-          _showVoiceNotice('已保留实时识别结果');
-        } else {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(content: Text('语音识别失败: $e')),
-          );
-        }
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('语音识别失败: $e')),
+        );
       }
     } finally {
       if (mounted) setState(() => _transcribing = false);
@@ -464,13 +541,12 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
   Future<void> _cancelVoiceRecording() async {
     if (!_recording) return;
     _stopVoiceTimers();
+    _recordingStartedAt = null;
     setState(() {
       _recording = false;
       _micLevel = 0.0;
+      _recordingSeconds = 0;
     });
-    _input.text = _voiceBaseText;
-    _input.selection = TextSelection.collapsed(offset: _voiceBaseText.length);
-    _lastLiveDraft = '';
     try {
       await _deviceChannel.invokeMethod('cancelRecording');
     } catch (_) {}
@@ -511,7 +587,11 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
     final text = _input.text.trim();
     if (text.isEmpty || _sending) return;
 
+    final sendDraftKey = _activeDraftKey ?? _currentDraftKey();
     _input.clear();
+    if (sendDraftKey != null) {
+      unawaited(widget.settings.removeInputDraft(sendDraftKey));
+    }
     setState(() => _sending = true);
 
     try {
@@ -532,6 +612,7 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
           _activeSessionId = session!.id;
           _sessionError = null;
         });
+        _activeDraftKey = _currentDraftKey();
         await widget.controller.openSession(session, limit: widget.settings.messagePageSize);
       }
 
@@ -546,6 +627,7 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
             }
             _sessionError = null;
           });
+          _activeDraftKey = _currentDraftKey();
           await widget.controller.openSession(continued, limit: widget.settings.messagePageSize);
           if (mounted) {
             ScaffoldMessenger.of(context).showSnackBar(
@@ -558,7 +640,14 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
         WidgetsBinding.instance.addPostFrameCallback((_) => _jumpToBottom());
       }
     } catch (e) {
-      _input.text = text;
+      final restoreKey = sendDraftKey ?? _activeDraftKey;
+      if (restoreKey != null) {
+        widget.settings.setInputDraft(restoreKey, text);
+        unawaited(widget.settings.flushInputDrafts());
+      }
+      if (_activeDraftKey == restoreKey && _input.text.isEmpty) {
+        _setInputTextFromDraft(text);
+      }
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(content: Text('发送失败: $e')),
@@ -1076,8 +1165,17 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
     if (ok != true) return;
     try {
       await widget.controller.deleteSession(session);
+      final hostId = widget.controller.hostConfig?.id ?? _lastHostId;
+      if (hostId != null && hostId.isNotEmpty) {
+        unawaited(
+          widget.settings.removeInputDraft(
+            _sessionDraftKey(hostId, session.agentId, session.id),
+          ),
+        );
+      }
       if (_activeSessionId == session.id && mounted) {
         setState(() => _activeSessionId = null);
+        _syncDraftContext(saveCurrent: false);
       }
     } catch (e) {
       if (mounted) {
@@ -1173,6 +1271,12 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
 
   @override
   void dispose() {
+    if (_activeDraftKey != null) {
+      widget.settings.setInputDraft(_activeDraftKey!, _input.text);
+      unawaited(widget.settings.flushInputDrafts());
+    }
+    _input.removeListener(_onInputChanged);
+    widget.settings.removeListener(_onSettingsChanged);
     _stopVoiceTimers();
     _voiceNoticeTimer?.cancel();
     _drawerController.removeListener(_onDrawerAnimChanged);
@@ -1507,7 +1611,7 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
       return const Center(child: Text('发送消息开始对话，电脑端将同步刷新'));
     }
 
-    final displayItems = _buildChatDisplayItems(messages);
+    final displayItems = _buildChatDisplayItems(messages, active.agentId);
     final hasStream = stream != null;
     final totalCount = (hasStream ? 1 : 0) + displayItems.length + (hasMore ? 1 : 0);
 
@@ -1535,6 +1639,15 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
           }
           if (cursor < displayItems.length) {
             final item = displayItems[displayItems.length - 1 - cursor];
+            if (item.questionBlock != null) {
+              return UserQuestionCard(
+                key: ValueKey('uq_${active.id}_${item.keyId}'),
+                block: item.questionBlock!,
+                answered: item.questionAnswered,
+                answerSummary: item.questionAnswerSummary,
+                onSubmit: (text, answers) => _submitUserQuestionAnswer(active, item.questionBlock!, text, answers),
+              );
+            }
             if (item.processSteps != null) {
               return _ProcessDropdownCard(
                 key: ValueKey('proc_${item.keyId}'),
@@ -1588,7 +1701,33 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
     );
   }
 
-  List<_ChatDisplayItem> _buildChatDisplayItems(List<BridgeMessage> messages) {
+  Future<void> _submitUserQuestionAnswer(
+    BridgeSessionSummary session,
+    MessageBlock block,
+    String answerText,
+    List<Map<String, dynamic>> answers,
+  ) async {
+    final trimmed = answerText.trim();
+    if (trimmed.isEmpty) return;
+    final continued = await widget.controller.submitQuestionAnswer(session, block, trimmed, answers);
+    if (continued != null && mounted) {
+      setState(() {
+        _activeSessionId = continued.id;
+        _selectedAgentId = continued.agentId;
+        if (continued.workspaceId != null) {
+          _selectedWorkspaceId = continued.workspaceId;
+        }
+        _sessionError = null;
+      });
+      _activeDraftKey = _currentDraftKey();
+      await widget.controller.openSession(continued, limit: widget.settings.messagePageSize);
+    }
+    if (mounted) {
+      WidgetsBinding.instance.addPostFrameCallback((_) => _jumpToBottom());
+    }
+  }
+
+  List<_ChatDisplayItem> _buildChatDisplayItems(List<BridgeMessage> messages, String agentId) {
     final items = <_ChatDisplayItem>[];
     final pendingSteps = <_ProcessStep>[];
 
@@ -1605,7 +1744,45 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
       pendingSteps.clear();
     }
 
-    for (final msg in messages) {
+    (bool, String?) resolveLiveQuestionAnswer(int msgIdx, MessageBlock block) {
+      if (block.answered) {
+        return (true, block.answerSummary);
+      }
+      for (var j = msgIdx + 1; j < messages.length; j++) {
+        final later = messages[j];
+        if (agentId == 'antigravity') {
+          for (final result in later.blocks) {
+            if (result.type == 'tool_result' && result.name == 'ask_question' &&
+                !result.isError && result.callId == block.callId) {
+              final lines = result.text.split('\n').where((l) => RegExp(r'^A\d+:').hasMatch(l));
+              return (true, lines.join('\n'));
+            }
+          }
+          continue;
+        }
+        if (later.role == 'user') {
+          final txt = later.blocks
+              .where((b) => b.type == 'text' && b.text.trim().isNotEmpty)
+              .map((b) => b.text.trim())
+              .join('\n');
+          if (txt.isNotEmpty) return (true, txt);
+        }
+        for (final b in later.blocks) {
+          if (b.type == 'tool_result' && b.text.contains('A1:')) {
+            final ansLines = b.text
+                .split('\n')
+                .map((l) => l.trim())
+                .where((l) => RegExp(r'^A\d+:').hasMatch(l))
+                .join('\n');
+            if (ansLines.isNotEmpty) return (true, ansLines);
+          }
+        }
+      }
+      return (false, null);
+    }
+
+    for (var msgIdx = 0; msgIdx < messages.length; msgIdx++) {
+      final msg = messages[msgIdx];
       if (msg.role == 'user') {
         flushProcess();
         items.add(_ChatDisplayItem.message(keyId: '${msg.seq}', message: msg));
@@ -1613,6 +1790,8 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
       }
 
       var textSegmentIdx = 0;
+      var questionIdx = 0;
+      var hadStructuredQuestion = false;
       final textRun = <MessageBlock>[];
 
       void flushTextRun() {
@@ -1630,6 +1809,22 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
       }
 
       for (final block in msg.blocks) {
+        if (block.type == 'user_question' && block.questions.isNotEmpty) {
+          flushTextRun();
+          flushProcess();
+          hadStructuredQuestion = true;
+          final (ans, summary) = resolveLiveQuestionAnswer(msgIdx, block);
+          items.add(
+            _ChatDisplayItem.question(
+              keyId: '${msg.seq}_q${questionIdx}_${block.callId}',
+              questionBlock: block,
+              answered: ans,
+              answerSummary: summary,
+            ),
+          );
+          questionIdx += 1;
+          continue;
+        }
         final isProcess = block.type == 'reasoning' ||
             block.type == 'tool_call' ||
             block.type == 'tool_result';
@@ -1645,8 +1840,32 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
 
       if (textRun.isNotEmpty) {
         flushTextRun();
-      } else if (msg.interrupted && pendingSteps.isEmpty) {
+      } else if (msg.interrupted && pendingSteps.isEmpty && !hadStructuredQuestion) {
         items.add(_ChatDisplayItem.message(keyId: '${msg.seq}_int', message: msg));
+      }
+
+      // If the latest assistant message lists A/B/C/D options in plain text, expose a quick-select card too
+      if (!hadStructuredQuestion && msgIdx == messages.length - 1) {
+        final fullText = msg.blocks
+            .where((b) => b.type == 'text')
+            .map((b) => b.text)
+            .join('\n');
+        final inlineQ = extractInlineChoiceQuestion(fullText);
+        if (inlineQ != null) {
+          flushProcess();
+          items.add(
+            _ChatDisplayItem.question(
+              keyId: '${msg.seq}_inline_q',
+              questionBlock: MessageBlock(
+                type: 'user_question',
+                callId: 'inline_${msg.seq}',
+                name: 'inline_choices',
+                questions: [inlineQ],
+              ),
+              answered: false,
+            ),
+          );
+        }
       }
     }
 
@@ -1707,9 +1926,9 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
                     Expanded(
                       child: Text(
                         _recording
-                            ? '正在实时识别，边说边出字...'
+                            ? '正在录音 ${_formatRecordingDuration(_recordingSeconds)} · 点击停止开始识别'
                             : (_transcribing
-                                ? '正在结合上下文智能精修...'
+                                ? '正在识别语音...'
                                 : (_voiceNotice ?? '')),
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
@@ -1759,21 +1978,53 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
               crossAxisAlignment: CrossAxisAlignment.end,
               children: [
                 Expanded(
-                  child: TextField(
-                    controller: _input,
-                    minLines: 1,
-                    maxLines: 5,
-                    textInputAction: TextInputAction.newline,
-                    decoration: InputDecoration(
-                      hintText: active == null ? '开始新对话' : '输入消息',
-                      hintMaxLines: 1,
-                      filled: true,
-                      isDense: true,
-                      contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-                      border: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(20),
-                        borderSide: BorderSide.none,
-                      ),
+                  child: Container(
+                    decoration: BoxDecoration(
+                      color: scheme.surfaceContainerHighest.withValues(alpha: 0.65),
+                      borderRadius: BorderRadius.circular(20),
+                    ),
+                    child: Row(
+                      crossAxisAlignment: CrossAxisAlignment.end,
+                      children: [
+                        Expanded(
+                          child: TextField(
+                            controller: _input,
+                            minLines: 1,
+                            maxLines: 5,
+                            textInputAction: TextInputAction.newline,
+                            decoration: InputDecoration(
+                              hintText: active == null ? '开始新对话' : '输入消息',
+                              hintMaxLines: 1,
+                              filled: false,
+                              isDense: true,
+                              contentPadding: EdgeInsets.fromLTRB(
+                                14,
+                                10,
+                                (_hasInputText && !_recording && !_transcribing) ? 4 : 14,
+                                10,
+                              ),
+                              border: InputBorder.none,
+                            ),
+                          ),
+                        ),
+                        if (_hasInputText && !_recording && !_transcribing)
+                          Padding(
+                            padding: const EdgeInsets.only(right: 4, bottom: 2),
+                            child: IconButton(
+                              key: const Key('composer_clear_button'),
+                              tooltip: '清空输入',
+                              padding: EdgeInsets.zero,
+                              visualDensity: VisualDensity.compact,
+                              constraints: const BoxConstraints(minWidth: 36, minHeight: 36),
+                              icon: Icon(
+                                Icons.cancel_rounded,
+                                size: 19,
+                                color: scheme.onSurfaceVariant,
+                              ),
+                              onPressed: _clearInputText,
+                            ),
+                          ),
+                      ],
                     ),
                   ),
                 ),
@@ -1808,7 +2059,7 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
                 else
                   IconButton.filled(
                     tooltip: '发送',
-                    onPressed: _sending ? null : _send,
+                    onPressed: (_sending || _recording || _transcribing) ? null : _send,
                     icon: _sending
                         ? const SizedBox(
                             width: 18,
@@ -2626,12 +2877,18 @@ class _ChatDisplayItem {
   final BridgeMessage? message;
   final List<MessageBlock>? textBlocks;
   final List<_ProcessStep>? processSteps;
+  final MessageBlock? questionBlock;
+  final bool questionAnswered;
+  final String? questionAnswerSummary;
 
   const _ChatDisplayItem._({
     required this.keyId,
     this.message,
     this.textBlocks,
     this.processSteps,
+    this.questionBlock,
+    this.questionAnswered = false,
+    this.questionAnswerSummary,
   });
 
   factory _ChatDisplayItem.message({
@@ -2646,6 +2903,19 @@ class _ChatDisplayItem {
     required List<_ProcessStep> steps,
   }) =>
       _ChatDisplayItem._(keyId: keyId, processSteps: steps);
+
+  factory _ChatDisplayItem.question({
+    required String keyId,
+    required MessageBlock questionBlock,
+    bool answered = false,
+    String? answerSummary,
+  }) =>
+      _ChatDisplayItem._(
+        keyId: keyId,
+        questionBlock: questionBlock,
+        questionAnswered: answered,
+        questionAnswerSummary: answerSummary,
+      );
 }
 
 class _SidebarSortToggle extends StatelessWidget {
@@ -3522,5 +3792,413 @@ class BoundedIntrinsicColumnWidth extends IntrinsicColumnWidth {
   double maxIntrinsicWidth(Iterable<RenderBox> cells, double containerWidth) {
     final w = super.maxIntrinsicWidth(cells, containerWidth);
     return w.clamp(minWidth, maxWidth);
+  }
+}
+
+/// Detect explicit A/B/C/D choice lists at the end of a plain-text assistant message.
+UserQuestionItem? extractInlineChoiceQuestion(String text) {
+  final lines = text.split('\n');
+  final found = <String, String>{};
+  final pattern = RegExp(r'^\s*(?:[-*]\s*)?(?:\*\*)?([A-F])(?:\*\*)?\s*[.、:：)\]]\s*(.+?)\s*$');
+  String? promptLine;
+  for (final raw in lines) {
+    final line = raw.trim();
+    if (line.isEmpty) continue;
+    final m = pattern.firstMatch(line);
+    if (m != null) {
+      final letter = m.group(1)!;
+      final body = m.group(2)!.replaceAll(RegExp(r'^\*\*|\*\*$'), '').trim();
+      if (body.isNotEmpty) {
+        found[letter] = body;
+      }
+    } else if (found.isEmpty) {
+      promptLine = line;
+    }
+  }
+  if (!found.containsKey('A') || !found.containsKey('B')) return null;
+  final ordered = <String>[];
+  for (final letter in ['A', 'B', 'C', 'D', 'E', 'F']) {
+    if (found.containsKey(letter)) {
+      ordered.add(found[letter]!);
+    } else {
+      break;
+    }
+  }
+  if (ordered.length < 2) return null;
+  return UserQuestionItem(
+    question: (promptLine != null && promptLine.length <= 120) ? promptLine : '请选择一项或输入你的回答',
+    options: ordered,
+    isMultiSelect: false,
+  );
+}
+
+class UserQuestionCard extends StatefulWidget {
+  final MessageBlock block;
+  final bool answered;
+  final String? answerSummary;
+  final Future<void> Function(String answerText, List<Map<String, dynamic>> answers) onSubmit;
+
+  const UserQuestionCard({
+    super.key,
+    required this.block,
+    required this.answered,
+    this.answerSummary,
+    required this.onSubmit,
+  });
+
+  @override
+  State<UserQuestionCard> createState() => _UserQuestionCardState();
+}
+
+class _UserQuestionCardState extends State<UserQuestionCard> {
+  final Map<int, Set<int>> _selectedByQuestion = {};
+  final Map<int, bool> _otherSelectedByQuestion = {};
+  final Map<int, TextEditingController> _otherCtrls = {};
+  bool _submitting = false;
+  bool _submittedLocally = false;
+  String? _localAnswerSummary;
+  String? _submitError;
+
+  static const _letters = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H'];
+
+  String _letterFor(int idx) => idx < _letters.length ? _letters[idx] : '${idx + 1}';
+
+  TextEditingController _otherControllerFor(int qIdx) {
+    return _otherCtrls.putIfAbsent(qIdx, () => TextEditingController());
+  }
+
+  @override
+  void dispose() {
+    for (final ctrl in _otherCtrls.values) {
+      ctrl.dispose();
+    }
+    super.dispose();
+  }
+
+  bool get _isAnswered => widget.answered || _submittedLocally;
+
+  bool get _canSubmit {
+    if (_submitting || _isAnswered) return false;
+    final qs = widget.block.questions;
+    if (qs.isEmpty) return false;
+    for (var i = 0; i < qs.length; i++) {
+      final sel = _selectedByQuestion[i] ?? const <int>{};
+      final otherOn = _otherSelectedByQuestion[i] == true;
+      final otherText = _otherCtrls[i]?.text.trim() ?? '';
+      if (sel.isEmpty && (!otherOn || otherText.isEmpty)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  String _formatAnswer() {
+    final qs = widget.block.questions;
+    final parts = <String>[];
+    for (var i = 0; i < qs.length; i++) {
+      final q = qs[i];
+      final sel = (_selectedByQuestion[i] ?? const <int>{}).toList()..sort();
+      final chosen = <String>[
+        for (final optIdx in sel)
+          if (optIdx >= 0 && optIdx < q.options.length)
+            '${_letterFor(optIdx)}. ${q.options[optIdx]}',
+      ];
+      final otherOn = _otherSelectedByQuestion[i] == true;
+      final otherText = _otherCtrls[i]?.text.trim() ?? '';
+      if (otherOn && otherText.isNotEmpty) {
+        chosen.add(otherText);
+      }
+      final joined = chosen.join('；');
+      if (qs.length == 1) {
+        parts.add(joined);
+      } else {
+        parts.add('Q${i + 1}: $joined');
+      }
+    }
+    return parts.join('\n');
+  }
+
+  Future<void> _handleSubmit() async {
+    if (!_canSubmit) return;
+    final answer = _formatAnswer();
+    if (answer.trim().isEmpty) return;
+    setState(() {
+      _submitting = true;
+      _submitError = null;
+    });
+    try {
+      final answers = [
+        for (var i = 0; i < widget.block.questions.length; i++)
+          <String, dynamic>{
+            'selectedIndices': (_selectedByQuestion[i] ?? const <int>{}).toList()..sort(),
+            if (_otherSelectedByQuestion[i] == true)
+              'writeInResponse': _otherCtrls[i]?.text.trim() ?? '',
+          },
+      ];
+      await widget.onSubmit(answer, answers);
+      if (!mounted) return;
+      setState(() {
+        _submitting = false;
+        _submittedLocally = true;
+        _localAnswerSummary = answer;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _submitting = false;
+        _submitError = e.toString();
+      });
+    }
+  }
+
+  void _toggleOption(int qIdx, int optIdx, bool multi) {
+    if (_isAnswered || _submitting) return;
+    setState(() {
+      final current = _selectedByQuestion.putIfAbsent(qIdx, () => <int>{});
+      if (multi) {
+        if (current.contains(optIdx)) {
+          current.remove(optIdx);
+        } else {
+          current.add(optIdx);
+        }
+      } else {
+        current
+          ..clear()
+          ..add(optIdx);
+        _otherSelectedByQuestion[qIdx] = false;
+      }
+    });
+  }
+
+  void _toggleOther(int qIdx, bool multi) {
+    if (_isAnswered || _submitting) return;
+    setState(() {
+      final next = !(_otherSelectedByQuestion[qIdx] == true);
+      _otherSelectedByQuestion[qIdx] = next;
+      if (!multi && next) {
+        _selectedByQuestion[qIdx]?.clear();
+      }
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final qs = widget.block.questions;
+    final answered = _isAnswered;
+    final summary = widget.answerSummary ?? _localAnswerSummary;
+
+    return Container(
+      margin: const EdgeInsets.only(bottom: 12),
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: scheme.surfaceContainerHigh,
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(
+          color: answered
+              ? Colors.green.withValues(alpha: 0.45)
+              : scheme.primary.withValues(alpha: 0.55),
+          width: 1.2,
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(
+                answered ? Icons.check_circle_outline_rounded : Icons.help_outline_rounded,
+                size: 18,
+                color: answered ? Colors.green : scheme.primary,
+              ),
+              const SizedBox(width: 6),
+              const Expanded(
+                child: Text(
+                  'Agent 向你提问',
+                  style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w700),
+                ),
+              ),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                decoration: BoxDecoration(
+                  color: (answered ? Colors.green : scheme.primary).withValues(alpha: 0.14),
+                  borderRadius: BorderRadius.circular(999),
+                ),
+                child: Text(
+                  answered ? '已回答' : '待选择',
+                  style: TextStyle(
+                    fontSize: 11,
+                    fontWeight: FontWeight.w600,
+                    color: answered ? Colors.green.shade400 : scheme.primary,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          for (var qIdx = 0; qIdx < qs.length; qIdx++) ...[
+            if (qIdx > 0) const Divider(height: 20),
+            Text(
+              qs.length > 1
+                  ? '${qIdx + 1}. ${qs[qIdx].question}${qs[qIdx].isMultiSelect ? "（可多选）" : ""}'
+                  : '${qs[qIdx].question}${qs[qIdx].isMultiSelect ? "（可多选）" : ""}',
+              style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w600, height: 1.4),
+            ),
+            const SizedBox(height: 8),
+            for (var optIdx = 0; optIdx < qs[qIdx].options.length; optIdx++)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 6),
+                child: InkWell(
+                  borderRadius: BorderRadius.circular(11),
+                  onTap: answered
+                      ? null
+                      : () => _toggleOption(qIdx, optIdx, qs[qIdx].isMultiSelect),
+                  child: Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 9),
+                    decoration: BoxDecoration(
+                      color: (_selectedByQuestion[qIdx]?.contains(optIdx) == true)
+                          ? scheme.primaryContainer.withValues(alpha: 0.72)
+                          : scheme.surface.withValues(alpha: 0.72),
+                      borderRadius: BorderRadius.circular(11),
+                      border: Border.all(
+                        color: (_selectedByQuestion[qIdx]?.contains(optIdx) == true)
+                            ? scheme.primary
+                            : scheme.outlineVariant.withValues(alpha: 0.5),
+                      ),
+                    ),
+                    child: Row(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Container(
+                          width: 24,
+                          height: 24,
+                          alignment: Alignment.center,
+                          decoration: BoxDecoration(
+                            color: (_selectedByQuestion[qIdx]?.contains(optIdx) == true)
+                                ? scheme.primary
+                                : scheme.surfaceContainerHighest,
+                            borderRadius: BorderRadius.circular(7),
+                          ),
+                          child: Text(
+                            _letterFor(optIdx),
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w700,
+                              color: (_selectedByQuestion[qIdx]?.contains(optIdx) == true)
+                                  ? scheme.onPrimary
+                                  : scheme.onSurface,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: Padding(
+                            padding: const EdgeInsets.only(top: 2),
+                            child: Text(
+                              qs[qIdx].options[optIdx],
+                              style: const TextStyle(fontSize: 13.5, height: 1.35),
+                            ),
+                          ),
+                        ),
+                        if (_selectedByQuestion[qIdx]?.contains(optIdx) == true)
+                          Icon(Icons.check_rounded, size: 18, color: scheme.primary),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            if (!answered) ...[
+              InkWell(
+                borderRadius: BorderRadius.circular(11),
+                onTap: () => _toggleOther(qIdx, qs[qIdx].isMultiSelect),
+                child: Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                  decoration: BoxDecoration(
+                    color: (_otherSelectedByQuestion[qIdx] == true)
+                        ? scheme.primaryContainer.withValues(alpha: 0.6)
+                        : scheme.surface.withValues(alpha: 0.5),
+                    borderRadius: BorderRadius.circular(11),
+                    border: Border.all(
+                      color: (_otherSelectedByQuestion[qIdx] == true)
+                          ? scheme.primary
+                          : scheme.outlineVariant.withValues(alpha: 0.45),
+                    ),
+                  ),
+                  child: Row(
+                    children: [
+                      Icon(
+                        Icons.edit_outlined,
+                        size: 16,
+                        color: (_otherSelectedByQuestion[qIdx] == true)
+                            ? scheme.primary
+                            : scheme.onSurfaceVariant,
+                      ),
+                      const SizedBox(width: 8),
+                      const Text('其他 / 自定义输入', style: TextStyle(fontSize: 13)),
+                    ],
+                  ),
+                ),
+              ),
+              if (_otherSelectedByQuestion[qIdx] == true)
+                Padding(
+                  padding: const EdgeInsets.only(top: 8),
+                  child: TextField(
+                    controller: _otherControllerFor(qIdx),
+                    minLines: 1,
+                    maxLines: 3,
+                    onChanged: (_) => setState(() {}),
+                    decoration: const InputDecoration(
+                      border: OutlineInputBorder(),
+                      isDense: true,
+                      hintText: '输入你的自定义回答...',
+                    ),
+                  ),
+                ),
+            ],
+          ],
+          if (answered && summary != null && summary.trim().isNotEmpty) ...[
+            const SizedBox(height: 8),
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                color: Colors.green.withValues(alpha: 0.1),
+                borderRadius: BorderRadius.circular(10),
+              ),
+              child: Text(
+                '已提交回答：$summary',
+                style: TextStyle(fontSize: 12.5, color: Colors.green.shade400, height: 1.4),
+              ),
+            ),
+          ],
+          if (!answered && _submitError != null) ...[
+            const SizedBox(height: 8),
+            Text(
+              '提交失败：$_submitError',
+              style: TextStyle(fontSize: 12, color: scheme.error),
+            ),
+          ],
+          if (!answered) ...[
+            const SizedBox(height: 12),
+            SizedBox(
+              width: double.infinity,
+              child: FilledButton.icon(
+                onPressed: _canSubmit ? _handleSubmit : null,
+                icon: _submitting
+                    ? const SizedBox(
+                        width: 16,
+                        height: 16,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : const Icon(Icons.send_rounded, size: 17),
+                label: Text(_submitting ? '正在提交...' : '提交回答'),
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
   }
 }

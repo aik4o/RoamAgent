@@ -1,0 +1,38 @@
+# 版本更新记录（CHANGELOG）
+
+本文件记录 RoamAgent 对用户可感知的所有重要变更，遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 约定。每次有用户可见的新增、修改、修复或破坏性变更时，**在当次改动中同步更新 `[Unreleased]` 段落**；设计权衡与否决方案外链至 `.agents/notes/`，事故根因外链至 `docs/postmortem/`。
+
+## [Unreleased]
+
+### Added
+- **Antigravity 本机服务自动发现**：Windows 上反重力重启后，Hub 自动识别新端口和认证令牌，无需修改配置或重启 Hub。详见[连接说明](README.md)。
+- **项目文档与 AI 治理体系**：参考 DeepSeek Harness 开源仓库规范，建立 `AGENTS.md`、[`docs/architecture.md`](docs/architecture.md)、[`docs/glossary.md`](docs/glossary.md)、[`docs/defensive-patterns.md`](docs/defensive-patterns.md)、`docs/postmortem/`、`.agents/notes/` 与自动门禁 [`scripts/verify_docs.py`](scripts/verify_docs.py)。
+- **Two-Pass 真流式语音识别与可选 LLM 润色**：PC 端采用 `sherpa-onnx` 流式 Zipformer INT8（Pass 1，200ms 增量上屏）+ 预热 `SenseVoiceSmall` INT8（Pass 2，停录二段精修）架构，复用现有 E2EE v2 WebSocket 传输 `voice.start/chunk/stop/cancel` 帧；支持在手机端设置中可选开启 OpenAI 兼容 / 本地 Ollama 说完后语义润色（默认关闭），详见 [Two-Pass 语音架构决策](.agents/notes/implemented/architecture/2026-12-26-two-pass-streaming-voice-asr.md)。
+- **Cloudflare Named Tunnel 外网穿透**：支持基于自有域名的 CLI 托管持久化隧道，替代不稳定且存在代理安全顾虑的临时免费隧道，详见 [Cloudflare Named Tunnel 选型决策](.agents/notes/implemented/architecture/2026-12-26-cloudflare-named-tunnel.md)。
+- **聊天侧边栏排序与状态增强**：支持按“项目分组”或“最近对话”持久化切换排序；侧边栏精简对话气泡图标与单 Agent 冗余标签；新增运行中动画与未读完成标记。
+- **多会话独立输入框草稿与持久化恢复**：每个对话（含新建对话页）维护独立的输入框草稿，切换对话自动清空并按会话恢复；草稿通过本地持久化存储，后台杀进程或重启应用后仍自动保留，发送成功或删除会话时自动清理。
+- **可自定义语音识别服务商（免费云端 + 本地离线 + 自定义接口）**：设置页新增「语音识别服务」，支持硅基流动（免费 `SenseVoiceSmall` / `TeleSpeechASR`）、Groq（高免费额度 `Whisper Large v3 Turbo` / `v3`）、本地离线 `SenseVoiceSmall` 及自定义 OpenAI 兼容 `/audio/transcriptions` 接口；移除 DeepSeek 润色入口，全程不保存语音文本日志。
+- **GitHub Actions 自动发布与 Android 应用内自动更新**：新增 `.github/workflows/android-auto-release.yml`，推送到 `main` 自动构建并发布 GitHub Release APK；Android 启动时自动检测新版本并弹窗下载调起系统安装器，设置页同步提供手动检查更新入口。
+- **Agent 互动提问卡片（A/B/C/D 选择题 + 自定义输入）**：协议新增 `user_question` 消息块，`antigravity_adapter` 自动解析 `ask_question` 工具调用并同步已答/待答状态；手机端直接渲染带 A/B/C/D 字母标识与「其他/自定义输入」的可交互卡片，同时兼容纯文本 A/B/C/D 选项快捷点选。
+
+### Changed
+- **思考与工具调用折叠卡片**：聊天区内将思考过程与工具调用统一收纳到可展开的下拉卡片，并附带摘要说明，突出正文 Markdown 回答。
+- **分页条数与加载状态可视化**：设置页分页选项扩展为 `10 / 15 / 25 / 50 / 100` 条并显示当前值，聊天顶部清晰展示已加载数量与加载状态；移除误触率高的下拉刷新箭头。
+- **穿透线路设置页标签排版**：提供商名称下方的免费/额度/注册标签改为独立换行排布，修复窄屏文字竖排挤压问题。
+- **Antigravity 原对话追问**：手机消息以用户身份直接发到选中的桌面对话，使用当前默认模型，保留原对话 ID 和上下文，不再新建「续:」对话。详见[本机连接配置](README.md)与[接口说明](.agents/notes/implemented/architecture/2026-12-26-antigravity-local-connect.md)。
+
+### Fixed
+- **反重力提问卡片**：手机提交单选、多选或自填答案后，反重力可在原对话继续执行，无需再到电脑上选择。普通聊天消息不会把卡片标为已回答。请同时更新 Hub 和 Android 客户端。详见[事故复盘 0004](docs/postmortem/0004-antigravity-question-ack.md)。
+- **历史消息分页跳动与连续触发**：消息列表切换为反向列表并增加防抖冷却，修复上拉加载更多时位置跳底与多次级联触发，详见 [反向分页列表决策](.agents/notes/implemented/bug-fix/2026-12-26-reverse-message-list-pagination.md)。
+- **语音识别严重重复乱码与输入框删除被覆盖**：移除导致字词反复卡顿且无标点的流式 Zipformer 阶段，改为停录整段识别与 ≤14 秒静音切片防重；输入框新增一键清空按钮，录音期间不再覆盖正在编辑或删除的内容，且禁用发送按钮防误发。
+- **长文本输入框一键清空点击冲突与中文输入法残留**：将清空按钮从 `TextField.suffixIcon` 移至独立无重叠区域并增大点击热区，清空时重置完整 `TextEditingValue.empty` 清除输入法组合态，确保多行长文本一次点清。
+- **语音识别首次超时死循环**：Hub 启动时后台异步预热双模型并立即回报进程就绪，消除旧版 20 秒启动超时反复杀进程的问题，详见 [事故复盘 0003](docs/postmortem/0003-voice-worker-startup-timeout-loop.md)。
+- **Windows 系统代理未透传致 `ntfy.sh` 寻址失败**：`start-hub-silent.vbs` 自动读取系统代理并设置 `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY`，详见 [事故复盘 0002](docs/postmortem/0002-proxy-not-propagated-breaks-rendezvous.md)。
+- **无窗后台 Hub 被终端 Job Object 杀掉**：改用 WMI `Win32_Process.Create` 脱离会话启动，详见 [事故复盘 0001](docs/postmortem/0001-windows-job-object-kills-background-hub.md)。
+
+## [0.1.0] - 2026-12-25
+
+### Added
+- **RoamAgent 首个开源版本（GPL-3.0）**：发布 Rust Hub（`crates/bridge-hub`）、共享协议（`crates/bridge-protocol`）、DeepSeek Harness Cordis 插件（`packages/dsh-bridge-plugin`）、Flutter Android 客户端（`apps/android`）与 Windows 一键安装脚本。
+- **多 Agent 实时双向同步**：支持 DeepSeek Harness、OpenAI Codex Desktop 与 Antigravity 的项目/会话同步、流式输出、远程唤醒启动与工具审批。
+- **E2EE v2 端到端加密与多主机管理**：扫码一次持久化多台电脑主机，自动探测 LAN / Tailscale / 公网线路并断线重连。

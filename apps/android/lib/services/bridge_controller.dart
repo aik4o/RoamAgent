@@ -48,6 +48,9 @@ class BridgeController extends ChangeNotifier {
   HostTunnelInfo? _hostTunnel;
   HostTunnelInfo? get hostTunnel => _hostTunnel;
 
+  HostVoiceAsrInfo? _hostVoiceAsr;
+  HostVoiceAsrInfo? get hostVoiceAsr => _hostVoiceAsr;
+
   final Set<String> _launchingAgents = {};
   bool isLaunchingAgent(String agentId) => _launchingAgents.contains(agentId);
 
@@ -71,6 +74,11 @@ class BridgeController extends ChangeNotifier {
 
   WebSocketChannel? _channel;
   E2eeWsClientState? _wsE2ee;
+  final StreamController<Map<String, dynamic>> _voiceEvents =
+      StreamController<Map<String, dynamic>>.broadcast();
+  Stream<Map<String, dynamic>> get voiceEvents => _voiceEvents.stream;
+  bool get isWsConnected => _status == ConnectionStatus.connected && _channel != null;
+  void sendVoiceWsFrame(Map<String, dynamic> frame) => _sendWs(frame);
   final List<String> _pendingWsOut = <String>[];
   Future<void> _wsSendChain = Future<void>.value();
   Future<void> _wsRecvChain = Future<void>.value();
@@ -148,6 +156,7 @@ class BridgeController extends ChangeNotifier {
     _agents = const [];
     _hostAgents = const [];
     _hostTunnel = null;
+    _hostVoiceAsr = null;
     _launchingAgents.clear();
     _workspaces = const [];
     _sessions = const [];
@@ -724,6 +733,10 @@ class BridgeController extends ChangeNotifier {
           final reqId = map['requestId']?.toString();
           _pendingApprovals = _pendingApprovals.where((a) => a.requestId != reqId).toList();
           notifyListeners();
+        case 'voice.partial':
+        case 'voice.final':
+        case 'voice.error':
+          _voiceEvents.add(map);
       }
     } catch (_) {
       // Ignore malformed frame
@@ -1073,6 +1086,19 @@ class BridgeController extends ChangeNotifier {
     return continued;
   }
 
+  Future<BridgeSessionSummary?> submitQuestionAnswer(
+    BridgeSessionSummary session,
+    MessageBlock block,
+    String text,
+    List<Map<String, dynamic>> answers,
+  ) async {
+    if (session.agentId == 'antigravity' && block.name != 'inline_choices') {
+      await client.answerAntigravityQuestion(session.id, block.callId, answers);
+      return null;
+    }
+    return sendMessage(session, text);
+  }
+
   Future<void> cancelSession(BridgeSessionSummary session) async {
     await client.cancelSession(session.agentId, session.id);
   }
@@ -1098,7 +1124,10 @@ class BridgeController extends ChangeNotifier {
   }
 
   Future<Map<String, dynamic>> transcribeVoice({
-    required Uint8List wavBytes,
+    Uint8List? wavBytes,
+    Uint8List? pcmBytes,
+    String? sessionId,
+    int offset = 0,
     String mode = 'final',
     String? draftText,
     String language = 'auto',
@@ -1109,6 +1138,9 @@ class BridgeController extends ChangeNotifier {
   }) async {
     return await client.transcribeVoice(
       wavBytes: wavBytes,
+      pcmBytes: pcmBytes,
+      sessionId: sessionId,
+      offset: offset,
       mode: mode,
       draftText: draftText,
       language: language,
@@ -1116,6 +1148,38 @@ class BridgeController extends ChangeNotifier {
       agentName: agentName,
       recentContext: recentContext,
       vocabHints: vocabHints,
+    );
+  }
+
+  Future<HostVoiceAsrInfo> fetchHostVoiceAsr() async {
+    final info = await client.fetchHostVoiceAsr();
+    _hostVoiceAsr = info;
+    notifyListeners();
+    return info;
+  }
+
+  Future<HostVoiceAsrInfo> updateHostVoiceAsr(VoiceAsrConfig config) async {
+    final info = await client.updateHostVoiceAsr(config);
+    _hostVoiceAsr = info;
+    notifyListeners();
+    return info;
+  }
+
+  Future<Map<String, dynamic>> fetchVoicePolishConfig() async {
+    return await client.fetchVoicePolishConfig();
+  }
+
+  Future<Map<String, dynamic>> updateVoicePolishConfig({
+    required bool enabled,
+    required String baseUrl,
+    required String model,
+    String apiKey = '',
+  }) async {
+    return await client.updateVoicePolishConfig(
+      enabled: enabled,
+      baseUrl: baseUrl,
+      model: model,
+      apiKey: apiKey,
     );
   }
 
@@ -1127,6 +1191,7 @@ class BridgeController extends ChangeNotifier {
     _pongTimeoutTimer?.cancel();
     _wsSub?.cancel();
     _channel?.sink.close();
+    _voiceEvents.close();
     super.dispose();
   }
 }

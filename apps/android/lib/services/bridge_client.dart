@@ -386,7 +386,10 @@ class BridgeClient {
   }
 
   Future<Map<String, dynamic>> transcribeVoice({
-    required Uint8List wavBytes,
+    Uint8List? wavBytes,
+    Uint8List? pcmBytes,
+    String? sessionId,
+    int offset = 0,
     String mode = 'final',
     String? draftText,
     String language = 'auto',
@@ -395,12 +398,15 @@ class BridgeClient {
     String? recentContext,
     List<String> vocabHints = const [],
   }) async {
-    final timeout = mode == 'partial' ? const Duration(seconds: 12) : const Duration(seconds: 65);
+    final timeout = mode == 'partial' ? const Duration(seconds: 10) : const Duration(seconds: 48);
     return await _requestJson(
       'POST',
       '/api/v1/voice/transcribe',
       body: {
-        'audioBase64': base64Encode(wavBytes),
+        if (wavBytes != null && wavBytes.isNotEmpty) 'audioBase64': base64Encode(wavBytes),
+        if (pcmBytes != null && pcmBytes.isNotEmpty) 'pcmBase64': base64Encode(pcmBytes),
+        if (sessionId != null && sessionId.isNotEmpty) 'sessionId': sessionId,
+        'offset': offset,
         'mode': mode,
         'draftText': draftText ?? '',
         'language': language,
@@ -410,6 +416,42 @@ class BridgeClient {
         'vocabHints': vocabHints,
       },
       timeout: timeout,
+    );
+  }
+
+  Future<HostVoiceAsrInfo> fetchHostVoiceAsr() async {
+    final data = await _requestJson('GET', '/api/v1/host/voice-asr');
+    return HostVoiceAsrInfo.fromJson(data);
+  }
+
+  Future<HostVoiceAsrInfo> updateHostVoiceAsr(VoiceAsrConfig config) async {
+    final data = await _requestJson(
+      'POST',
+      '/api/v1/host/voice-asr',
+      body: config.toRequestJson(),
+    );
+    return HostVoiceAsrInfo.fromJson(data);
+  }
+
+  Future<Map<String, dynamic>> fetchVoicePolishConfig() async {
+    return await _requestJson('GET', '/api/v1/host/voice-polish');
+  }
+
+  Future<Map<String, dynamic>> updateVoicePolishConfig({
+    required bool enabled,
+    required String baseUrl,
+    required String model,
+    String apiKey = '',
+  }) async {
+    return await _requestJson(
+      'POST',
+      '/api/v1/host/voice-polish',
+      body: {
+        'enabled': enabled,
+        'baseUrl': baseUrl.trim(),
+        'model': model.trim(),
+        'apiKey': apiKey.trim(),
+      },
     );
   }
 
@@ -520,6 +562,26 @@ class BridgeClient {
       return BridgeSessionSummary.fromJson(cont);
     }
     return null;
+  }
+
+  Future<void> answerAntigravityQuestion(
+    String sessionId,
+    String callId,
+    List<Map<String, dynamic>> answers,
+  ) async {
+    if (!callId.startsWith('ask:')) {
+      throw StateError('请更新电脑端 Hub 并重新打开对话后再答题');
+    }
+    final res = await _requestJson(
+      'POST',
+      '/api/v1/agents/antigravity/sessions/${Uri.encodeComponent(sessionId)}/messages',
+      body: {
+        'questionAnswer': {'callId': callId, 'answers': answers},
+      },
+    );
+    if (res['answered'] != true || res['callId'] != callId) {
+      throw StateError('反重力未确认本次回答，请刷新原对话核对');
+    }
   }
 
   Future<void> cancelSession(String agentId, String sessionId) async {

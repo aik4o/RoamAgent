@@ -1,9 +1,11 @@
 import 'package:flutter/material.dart';
 import '../models/bridge_models.dart';
 import '../services/app_settings.dart';
+import '../services/app_updater.dart';
 import '../services/bridge_controller.dart';
 import 'connect_screen.dart';
 import 'tunnel_settings_screen.dart';
+import 'voice_asr_settings_screen.dart';
 
 class SettingsScreen extends StatelessWidget {
   final BridgeController controller;
@@ -520,6 +522,25 @@ class SettingsScreen extends StatelessWidget {
                 trailing: const Icon(Icons.chevron_right_rounded),
                 onTap: () => _pickVoiceLanguage(context),
               ),
+              if (currentHost != null)
+                ListTile(
+                  leading: const Icon(Icons.graphic_eq_rounded),
+                  title: const Text('语音识别服务'),
+                  subtitle: Text(
+                    controller.hostVoiceAsr != null
+                        ? '当前：${controller.hostVoiceAsr!.currentProviderName}'
+                        : '免费云端（硅基流动 / Groq）、本地离线或自定义 ASR',
+                    style: const TextStyle(fontSize: 12),
+                  ),
+                  trailing: const Icon(Icons.chevron_right_rounded),
+                  onTap: () {
+                    Navigator.of(context).push(
+                      MaterialPageRoute(
+                        builder: (_) => VoiceAsrSettingsScreen(controller: controller),
+                      ),
+                    );
+                  },
+                ),
               SwitchListTile(
                 secondary: const Icon(Icons.psychology_outlined),
                 title: const Text('默认展开思考过程'),
@@ -527,6 +548,13 @@ class SettingsScreen extends StatelessWidget {
                 onChanged: (v) => settings.setAutoExpandReasoning(v),
               ),
               const Divider(height: 24),
+              ListTile(
+                leading: Icon(Icons.system_update_rounded, color: scheme.primary),
+                title: const Text('检查应用更新'),
+                subtitle: const Text('检测 GitHub Release 新版本并自动下载安装', style: TextStyle(fontSize: 12)),
+                trailing: const Icon(Icons.chevron_right_rounded),
+                onTap: () => AppUpdater.checkAndPromptIfAvailable(context, manual: true),
+              ),
               ListTile(
                 leading: Icon(Icons.info_outline_rounded, color: scheme.primary),
                 title: const Text('关于'),

@@ -3,6 +3,7 @@ import 'package:flutter/services.dart';
 import 'screens/connect_screen.dart';
 import 'screens/workspace_home_screen.dart';
 import 'services/app_settings.dart';
+import 'services/app_updater.dart';
 import 'services/bridge_controller.dart';
 
 void main() {
@@ -20,8 +21,10 @@ class AgentBridgeApp extends StatefulWidget {
 class _AgentBridgeAppState extends State<AgentBridgeApp> with WidgetsBindingObserver {
   static const _deviceChannel = MethodChannel('agent_bridge/device');
   final GlobalKey<ScaffoldMessengerState> _messengerKey = GlobalKey<ScaffoldMessengerState>();
+  final GlobalKey<NavigatorState> _navigatorKey = GlobalKey<NavigatorState>();
   final BridgeController _controller = BridgeController();
   final AppSettings _settings = AppSettings();
+  bool _updateCheckScheduled = false;
 
   @override
   void initState() {
@@ -29,6 +32,18 @@ class _AgentBridgeAppState extends State<AgentBridgeApp> with WidgetsBindingObse
     WidgetsBinding.instance.addObserver(this);
     _settings.load();
     _initSessionAndPairing();
+    _scheduleStartupUpdateCheck();
+  }
+
+  void _scheduleStartupUpdateCheck() {
+    if (_updateCheckScheduled) return;
+    _updateCheckScheduled = true;
+    Future<void>.delayed(const Duration(seconds: 3), () {
+      final ctx = _navigatorKey.currentContext;
+      if (mounted && ctx != null && ctx.mounted) {
+        AppUpdater.checkAndPromptIfAvailable(ctx);
+      }
+    });
   }
 
   Future<void> _initSessionAndPairing() async {
@@ -71,6 +86,11 @@ class _AgentBridgeAppState extends State<AgentBridgeApp> with WidgetsBindingObse
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed && _controller.hostConfig != null) {
       _controller.onAppResumed();
+    } else if (state == AppLifecycleState.inactive ||
+        state == AppLifecycleState.paused ||
+        state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.detached) {
+      _settings.flushInputDrafts();
     }
   }
 
@@ -88,6 +108,7 @@ class _AgentBridgeAppState extends State<AgentBridgeApp> with WidgetsBindingObse
       animation: Listenable.merge([_controller, _settings]),
       builder: (context, _) {
         return MaterialApp(
+          navigatorKey: _navigatorKey,
           scaffoldMessengerKey: _messengerKey,
           title: 'AgentBridge',
           debugShowCheckedModeBanner: false,
