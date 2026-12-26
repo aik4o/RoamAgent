@@ -78,13 +78,23 @@ if ($isAdmin) {
 
 if (-not $NoStart) {
   $running = Get-Process agent-bridge-hub -ErrorAction SilentlyContinue
-  if (-not $running) {
-    Start-Process wscript.exe -ArgumentList "`"$silentVbs`""
-    Start-Sleep -Seconds 2
-    Write-Host "已在后台静默启动 AgentBridge Rust Hub。" -ForegroundColor Green
-  } else {
-    Write-Host "AgentBridge Rust Hub 已在后台运行中（PID: $($running.Id -join ', ')）。" -ForegroundColor Green
+  if ($running) {
+    Write-Host "检测到旧版 AgentBridge Rust Hub 正在运行，正在重启更新..." -ForegroundColor Yellow
+    $running | Stop-Process -Force
+    Start-Sleep -Milliseconds 700
   }
+  Start-Process wscript.exe -ArgumentList "`"$silentVbs`""
+  for ($i = 0; $i -lt 15; $i++) {
+    Start-Sleep -Seconds 1
+    try {
+      $h = Invoke-RestMethod -TimeoutSec 2 "http://127.0.0.1:$Port/api/v1/health"
+      if ($h.publicUrl) {
+        Write-Host "无线外网穿透已就绪: $($h.publicUrl)" -ForegroundColor Green
+        break
+      }
+    } catch {}
+  }
+  Write-Host "已在后台静默启动 AgentBridge Rust Hub。" -ForegroundColor Green
 }
 
 Write-Host "`n安装完成！配对二维码页: http://127.0.0.1:$Port/pair" -ForegroundColor Cyan

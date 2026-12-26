@@ -65,6 +65,7 @@ class PairedHostConfig {
   final String activeEndpoint;
   final List<String> endpoints;
   final String token;
+  final String relaySecret;
   final int lastConnectedAt;
 
   const PairedHostConfig({
@@ -73,6 +74,7 @@ class PairedHostConfig {
     required this.activeEndpoint,
     required this.endpoints,
     required this.token,
+    this.relaySecret = '',
     this.lastConnectedAt = 0,
   });
 
@@ -81,6 +83,7 @@ class PairedHostConfig {
     String? activeEndpoint,
     List<String>? endpoints,
     String? token,
+    String? relaySecret,
     int? lastConnectedAt,
   }) {
     return PairedHostConfig(
@@ -89,6 +92,7 @@ class PairedHostConfig {
       activeEndpoint: activeEndpoint ?? this.activeEndpoint,
       endpoints: endpoints ?? this.endpoints,
       token: token ?? this.token,
+      relaySecret: relaySecret ?? this.relaySecret,
       lastConnectedAt: lastConnectedAt ?? this.lastConnectedAt,
     );
   }
@@ -99,6 +103,7 @@ class PairedHostConfig {
         'activeEndpoint': activeEndpoint,
         'endpoints': endpoints,
         'token': token,
+        if (relaySecret.isNotEmpty) 'relaySecret': relaySecret,
         'lastConnectedAt': lastConnectedAt,
       };
 
@@ -114,6 +119,7 @@ class PairedHostConfig {
       activeEndpoint: activeEndpoint,
       endpoints: (json['endpoints'] as List? ?? const []).map((e) => e.toString()).toList(),
       token: (json['token'] ?? '').toString(),
+      relaySecret: (json['relaySecret'] ?? '').toString(),
       lastConnectedAt: (json['lastConnectedAt'] as num?)?.toInt() ?? 0,
     );
   }
@@ -389,4 +395,177 @@ class HostAgentInfo {
         processRunning: json['processRunning'] == true,
         launchable: json['launchable'] == true,
       );
+}
+
+class TunnelConfig {
+  final String provider;
+  final String customSubdomain;
+  final String token;
+  final String customDomain;
+  final String publicUrl;
+  final String sshHost;
+  final int sshPort;
+  final int remotePort;
+
+  const TunnelConfig({
+    this.provider = 'auto',
+    this.customSubdomain = '',
+    this.token = '',
+    this.customDomain = '',
+    this.publicUrl = '',
+    this.sshHost = '',
+    this.sshPort = 22,
+    this.remotePort = 19528,
+  });
+
+  TunnelConfig copyWith({
+    String? provider,
+    String? customSubdomain,
+    String? token,
+    String? customDomain,
+    String? publicUrl,
+    String? sshHost,
+    int? sshPort,
+    int? remotePort,
+  }) {
+    return TunnelConfig(
+      provider: provider ?? this.provider,
+      customSubdomain: customSubdomain ?? this.customSubdomain,
+      token: token ?? this.token,
+      customDomain: customDomain ?? this.customDomain,
+      publicUrl: publicUrl ?? this.publicUrl,
+      sshHost: sshHost ?? this.sshHost,
+      sshPort: sshPort ?? this.sshPort,
+      remotePort: remotePort ?? this.remotePort,
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+        'provider': provider,
+        'customSubdomain': customSubdomain,
+        'token': token,
+        'customDomain': customDomain,
+        'publicUrl': publicUrl,
+        'sshHost': sshHost,
+        'sshPort': sshPort,
+        'remotePort': remotePort,
+      };
+
+  factory TunnelConfig.fromJson(Map<String, dynamic> json) => TunnelConfig(
+        provider: (json['provider'] ?? 'auto').toString(),
+        customSubdomain: (json['customSubdomain'] ?? '').toString(),
+        token: (json['token'] ?? '').toString(),
+        customDomain: (json['customDomain'] ?? '').toString(),
+        publicUrl: (json['publicUrl'] ?? '').toString(),
+        sshHost: (json['sshHost'] ?? '').toString(),
+        sshPort: (json['sshPort'] as num?)?.toInt() ?? 22,
+        remotePort: (json['remotePort'] as num?)?.toInt() ?? 19528,
+      );
+}
+
+class TunnelRuntimeStatus {
+  final String state;
+  final String activeProvider;
+  final String? currentUrl;
+  final String? lastError;
+
+  const TunnelRuntimeStatus({
+    this.state = 'connecting',
+    this.activeProvider = 'auto',
+    this.currentUrl,
+    this.lastError,
+  });
+
+  factory TunnelRuntimeStatus.fromJson(Map<String, dynamic> json) => TunnelRuntimeStatus(
+        state: (json['state'] ?? 'connecting').toString(),
+        activeProvider: (json['activeProvider'] ?? 'auto').toString(),
+        currentUrl: json['currentUrl']?.toString(),
+        lastError: json['lastError']?.toString(),
+      );
+}
+
+class TunnelProviderInfo {
+  final String id;
+  final String name;
+  final String category;
+  final String badge;
+  final String summary;
+  final String requirements;
+  final bool available;
+  final List<String> fields;
+
+  const TunnelProviderInfo({
+    required this.id,
+    required this.name,
+    required this.category,
+    required this.badge,
+    required this.summary,
+    required this.requirements,
+    required this.available,
+    required this.fields,
+  });
+
+  factory TunnelProviderInfo.fromJson(Map<String, dynamic> json) => TunnelProviderInfo(
+        id: (json['id'] ?? '').toString(),
+        name: (json['name'] ?? json['id'] ?? '').toString(),
+        category: (json['category'] ?? 'free').toString(),
+        badge: (json['badge'] ?? '').toString(),
+        summary: (json['summary'] ?? '').toString(),
+        requirements: (json['requirements'] ?? '').toString(),
+        available: json['available'] == true,
+        fields: (json['fields'] as List? ?? const []).map((e) => e.toString()).toList(),
+      );
+}
+
+class HostTunnelInfo {
+  final TunnelConfig config;
+  final TunnelRuntimeStatus status;
+  final int tunnelPort;
+  final int localPort;
+  final String? tailscaleEndpoint;
+  final Map<String, bool> environment;
+  final List<TunnelProviderInfo> providers;
+
+  const HostTunnelInfo({
+    required this.config,
+    required this.status,
+    required this.tunnelPort,
+    required this.localPort,
+    this.tailscaleEndpoint,
+    required this.environment,
+    required this.providers,
+  });
+
+  String get currentProviderName {
+    for (final p in providers) {
+      if (p.id == config.provider) return p.name;
+    }
+    return config.provider;
+  }
+
+  factory HostTunnelInfo.fromJson(Map<String, dynamic> json) {
+    final envRaw = json['environment'];
+    final env = <String, bool>{};
+    if (envRaw is Map) {
+      envRaw.forEach((k, v) {
+        env[k.toString()] = v == true;
+      });
+    }
+    return HostTunnelInfo(
+      config: TunnelConfig.fromJson(
+        (json['config'] as Map?)?.cast<String, dynamic>() ?? const <String, dynamic>{},
+      ),
+      status: TunnelRuntimeStatus.fromJson(
+        (json['status'] as Map?)?.cast<String, dynamic>() ?? const <String, dynamic>{},
+      ),
+      tunnelPort: (json['tunnelPort'] as num?)?.toInt() ?? 19528,
+      localPort: (json['localPort'] as num?)?.toInt() ?? 19527,
+      tailscaleEndpoint: json['tailscaleEndpoint']?.toString(),
+      environment: env,
+      providers: (json['providers'] as List? ?? const [])
+          .whereType<Map>()
+          .map((e) => TunnelProviderInfo.fromJson(e.cast<String, dynamic>()))
+          .toList(),
+    );
+  }
 }

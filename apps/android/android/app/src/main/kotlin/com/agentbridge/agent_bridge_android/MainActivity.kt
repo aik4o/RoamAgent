@@ -1,10 +1,12 @@
 package com.agentbridge.agent_bridge_android
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import android.os.Bundle
 import android.view.WindowManager
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
@@ -27,14 +29,46 @@ class MainActivity : FlutterActivity() {
     private var recordThread: Thread? = null
     private var pcmBuffer: ByteArrayOutputStream? = null
     private var pendingStartResult: MethodChannel.Result? = null
+    private var deviceChannel: MethodChannel? = null
+    private var pendingPairingUri: String? = null
     @Volatile
     private var lastLevel: Double = 0.0
 
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        extractPairingUri(intent)?.let { pendingPairingUri = it }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        val uri = extractPairingUri(intent) ?: return
+        val ch = deviceChannel
+        if (ch != null) {
+            runOnUiThread {
+                ch.invokeMethod("onPairingUri", uri)
+            }
+        } else {
+            pendingPairingUri = uri
+        }
+    }
+
+    private fun extractPairingUri(intent: Intent?): String? {
+        val data = intent?.dataString?.trim() ?: return null
+        return if (data.startsWith("agentbridge://")) data else null
+    }
+
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
-        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "agent_bridge/device")
-            .setMethodCallHandler { call, result ->
+        val channel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "agent_bridge/device")
+        deviceChannel = channel
+        channel.setMethodCallHandler { call, result ->
                 when (call.method) {
+                    "getInitialPairingUri" -> {
+                        val uri = pendingPairingUri
+                        pendingPairingUri = null
+                        result.success(uri)
+                    }
                     "setKeepScreenOn" -> {
                         val enabled = call.argument<Boolean>("enabled") ?: false
                         runOnUiThread {

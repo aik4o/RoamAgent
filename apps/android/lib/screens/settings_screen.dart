@@ -3,6 +3,7 @@ import '../models/bridge_models.dart';
 import '../services/app_settings.dart';
 import '../services/bridge_controller.dart';
 import 'connect_screen.dart';
+import 'tunnel_settings_screen.dart';
 
 class SettingsScreen extends StatelessWidget {
   final BridgeController controller;
@@ -61,27 +62,78 @@ class SettingsScreen extends StatelessWidget {
   }
 
   Future<void> _pickPageSize(BuildContext context) async {
+    final options = <(int, String)>[
+      (10, '极速加载 · 极省流量'),
+      (15, '更省流量 · 长会话更快'),
+      (25, '推荐 · 平衡流畅度与上下文'),
+      (50, '一次查看更多历史消息'),
+      (100, '单次最大条数'),
+    ];
     final picked = await showModalBottomSheet<int>(
       context: context,
       showDragHandle: true,
-      builder: (ctx) => SafeArea(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            for (final size in [15, 25, 50])
-              ListTile(
-                title: Text('每次加载 $size 条消息'),
-                subtitle: Text(
-                  size == 25 ? '推荐：平衡流畅度与上下文' : (size == 15 ? '更省流量、长会话更快' : '一次查看更多历史'),
+      builder: (ctx) {
+        final scheme = Theme.of(ctx).colorScheme;
+        return SafeArea(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(20, 4, 20, 8),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      '分页消息条数',
+                      style: Theme.of(ctx).textTheme.titleMedium?.copyWith(
+                            fontWeight: FontWeight.w600,
+                          ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      '当前设置：每次加载 ${settings.messagePageSize} 条消息',
+                      style: TextStyle(fontSize: 12, color: scheme.onSurfaceVariant),
+                    ),
+                  ],
                 ),
-                trailing: settings.messagePageSize == size
-                    ? Icon(Icons.check_rounded, color: Theme.of(ctx).colorScheme.primary)
-                    : null,
-                onTap: () => Navigator.pop(ctx, size),
               ),
-          ],
-        ),
-      ),
+              for (final opt in options)
+                ListTile(
+                  leading: Container(
+                    width: 44,
+                    padding: const EdgeInsets.symmetric(vertical: 4),
+                    alignment: Alignment.center,
+                    decoration: BoxDecoration(
+                      color: (settings.messagePageSize == opt.$1
+                              ? scheme.primary
+                              : scheme.surfaceContainerHighest)
+                          .withValues(alpha: settings.messagePageSize == opt.$1 ? 0.18 : 0.8),
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                    child: Text(
+                      '${opt.$1}条',
+                      style: TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w700,
+                        color: settings.messagePageSize == opt.$1
+                            ? scheme.primary
+                            : scheme.onSurface,
+                      ),
+                    ),
+                  ),
+                  title: Text('每次加载 ${opt.$1} 条消息'),
+                  subtitle: Text(opt.$2, style: const TextStyle(fontSize: 12)),
+                  trailing: settings.messagePageSize == opt.$1
+                      ? Icon(Icons.check_rounded, color: scheme.primary)
+                      : null,
+                  onTap: () => Navigator.pop(ctx, opt.$1),
+                ),
+              const SizedBox(height: 8),
+            ],
+          ),
+        );
+      },
     );
     if (picked != null) {
       await settings.setMessagePageSize(picked);
@@ -345,6 +397,25 @@ class SettingsScreen extends StatelessWidget {
                 trailing: const Icon(Icons.chevron_right_rounded),
                 onTap: () => _addNewHost(context),
               ),
+              if (currentHost != null)
+                ListTile(
+                  leading: const Icon(Icons.alt_route_rounded),
+                  title: const Text('远程穿透线路'),
+                  subtitle: Text(
+                    controller.hostTunnel != null
+                        ? '当前：${controller.hostTunnel!.currentProviderName}'
+                        : '自定义 Serveo、Pinggy、Cloudflare、ngrok、VPS 或纯直连',
+                    style: const TextStyle(fontSize: 12),
+                  ),
+                  trailing: const Icon(Icons.chevron_right_rounded),
+                  onTap: () {
+                    Navigator.of(context).push(
+                      MaterialPageRoute(
+                        builder: (_) => TunnelSettingsScreen(controller: controller),
+                      ),
+                    );
+                  },
+                ),
               ListTile(
                 leading: const Icon(Icons.sync_rounded),
                 title: const Text('立即刷新同步'),

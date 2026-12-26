@@ -202,7 +202,8 @@ class _ChatScreenState extends State<ChatScreen> {
                       maxLines: 5,
                       textInputAction: TextInputAction.newline,
                       decoration: InputDecoration(
-                        hintText: '输入指令（同步发送给电脑端 Agent）...',
+                        hintText: '输入消息',
+                        hintMaxLines: 1,
                         filled: true,
                         isDense: true,
                         contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),

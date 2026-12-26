@@ -1,10 +1,12 @@
 import 'dart:async';
+import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_markdown_plus/flutter_markdown_plus.dart';
 import '../models/bridge_models.dart';
 import '../services/app_settings.dart';
 import '../services/bridge_controller.dart';
+import 'connect_screen.dart';
 import 'settings_screen.dart';
 
 class WorkspaceHomeScreen extends StatefulWidget {
@@ -21,10 +23,15 @@ class WorkspaceHomeScreen extends StatefulWidget {
   State<WorkspaceHomeScreen> createState() => _WorkspaceHomeScreenState();
 }
 
-class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen> {
-  final GlobalKey<ScaffoldState> _scaffoldKey = GlobalKey<ScaffoldState>();
+class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
+    with SingleTickerProviderStateMixin {
   final TextEditingController _input = TextEditingController();
   final ScrollController _scroll = ScrollController();
+
+  late final AnimationController _drawerController;
+  bool _drawerOpenState = false;
+  bool _dragStartedOpen = false;
+  String? _lastHostId;
 
   String? _activeSessionId;
   String? _selectedWorkspaceId;
@@ -47,21 +54,68 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen> {
   Timer? _micLevelTimer;
   Timer? _voiceNoticeTimer;
   String? _sessionError;
+  bool _olderLoadArmed = true;
+  DateTime? _lastOlderLoadAt;
 
   @override
   void initState() {
     super.initState();
+    _drawerController = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 110),
+      reverseDuration: const Duration(milliseconds: 95),
+    )..addListener(_onDrawerAnimChanged);
+    _lastHostId = widget.controller.hostConfig?.id;
     _scroll.addListener(_onScroll);
     widget.controller.addListener(_onControllerChanged);
     _syncDefaultSelections();
   }
 
+  void _onDrawerAnimChanged() {
+    final open = _drawerController.value > 0.01;
+    if (open != _drawerOpenState && mounted) {
+      setState(() => _drawerOpenState = open);
+    }
+  }
+
+  bool get _isDrawerOpen => _drawerController.value > 0.5;
+
+  void _openDrawer() {
+    FocusManager.instance.primaryFocus?.unfocus();
+    _drawerController.animateTo(
+      1.0,
+      duration: const Duration(milliseconds: 110),
+      curve: Curves.easeOutCubic,
+    );
+  }
+
+  void _closeDrawer() {
+    _drawerController.animateTo(
+      0.0,
+      duration: const Duration(milliseconds: 95),
+      curve: Curves.easeOutCubic,
+    );
+  }
+
   void _onControllerChanged() {
+    final currentHostId = widget.controller.hostConfig?.id;
+    if (currentHostId != _lastHostId) {
+      _lastHostId = currentHostId;
+      setState(() {
+        _activeSessionId = null;
+        _selectedWorkspaceId = null;
+        _selectedAgentId = null;
+        _drawerAgentFilter = null;
+        _loadingSession = false;
+        _sessionError = null;
+      });
+    }
     _syncDefaultSelections();
     // If the currently open session was deleted/archived (from desktop or mobile),
     // smoothly fall back to a fresh new-chat composer.
     if (_activeSessionId != null &&
         !widget.controller.sessions.any((s) => s.id == _activeSessionId)) {
+      widget.controller.setActiveViewingSession(null);
       setState(() {
         _activeSessionId = null;
         _sessionError = null;
@@ -117,14 +171,44 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen> {
   void _onScroll() {
     if (!_scroll.hasClients) return;
     final active = _activeSession;
-    if (active != null && _scroll.position.pixels <= 120) {
+    if (active == null) return;
+    final pos = _scroll.position;
+    final distFromTop = pos.extentAfter;
+    if (distFromTop > 180) {
+      _olderLoadArmed = true;
+      return;
+    }
+    if (pos.maxScrollExtent <= 0 || pos.pixels <= 0) return;
+    if (!_olderLoadArmed) return;
+    if (!widget.controller.hasMoreFor(active.id) ||
+        widget.controller.isLoadingOlderFor(active.id)) {
+      return;
+    }
+    final now = DateTime.now();
+    if (_lastOlderLoadAt != null &&
+        now.difference(_lastOlderLoadAt!) < const Duration(milliseconds: 900)) {
+      return;
+    }
+    if (distFromTop <= 80) {
+      _olderLoadArmed = false;
+      _lastOlderLoadAt = now;
       widget.controller.loadOlderMessages(active, limit: widget.settings.messagePageSize);
     }
   }
 
+  void _triggerManualLoadOlder(BridgeSessionSummary active) {
+    if (!widget.controller.hasMoreFor(active.id) ||
+        widget.controller.isLoadingOlderFor(active.id)) {
+      return;
+    }
+    _olderLoadArmed = false;
+    _lastOlderLoadAt = DateTime.now();
+    widget.controller.loadOlderMessages(active, limit: widget.settings.messagePageSize);
+  }
+
   void _jumpToBottom() {
     if (!_scroll.hasClients) return;
-    _scroll.jumpTo(_scroll.position.maxScrollExtent);
+    _scroll.jumpTo(0);
   }
 
   Future<void> _selectExistingSession(BridgeSessionSummary session) async {
@@ -140,10 +224,13 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen> {
       }
       _loadingSession = true;
       _sessionError = null;
+      _olderLoadArmed = true;
+      _lastOlderLoadAt = null;
     });
-    if (_scaffoldKey.currentState?.isDrawerOpen ?? false) {
-      Navigator.of(context).pop();
+    if (_isDrawerOpen || _drawerController.value > 0) {
+      _closeDrawer();
     }
+    widget.controller.setActiveViewingSession(session.id);
     try {
       await widget.controller.openSession(session, limit: widget.settings.messagePageSize);
       if (mounted) {
@@ -165,6 +252,7 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen> {
     if (previous != null) {
       widget.controller.closeSession(previous);
     }
+    widget.controller.setActiveViewingSession(null);
     setState(() {
       _activeSessionId = null;
       _sessionError = null;
@@ -181,8 +269,8 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen> {
         _selectedWorkspaceId = agentWs.isNotEmpty ? agentWs.first.id : null;
       }
     });
-    if (closeDrawer && (_scaffoldKey.currentState?.isDrawerOpen ?? false)) {
-      Navigator.of(context).pop();
+    if (closeDrawer && (_isDrawerOpen || _drawerController.value > 0)) {
+      _closeDrawer();
     }
   }
 
@@ -448,7 +536,23 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen> {
       }
 
       if (!promptSentOnCreate) {
-        await widget.controller.sendMessage(session, text);
+        final continued = await widget.controller.sendMessage(session, text);
+        if (continued != null && mounted) {
+          setState(() {
+            _activeSessionId = continued.id;
+            _selectedAgentId = continued.agentId;
+            if (continued.workspaceId != null) {
+              _selectedWorkspaceId = continued.workspaceId;
+            }
+            _sessionError = null;
+          });
+          await widget.controller.openSession(continued, limit: widget.settings.messagePageSize);
+          if (mounted) {
+            ScaffoldMessenger.of(context).showSnackBar(
+              const SnackBar(content: Text('已携带上下文续接对话并发送')),
+            );
+          }
+        }
       }
       if (mounted) {
         WidgetsBinding.instance.addPostFrameCallback((_) => _jumpToBottom());
@@ -721,6 +825,185 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen> {
     }
   }
 
+  Future<void> _showHostSwitcher() async {
+    final c = widget.controller;
+    await showModalBottomSheet<void>(
+      context: context,
+      showDragHandle: true,
+      builder: (ctx) => AnimatedBuilder(
+        animation: c,
+        builder: (ctx, _) {
+          final scheme = Theme.of(ctx).colorScheme;
+          final currentHost = c.hostConfig;
+          final connected = c.status == ConnectionStatus.connected;
+          final hosts = c.savedHosts;
+
+          return SafeArea(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(20, 4, 16, 8),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          '切换主机',
+                          style: Theme.of(ctx).textTheme.titleMedium?.copyWith(
+                                fontWeight: FontWeight.w600,
+                              ),
+                        ),
+                      ),
+                      Text(
+                        '${hosts.length} 台已配对',
+                        style: TextStyle(fontSize: 12, color: scheme.onSurfaceVariant),
+                      ),
+                    ],
+                  ),
+                ),
+                Flexible(
+                  child: ListView(
+                    shrinkWrap: true,
+                    children: [
+                      for (final host in hosts)
+                        ListTile(
+                          leading: Icon(
+                            Icons.computer_rounded,
+                            color: host.id == currentHost?.id
+                                ? (connected ? Colors.green : Colors.orange)
+                                : scheme.onSurfaceVariant,
+                          ),
+                          title: Text(
+                            host.hostName,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontWeight: host.id == currentHost?.id
+                                  ? FontWeight.w600
+                                  : FontWeight.normal,
+                            ),
+                          ),
+                          subtitle: Text(
+                            host.activeEndpoint,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(fontSize: 12),
+                          ),
+                          trailing: host.id == currentHost?.id
+                              ? Container(
+                                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                                  decoration: BoxDecoration(
+                                    color: (connected ? Colors.green : Colors.orange)
+                                        .withValues(alpha: 0.16),
+                                    borderRadius: BorderRadius.circular(999),
+                                  ),
+                                  child: Text(
+                                    connected ? '当前在线' : '重连中',
+                                    style: TextStyle(
+                                      fontSize: 11,
+                                      fontWeight: FontWeight.w600,
+                                      color: connected
+                                          ? Colors.green.shade400
+                                          : Colors.orange.shade400,
+                                    ),
+                                  ),
+                                )
+                              : const Icon(Icons.chevron_right_rounded, size: 18),
+                          onTap: () {
+                            Navigator.pop(ctx);
+                            if (host.id != currentHost?.id) {
+                              c.connectToSavedHost(host);
+                            } else if (!connected) {
+                              c.connect(manual: true);
+                            }
+                          },
+                        ),
+                      const Divider(height: 12),
+                      ListTile(
+                        leading: Icon(Icons.qr_code_scanner_rounded, color: scheme.primary),
+                        title: const Text('扫描新主机二维码'),
+                        subtitle: const Text('添加并切换到另一台电脑', style: TextStyle(fontSize: 12)),
+                        onTap: () {
+                          Navigator.pop(ctx);
+                          _pairNewHostFromDrawer('qr');
+                        },
+                      ),
+                      ListTile(
+                        leading: Icon(Icons.content_paste_rounded, color: scheme.primary),
+                        title: const Text('粘贴新主机配对串'),
+                        subtitle: const Text('粘贴 agentbridge://pair?d=... 连接', style: TextStyle(fontSize: 12)),
+                        onTap: () {
+                          Navigator.pop(ctx);
+                          _pairNewHostFromDrawer('manual');
+                        },
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 8),
+              ],
+            ),
+          );
+        },
+      ),
+    );
+  }
+
+  Future<void> _pairNewHostFromDrawer(String mode) async {
+    String? rawPair;
+    if (mode == 'qr') {
+      rawPair = await Navigator.of(context).push<String>(
+        MaterialPageRoute(builder: (_) => const QrScannerPage()),
+      );
+    } else {
+      final ctrl = TextEditingController();
+      rawPair = await showDialog<String>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('添加新主机'),
+          content: TextField(
+            controller: ctrl,
+            autofocus: true,
+            minLines: 1,
+            maxLines: 3,
+            decoration: const InputDecoration(
+              border: OutlineInputBorder(),
+              hintText: '粘贴配对串',
+              hintMaxLines: 1,
+            ),
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('取消')),
+            FilledButton(
+              onPressed: () => Navigator.pop(ctx, ctrl.text.trim()),
+              child: const Text('配对'),
+            ),
+          ],
+        ),
+      );
+      ctrl.dispose();
+    }
+
+    if (rawPair == null || rawPair.isEmpty || !mounted) return;
+    try {
+      await widget.controller.pairWithQrString(rawPair);
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('已添加并连接到 ${widget.controller.hostConfig?.hostName ?? "新主机"}'),
+          ),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('配对失败: $e')),
+        );
+      }
+    }
+  }
+
   Future<void> _showAgentPicker() async {
     final c = widget.controller;
     final agents = c.agents;
@@ -892,6 +1175,8 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen> {
   void dispose() {
     _stopVoiceTimers();
     _voiceNoticeTimer?.cancel();
+    _drawerController.removeListener(_onDrawerAnimChanged);
+    _drawerController.dispose();
     widget.controller.removeListener(_onControllerChanged);
     final active = _activeSession;
     if (active != null) {
@@ -909,6 +1194,7 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen> {
     final active = _activeSession;
     final selectedWs = _selectedWorkspace;
     final hostName = c.hostConfig?.hostName ?? 'PC';
+    final drawerWidth = MediaQuery.of(context).size.width * 0.82;
 
     final statusColor = switch (c.status) {
       ConnectionStatus.connected => Colors.green,
@@ -917,28 +1203,36 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen> {
     };
 
     final activeApprovals = active != null ? c.approvalsFor(active.id) : c.pendingApprovals;
+    final activeRunning = active != null && c.isSessionRunning(active);
+    final hasBgRunning = c.runningSessionCount > (activeRunning ? 1 : 0);
+    final hasUnread = c.unreadSessionCount > 0;
 
-    return Scaffold(
-      key: _scaffoldKey,
-      drawerEdgeDragWidth: 48,
-      drawer: _buildSidebarDrawer(context, statusColor, hostName),
+    final mainScaffold = Scaffold(
       appBar: AppBar(
         leading: IconButton(
           tooltip: '项目与对话列表',
-          onPressed: () => _scaffoldKey.currentState?.openDrawer(),
+          onPressed: _openDrawer,
           icon: Badge(
-            isLabelVisible: c.pendingApprovals.isNotEmpty,
-            label: Text('${c.pendingApprovals.length}'),
+            isLabelVisible: c.pendingApprovals.isNotEmpty || hasBgRunning || hasUnread,
+            backgroundColor: c.pendingApprovals.isNotEmpty
+                ? scheme.error
+                : (hasBgRunning ? scheme.primary : const Color(0xFF10B981)),
+            label: c.pendingApprovals.isNotEmpty
+                ? Text('${c.pendingApprovals.length}')
+                : null,
             child: const Icon(Icons.menu_rounded),
           ),
         ),
         title: Row(
           children: [
-            Container(
-              width: 8,
-              height: 8,
-              decoration: BoxDecoration(color: statusColor, shape: BoxShape.circle),
-            ),
+            if (activeRunning)
+              _WorkingSpinner(size: 14, color: scheme.primary)
+            else
+              Container(
+                width: 8,
+                height: 8,
+                decoration: BoxDecoration(color: statusColor, shape: BoxShape.circle),
+              ),
             const SizedBox(width: 8),
             Expanded(
               child: Column(
@@ -952,7 +1246,7 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen> {
                   ),
                   Text(
                     active != null
-                        ? '$hostName · ${_shortAgentName(active.agentId)} · ${active.running ? "运行中" : (selectedWs?.title ?? "未分组")}'
+                        ? '$hostName · ${_shortAgentName(active.agentId)} · ${activeRunning ? "工作中" : (selectedWs?.title ?? "未分组")}'
                         : '$hostName · ${_shortAgentName(_effectiveAgentId)} · ${selectedWs?.title ?? "未选项目"}',
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
@@ -964,11 +1258,11 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen> {
           ],
         ),
         actions: [
-          if (active?.running == true)
+          if (activeRunning)
             IconButton(
               tooltip: '停止生成',
               icon: const Icon(Icons.stop_circle_outlined),
-              onPressed: () => c.cancelSession(active!),
+              onPressed: () => c.cancelSession(active),
             ),
           if (active != null)
             IconButton(
@@ -978,52 +1272,138 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen> {
             ),
         ],
       ),
-      body: GestureDetector(
-        behavior: HitTestBehavior.translucent,
-        onHorizontalDragEnd: (details) {
-          if ((details.primaryVelocity ?? 0) > 280) {
-            _scaffoldKey.currentState?.openDrawer();
-          }
-        },
-        child: Column(
-          children: [
-            if (c.status == ConnectionStatus.reconnecting ||
-                c.status == ConnectionStatus.disconnected)
-              Material(
-                color: scheme.errorContainer,
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
-                  child: Row(
-                    children: [
-                      Icon(Icons.wifi_off_rounded, size: 16, color: scheme.onErrorContainer),
-                      const SizedBox(width: 8),
-                      Expanded(
-                        child: Text(
-                          c.status == ConnectionStatus.reconnecting
-                              ? '正在自动重连 $hostName...'
-                              : '与 $hostName 已断开',
-                          style: TextStyle(fontSize: 12, color: scheme.onErrorContainer),
-                        ),
+      body: Column(
+        children: [
+          if (c.status == ConnectionStatus.reconnecting ||
+              c.status == ConnectionStatus.disconnected)
+            Material(
+              color: scheme.errorContainer,
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+                child: Row(
+                  children: [
+                    Icon(Icons.wifi_off_rounded, size: 16, color: scheme.onErrorContainer),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        c.status == ConnectionStatus.reconnecting
+                            ? '正在自动重连 $hostName...'
+                            : '与 $hostName 已断开',
+                        style: TextStyle(fontSize: 12, color: scheme.onErrorContainer),
                       ),
-                      TextButton(
-                        onPressed: () => c.connect(manual: true),
-                        child: const Text('立即重连'),
-                      ),
-                    ],
-                  ),
+                    ),
+                    TextButton(
+                      onPressed: () => c.connect(manual: true),
+                      child: const Text('立即重连'),
+                    ),
+                  ],
                 ),
               ),
-            for (final approval in activeApprovals)
-              _ApprovalBanner(
-                approval: approval,
-                onDecide: (allow) => c.respondApproval(approval, allow),
-              ),
-            Expanded(
-              child: active == null
-                  ? _buildEmptyNewChatView(context, selectedWs, hostName)
-                  : _buildMessagesList(context, active),
             ),
-            _buildBottomComposerWithProjectBar(context, active, selectedWs),
+          for (final approval in activeApprovals)
+            _ApprovalBanner(
+              approval: approval,
+              onDecide: (allow) => c.respondApproval(approval, allow),
+            ),
+          Expanded(
+            child: active == null
+                ? _buildEmptyNewChatView(context, selectedWs, hostName)
+                : _buildMessagesList(context, active),
+          ),
+          _buildBottomComposerWithProjectBar(context, active, selectedWs),
+        ],
+      ),
+    );
+
+    final drawerContent = _buildSidebarContent(context, statusColor, hostName);
+
+    return PopScope(
+      canPop: !_drawerOpenState,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop && _drawerOpenState) {
+          _closeDrawer();
+        }
+      },
+      child: GestureDetector(
+        behavior: HitTestBehavior.translucent,
+        onHorizontalDragStart: (_) {
+          _dragStartedOpen = _drawerController.value > 0.5;
+        },
+        onHorizontalDragUpdate: (details) {
+          final delta = (details.primaryDelta ?? 0) / drawerWidth;
+          final next = (_drawerController.value + delta).clamp(0.0, 1.0);
+          if (next != _drawerController.value) {
+            if (_drawerController.value == 0.0 && next > 0.0) {
+              FocusManager.instance.primaryFocus?.unfocus();
+            }
+            _drawerController.value = next;
+          }
+        },
+        onHorizontalDragEnd: (details) {
+          final velocity = details.primaryVelocity ?? 0;
+          if (velocity > 160) {
+            _openDrawer();
+          } else if (velocity < -160) {
+            _closeDrawer();
+          } else if (!_dragStartedOpen) {
+            if (_drawerController.value >= 0.18) {
+              _openDrawer();
+            } else {
+              _closeDrawer();
+            }
+          } else {
+            if (_drawerController.value <= 0.82) {
+              _closeDrawer();
+            } else {
+              _openDrawer();
+            }
+          }
+        },
+        child: Stack(
+          children: [
+            mainScaffold,
+            AnimatedBuilder(
+              animation: _drawerController,
+              child: SizedBox(
+                width: drawerWidth,
+                height: double.infinity,
+                child: Material(
+                  elevation: 16,
+                  color: scheme.surfaceContainerLow,
+                  surfaceTintColor: Colors.transparent,
+                  child: drawerContent,
+                ),
+              ),
+              builder: (context, child) {
+                final val = _drawerController.value;
+                if (val <= 0.0) {
+                  return const SizedBox.shrink();
+                }
+                return Stack(
+                  children: [
+                    Positioned.fill(
+                      child: GestureDetector(
+                        behavior: HitTestBehavior.opaque,
+                        onTap: _closeDrawer,
+                        child: ColoredBox(
+                          color: Colors.black.withValues(alpha: 0.45 * val),
+                        ),
+                      ),
+                    ),
+                    Positioned(
+                      top: 0,
+                      bottom: 0,
+                      left: 0,
+                      width: drawerWidth,
+                      child: Transform.translate(
+                        offset: Offset((val - 1.0) * drawerWidth, 0),
+                        child: child,
+                      ),
+                    ),
+                  ],
+                );
+              },
+            ),
           ],
         ),
       ),
@@ -1127,46 +1507,151 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen> {
       return const Center(child: Text('发送消息开始对话，电脑端将同步刷新'));
     }
 
-    final totalCount = messages.length + (hasMore ? 1 : 0) + (stream != null ? 1 : 0);
+    final displayItems = _buildChatDisplayItems(messages);
+    final hasStream = stream != null;
+    final totalCount = (hasStream ? 1 : 0) + displayItems.length + (hasMore ? 1 : 0);
 
-    return ListView.builder(
-      controller: _scroll,
-      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
-      itemCount: totalCount,
-      itemBuilder: (context, index) {
-        var cursor = index;
-        if (hasMore) {
-          if (cursor == 0) {
-            return Padding(
-              padding: const EdgeInsets.symmetric(vertical: 8),
-              child: Center(
-                child: loadingOlder
-                    ? const SizedBox(
-                        width: 20,
-                        height: 20,
-                        child: CircularProgressIndicator(strokeWidth: 2),
-                      )
-                    : TextButton(
-                        onPressed: () =>
-                            c.loadOlderMessages(active, limit: widget.settings.messagePageSize),
-                        child: const Text('加载更早的消息'),
-                      ),
-              ),
+    return NotificationListener<ScrollNotification>(
+      onNotification: (notification) {
+        if (notification is ScrollEndNotification && _scroll.hasClients) {
+          if (_scroll.position.extentAfter > 140) {
+            _olderLoadArmed = true;
+          }
+        }
+        return false;
+      },
+      child: ListView.builder(
+        reverse: true,
+        controller: _scroll,
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
+        itemCount: totalCount,
+        itemBuilder: (context, index) {
+          var cursor = index;
+          if (hasStream) {
+            if (cursor == 0) {
+              return _StreamingBubble(buffer: stream);
+            }
+            cursor -= 1;
+          }
+          if (cursor < displayItems.length) {
+            final item = displayItems[displayItems.length - 1 - cursor];
+            if (item.processSteps != null) {
+              return _ProcessDropdownCard(
+                key: ValueKey('proc_${item.keyId}'),
+                steps: item.processSteps!,
+                initiallyExpanded: widget.settings.autoExpandReasoning,
+                onExpandSeq: (seq) => c.expandMessageDetail(active, seq),
+              );
+            }
+            final msg = item.message!;
+            return _MessageBubble(
+              key: ValueKey('msg_${item.keyId}'),
+              message: msg,
+              blocksOverride: item.textBlocks,
+              autoExpandReasoning: widget.settings.autoExpandReasoning,
+              onExpand: () => c.expandMessageDetail(active, msg.seq),
             );
           }
-          cursor -= 1;
-        }
-        if (cursor < messages.length) {
-          final msg = messages[cursor];
-          return _MessageBubble(
-            message: msg,
-            autoExpandReasoning: widget.settings.autoExpandReasoning,
-            onExpand: () => c.expandMessageDetail(active, msg.seq),
+          return Padding(
+            padding: const EdgeInsets.symmetric(vertical: 10),
+            child: Center(
+              child: loadingOlder
+                  ? Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        const SizedBox(
+                          width: 15,
+                          height: 15,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        ),
+                        const SizedBox(width: 8),
+                        Text(
+                          '正在加载更早 ${widget.settings.messagePageSize} 条消息...',
+                          style: TextStyle(
+                            fontSize: 12,
+                            color: Theme.of(context).colorScheme.onSurfaceVariant,
+                          ),
+                        ),
+                      ],
+                    )
+                  : TextButton(
+                      onPressed: () => _triggerManualLoadOlder(active),
+                      child: Text(
+                        '已加载 ${messages.length} 条 · 点击加载更早 ${widget.settings.messagePageSize} 条',
+                        style: const TextStyle(fontSize: 12.5),
+                      ),
+                    ),
+            ),
           );
-        }
-        return _StreamingBubble(buffer: stream!);
-      },
+        },
+      ),
     );
+  }
+
+  List<_ChatDisplayItem> _buildChatDisplayItems(List<BridgeMessage> messages) {
+    final items = <_ChatDisplayItem>[];
+    final pendingSteps = <_ProcessStep>[];
+
+    void flushProcess() {
+      if (pendingSteps.isEmpty) return;
+      final first = pendingSteps.first;
+      final last = pendingSteps.last;
+      items.add(
+        _ChatDisplayItem.process(
+          keyId: '${first.seq}_${last.seq}_${pendingSteps.length}',
+          steps: List<_ProcessStep>.from(pendingSteps),
+        ),
+      );
+      pendingSteps.clear();
+    }
+
+    for (final msg in messages) {
+      if (msg.role == 'user') {
+        flushProcess();
+        items.add(_ChatDisplayItem.message(keyId: '${msg.seq}', message: msg));
+        continue;
+      }
+
+      var textSegmentIdx = 0;
+      final textRun = <MessageBlock>[];
+
+      void flushTextRun() {
+        if (textRun.isEmpty) return;
+        flushProcess();
+        items.add(
+          _ChatDisplayItem.message(
+            keyId: '${msg.seq}_t$textSegmentIdx',
+            message: msg,
+            textBlocks: List<MessageBlock>.from(textRun),
+          ),
+        );
+        textSegmentIdx += 1;
+        textRun.clear();
+      }
+
+      for (final block in msg.blocks) {
+        final isProcess = block.type == 'reasoning' ||
+            block.type == 'tool_call' ||
+            block.type == 'tool_result';
+        if (isProcess) {
+          if (textRun.isNotEmpty) {
+            flushTextRun();
+          }
+          pendingSteps.add(_ProcessStep(seq: msg.seq, block: block));
+        } else if (block.text.trim().isNotEmpty) {
+          textRun.add(block);
+        }
+      }
+
+      if (textRun.isNotEmpty) {
+        flushTextRun();
+      } else if (msg.interrupted && pendingSteps.isEmpty) {
+        items.add(_ChatDisplayItem.message(keyId: '${msg.seq}_int', message: msg));
+      }
+    }
+
+    flushProcess();
+    return items;
   }
 
   Widget _buildBottomComposerWithProjectBar(
@@ -1273,6 +1758,26 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen> {
             Row(
               crossAxisAlignment: CrossAxisAlignment.end,
               children: [
+                Expanded(
+                  child: TextField(
+                    controller: _input,
+                    minLines: 1,
+                    maxLines: 5,
+                    textInputAction: TextInputAction.newline,
+                    decoration: InputDecoration(
+                      hintText: active == null ? '开始新对话' : '输入消息',
+                      hintMaxLines: 1,
+                      filled: true,
+                      isDense: true,
+                      contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                      border: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(20),
+                        borderSide: BorderSide.none,
+                      ),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 4),
                 GestureDetector(
                   onLongPress: _pickVoiceLangQuick,
                   child: IconButton(
@@ -1293,26 +1798,7 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen> {
                         : Icon(_recording ? Icons.stop_rounded : Icons.mic_none_rounded),
                   ),
                 ),
-                Expanded(
-                  child: TextField(
-                    controller: _input,
-                    minLines: 1,
-                    maxLines: 5,
-                    textInputAction: TextInputAction.newline,
-                    decoration: InputDecoration(
-                      hintText: active == null ? '发消息新开对话...' : '输入消息...',
-                      hintMaxLines: 1,
-                      filled: true,
-                      isDense: true,
-                      contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-                      border: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(20),
-                        borderSide: BorderSide.none,
-                      ),
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 6),
+                const SizedBox(width: 4),
                 if (active?.running == true)
                   IconButton.filledTonal(
                     tooltip: '停止',
@@ -1425,7 +1911,7 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen> {
     );
   }
 
-  Widget _buildSidebarDrawer(BuildContext context, Color statusColor, String hostName) {
+  Widget _buildSidebarContent(BuildContext context, Color statusColor, String hostName) {
     final c = widget.controller;
     final scheme = Theme.of(context).colorScheme;
 
@@ -1448,6 +1934,7 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen> {
     }).toList();
 
     final wsMap = {for (final w in filteredWorkspaces) '${w.agentId}::${w.id}': w};
+    final allWsMap = {for (final w in c.workspaces) '${w.agentId}::${w.id}': w};
     final grouped = <String, List<BridgeSessionSummary>>{};
     for (final s in filteredSessions) {
       final wsKey = s.workspaceId != null ? '${s.agentId}::${s.workspaceId}' : null;
@@ -1462,44 +1949,52 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen> {
       if (grouped['__other__']?.isNotEmpty ?? false) '__other__',
     ];
 
-    return Drawer(
-      width: MediaQuery.of(context).size.width * 0.82,
-      child: GestureDetector(
-        behavior: HitTestBehavior.translucent,
-        onHorizontalDragEnd: (details) {
-          if ((details.primaryVelocity ?? 0) < -280) {
-            Navigator.of(context).pop();
-          }
-        },
-        child: SafeArea(
-          child: Column(
-          children: [
-            Padding(
-              padding: const EdgeInsets.fromLTRB(16, 12, 8, 8),
-              child: Row(
-                children: [
-                  Container(
-                    width: 9,
-                    height: 9,
-                    decoration: BoxDecoration(color: statusColor, shape: BoxShape.circle),
-                  ),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: Text(
-                      hostName,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
+    final showAgentBadge = _drawerAgentFilter == null && c.agents.length > 1;
+    final isRecentSort = widget.settings.sidebarSortMode == 'recent';
+    final recentSessions = isRecentSort
+        ? ([...filteredSessions]..sort((a, b) => b.updatedAt.compareTo(a.updatedAt)))
+        : const <BridgeSessionSummary>[];
+
+    final allCollapsed = orderedKeys.isNotEmpty &&
+        orderedKeys.every((k) => widget.settings.isWorkspaceCollapsed(k));
+
+    return SafeArea(
+      child: Column(
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(12, 10, 12, 8),
+            child: InkWell(
+              borderRadius: BorderRadius.circular(10),
+              onTap: _showHostSwitcher,
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
+                child: Row(
+                  children: [
+                    Container(
+                      width: 9,
+                      height: 9,
+                      decoration: BoxDecoration(color: statusColor, shape: BoxShape.circle),
                     ),
-                  ),
-                  IconButton(
-                    tooltip: '刷新同步',
-                    icon: const Icon(Icons.refresh_rounded, size: 20),
-                    onPressed: () => c.refreshSnapshot(),
-                  ),
-                ],
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        hostName,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
+                      ),
+                    ),
+                    const SizedBox(width: 2),
+                    Icon(
+                      Icons.unfold_more_rounded,
+                      size: 18,
+                      color: scheme.onSurfaceVariant,
+                    ),
+                  ],
+                ),
               ),
             ),
+          ),
             Padding(
               padding: const EdgeInsets.symmetric(horizontal: 12),
               child: Row(
@@ -1597,74 +2092,195 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen> {
                 ),
               ),
             Padding(
-              padding: const EdgeInsets.fromLTRB(12, 10, 12, 6),
-              child: TextField(
-                onChanged: (v) => setState(() => _drawerQuery = v.trim()),
-                decoration: InputDecoration(
-                  prefixIcon: const Icon(Icons.search_rounded, size: 18),
-                  hintText: '搜索...',
-                  hintMaxLines: 1,
-                  isDense: true,
-                  filled: true,
-                  border: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(12),
-                    borderSide: BorderSide.none,
+              padding: const EdgeInsets.fromLTRB(12, 10, 8, 6),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: TextField(
+                      onChanged: (v) => setState(() => _drawerQuery = v.trim()),
+                      decoration: InputDecoration(
+                        prefixIcon: const Icon(Icons.search_rounded, size: 18),
+                        hintText: '搜索会话',
+                        hintMaxLines: 1,
+                        isDense: true,
+                        filled: true,
+                        border: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(12),
+                          borderSide: BorderSide.none,
+                        ),
+                      ),
+                    ),
                   ),
-                ),
+                  if (!isRecentSort && orderedKeys.length > 1 && _drawerQuery.isEmpty)
+                    IconButton(
+                      tooltip: allCollapsed ? '展开全部项目' : '折叠全部项目',
+                      icon: Icon(
+                        allCollapsed ? Icons.unfold_more_rounded : Icons.unfold_less_rounded,
+                        size: 20,
+                      ),
+                      visualDensity: VisualDensity.compact,
+                      onPressed: () =>
+                          widget.settings.setWorkspacesCollapsed(orderedKeys, !allCollapsed),
+                    ),
+                ],
+              ),
+            ),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(12, 0, 12, 6),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: _SidebarSortToggle(
+                      isRecent: isRecentSort,
+                      onSelect: (mode) => widget.settings.setSidebarSortMode(mode),
+                    ),
+                  ),
+                ],
               ),
             ),
             Expanded(
-              child: orderedKeys.isEmpty
-                  ? const Center(child: Text('暂无项目或对话'))
-                  : ListView.builder(
-                      padding: const EdgeInsets.only(bottom: 16),
-                      itemCount: orderedKeys.length,
-                      itemBuilder: (context, idx) {
+              child: isRecentSort
+                    ? (recentSessions.isEmpty
+                        ? ListView(
+                            children: const [
+                              SizedBox(height: 160),
+                              Center(child: Text('暂无对话')),
+                            ],
+                          )
+                        : ListView.builder(
+                            padding: const EdgeInsets.only(bottom: 16),
+                            itemCount: recentSessions.length,
+                            itemBuilder: (context, idx) {
+                              final session = recentSessions[idx];
+                              final wsKey = session.workspaceId != null
+                                  ? '${session.agentId}::${session.workspaceId}'
+                                  : null;
+                              final ws = wsKey != null ? allWsMap[wsKey] : null;
+                              final projectLabel = ws?.title ?? '未分组';
+                              return _buildSidebarSessionTile(
+                                context,
+                                session: session,
+                                subtitleText: showAgentBadge
+                                    ? '$projectLabel · ${_shortAgentName(session.agentId)}'
+                                    : projectLabel,
+                                showProjectIconInSubtitle: true,
+                              );
+                            },
+                          ))
+                    : orderedKeys.isEmpty
+                    ? ListView(
+                        children: const [
+                          SizedBox(height: 160),
+                          Center(child: Text('暂无项目或对话')),
+                        ],
+                      )
+                    : ListView.builder(
+                        padding: const EdgeInsets.only(bottom: 16),
+                        itemCount: orderedKeys.length,
+                        itemBuilder: (context, idx) {
                         final key = orderedKeys[idx];
                         final ws = wsMap[key];
                         final items = grouped[key] ?? const [];
+                        final isCollapsed =
+                            _drawerQuery.isEmpty && widget.settings.isWorkspaceCollapsed(key);
+                        final runningInWs = items.where((s) => c.isSessionRunning(s)).length;
+                        final unreadInWs = items
+                            .where((s) => !c.isSessionRunning(s) && c.isSessionUnread(s.id))
+                            .length;
                         return Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
                             Padding(
-                              padding: const EdgeInsets.fromLTRB(14, 12, 6, 2),
+                              padding: const EdgeInsets.fromLTRB(8, 10, 6, 2),
                               child: Row(
                                 children: [
-                                  if (ws != null)
-                                    Container(
-                                      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                                      margin: const EdgeInsets.only(right: 6),
-                                      decoration: BoxDecoration(
-                                        color: scheme.secondaryContainer.withValues(alpha: 0.7),
-                                        borderRadius: BorderRadius.circular(6),
-                                      ),
-                                      child: Text(
-                                        _shortAgentName(ws.agentId),
-                                        style: TextStyle(
-                                          fontSize: 10,
-                                          fontWeight: FontWeight.w600,
-                                          color: scheme.onSecondaryContainer,
-                                        ),
-                                      ),
-                                    )
-                                  else
-                                    Padding(
-                                      padding: const EdgeInsets.only(right: 6),
-                                      child: Icon(
-                                        Icons.folder_outlined,
-                                        size: 15,
-                                        color: scheme.onSurfaceVariant,
-                                      ),
-                                    ),
                                   Expanded(
-                                    child: Text(
-                                      ws?.title ?? '未分组对话',
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: TextStyle(
-                                        fontSize: 12,
-                                        fontWeight: FontWeight.w600,
-                                        color: scheme.onSurfaceVariant,
+                                    child: InkWell(
+                                      borderRadius: BorderRadius.circular(8),
+                                      onTap: () => widget.settings.toggleWorkspaceCollapsed(key),
+                                      child: Padding(
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 4,
+                                          vertical: 4,
+                                        ),
+                                        child: Row(
+                                          children: [
+                                            Icon(
+                                              isCollapsed
+                                                  ? Icons.chevron_right_rounded
+                                                  : Icons.expand_more_rounded,
+                                              size: 18,
+                                              color: scheme.onSurfaceVariant,
+                                            ),
+                                            const SizedBox(width: 2),
+                                            if (ws != null && showAgentBadge)
+                                              Container(
+                                                padding: const EdgeInsets.symmetric(
+                                                  horizontal: 6,
+                                                  vertical: 2,
+                                                ),
+                                                margin: const EdgeInsets.only(right: 6),
+                                                decoration: BoxDecoration(
+                                                  color: scheme.secondaryContainer
+                                                      .withValues(alpha: 0.7),
+                                                  borderRadius: BorderRadius.circular(6),
+                                                ),
+                                                child: Text(
+                                                  _shortAgentName(ws.agentId),
+                                                  style: TextStyle(
+                                                    fontSize: 10,
+                                                    fontWeight: FontWeight.w600,
+                                                    color: scheme.onSecondaryContainer,
+                                                  ),
+                                                ),
+                                              )
+                                            else
+                                              Padding(
+                                                padding: const EdgeInsets.only(right: 5),
+                                                child: Icon(
+                                                  Icons.folder_outlined,
+                                                  size: 14,
+                                                  color: scheme.onSurfaceVariant,
+                                                ),
+                                              ),
+                                            Expanded(
+                                              child: Text(
+                                                ws?.title ?? '未分组对话',
+                                                maxLines: 1,
+                                                overflow: TextOverflow.ellipsis,
+                                                style: TextStyle(
+                                                  fontSize: 12,
+                                                  fontWeight: FontWeight.w600,
+                                                  color: scheme.onSurfaceVariant,
+                                                ),
+                                              ),
+                                            ),
+                                            if (isCollapsed && runningInWs > 0) ...[
+                                              const SizedBox(width: 6),
+                                              _WorkingSpinner(size: 12, color: scheme.primary),
+                                            ],
+                                            if (isCollapsed && unreadInWs > 0) ...[
+                                              const SizedBox(width: 5),
+                                              Container(
+                                                width: 7,
+                                                height: 7,
+                                                decoration: const BoxDecoration(
+                                                  color: Color(0xFF10B981),
+                                                  shape: BoxShape.circle,
+                                                ),
+                                              ),
+                                            ],
+                                            const SizedBox(width: 6),
+                                            Text(
+                                              '${items.length}',
+                                              style: TextStyle(
+                                                fontSize: 11,
+                                                color: scheme.onSurfaceVariant
+                                                    .withValues(alpha: 0.7),
+                                              ),
+                                            ),
+                                          ],
+                                        ),
                                       ),
                                     ),
                                   ),
@@ -1682,58 +2298,15 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen> {
                                 ],
                               ),
                             ),
-                            for (final session in items)
-                              ListTile(
-                                dense: true,
-                                selected: session.id == _activeSessionId,
-                                selectedTileColor:
-                                    scheme.primaryContainer.withValues(alpha: 0.35),
-                                shape: RoundedRectangleBorder(
-                                  borderRadius: BorderRadius.circular(10),
+                            if (!isCollapsed)
+                              for (final session in items)
+                                _buildSidebarSessionTile(
+                                  context,
+                                  session: session,
+                                  subtitleText: (ws == null && showAgentBadge)
+                                      ? _shortAgentName(session.agentId)
+                                      : null,
                                 ),
-                                contentPadding: const EdgeInsets.symmetric(horizontal: 12),
-                                leading: session.running
-                                    ? const SizedBox(
-                                        width: 16,
-                                        height: 16,
-                                        child: CircularProgressIndicator(strokeWidth: 2),
-                                      )
-                                    : Icon(
-                                        session.pinned
-                                            ? Icons.push_pin_rounded
-                                            : Icons.chat_bubble_outline_rounded,
-                                        size: 17,
-                                        color: session.pinned
-                                            ? scheme.primary
-                                            : scheme.onSurfaceVariant,
-                                      ),
-                                title: Text(
-                                  session.title,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: const TextStyle(fontSize: 14),
-                                ),
-                                subtitle: ws == null
-                                    ? Text(
-                                        '$hostName · ${_shortAgentName(session.agentId)}',
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: TextStyle(
-                                          fontSize: 11,
-                                          color: scheme.onSurfaceVariant,
-                                        ),
-                                      )
-                                    : null,
-                                trailing: Text(
-                                  _formatTime(session.updatedAt),
-                                  style: TextStyle(
-                                    fontSize: 11,
-                                    color: scheme.onSurfaceVariant,
-                                  ),
-                                ),
-                                onTap: () => _selectExistingSession(session),
-                                onLongPress: () => _showSessionActions(session),
-                              ),
                           ],
                         );
                       },
@@ -1747,7 +2320,7 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen> {
               subtitle: const Text('主机管理、主题与对话偏好', style: TextStyle(fontSize: 11)),
               trailing: const Icon(Icons.chevron_right_rounded, size: 18),
               onTap: () {
-                Navigator.of(context).pop();
+                _closeDrawer();
                 Navigator.of(context).push(
                   MaterialPageRoute(
                     builder: (_) => SettingsScreen(
@@ -1760,6 +2333,142 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen> {
             ),
           ],
         ),
+      );
+  }
+
+  Widget _buildSidebarSessionTile(
+    BuildContext context, {
+    required BridgeSessionSummary session,
+    String? subtitleText,
+    bool showProjectIconInSubtitle = false,
+  }) {
+    final c = widget.controller;
+    final scheme = Theme.of(context).colorScheme;
+    final isRunning = c.isSessionRunning(session);
+    final isUnread = !isRunning && c.isSessionUnread(session.id);
+    final selected = session.id == _activeSessionId;
+
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1),
+      child: Material(
+        color: selected
+            ? scheme.primaryContainer.withValues(alpha: 0.35)
+            : Colors.transparent,
+        borderRadius: BorderRadius.circular(10),
+        child: InkWell(
+          borderRadius: BorderRadius.circular(10),
+          onTap: () => _selectExistingSession(session),
+          onLongPress: () => _showSessionActions(session),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Row(
+                  children: [
+                    if (isRunning) ...[
+                      _WorkingSpinner(size: 13, color: scheme.primary),
+                      const SizedBox(width: 6),
+                    ] else if (isUnread) ...[
+                      Container(
+                        width: 7,
+                        height: 7,
+                        decoration: const BoxDecoration(
+                          color: Color(0xFF10B981),
+                          shape: BoxShape.circle,
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                    ] else if (session.pinned) ...[
+                      Icon(Icons.push_pin_rounded, size: 13, color: scheme.primary),
+                      const SizedBox(width: 5),
+                    ],
+                    Expanded(
+                      child: Text(
+                        session.title,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 13.5,
+                          fontWeight: (isRunning || isUnread || selected)
+                              ? FontWeight.w600
+                              : FontWeight.normal,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                    if (isRunning)
+                      Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1.5),
+                        decoration: BoxDecoration(
+                          color: scheme.primary.withValues(alpha: 0.14),
+                          borderRadius: BorderRadius.circular(999),
+                        ),
+                        child: Text(
+                          '工作中',
+                          style: TextStyle(
+                            fontSize: 10,
+                            fontWeight: FontWeight.w600,
+                            color: scheme.primary,
+                          ),
+                        ),
+                      )
+                    else if (isUnread)
+                      Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1.5),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFF10B981).withValues(alpha: 0.16),
+                          borderRadius: BorderRadius.circular(999),
+                        ),
+                        child: const Text(
+                          '未读',
+                          style: TextStyle(
+                            fontSize: 10,
+                            fontWeight: FontWeight.w600,
+                            color: Color(0xFF10B981),
+                          ),
+                        ),
+                      )
+                    else
+                      Text(
+                        _formatTime(session.updatedAt),
+                        style: TextStyle(
+                          fontSize: 11,
+                          color: scheme.onSurfaceVariant,
+                        ),
+                      ),
+                  ],
+                ),
+                if (subtitleText != null && subtitleText.isNotEmpty) ...[
+                  const SizedBox(height: 3),
+                  Row(
+                    children: [
+                      if (showProjectIconInSubtitle) ...[
+                        Icon(
+                          Icons.folder_outlined,
+                          size: 11.5,
+                          color: scheme.onSurfaceVariant.withValues(alpha: 0.8),
+                        ),
+                        const SizedBox(width: 4),
+                      ],
+                      Expanded(
+                        child: Text(
+                          subtitleText,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 11,
+                            color: scheme.onSurfaceVariant.withValues(alpha: 0.85),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
+              ],
+            ),
+          ),
         ),
       ),
     );
@@ -1905,13 +2614,424 @@ class _HostDirectoryPickerSheetState extends State<_HostDirectoryPickerSheet> {
   }
 }
 
+class _ProcessStep {
+  final int seq;
+  final MessageBlock block;
+
+  const _ProcessStep({required this.seq, required this.block});
+}
+
+class _ChatDisplayItem {
+  final String keyId;
+  final BridgeMessage? message;
+  final List<MessageBlock>? textBlocks;
+  final List<_ProcessStep>? processSteps;
+
+  const _ChatDisplayItem._({
+    required this.keyId,
+    this.message,
+    this.textBlocks,
+    this.processSteps,
+  });
+
+  factory _ChatDisplayItem.message({
+    required String keyId,
+    required BridgeMessage message,
+    List<MessageBlock>? textBlocks,
+  }) =>
+      _ChatDisplayItem._(keyId: keyId, message: message, textBlocks: textBlocks);
+
+  factory _ChatDisplayItem.process({
+    required String keyId,
+    required List<_ProcessStep> steps,
+  }) =>
+      _ChatDisplayItem._(keyId: keyId, processSteps: steps);
+}
+
+class _SidebarSortToggle extends StatelessWidget {
+  final bool isRecent;
+  final ValueChanged<String> onSelect;
+
+  const _SidebarSortToggle({
+    required this.isRecent,
+    required this.onSelect,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return Container(
+      padding: const EdgeInsets.all(2),
+      decoration: BoxDecoration(
+        color: scheme.surfaceContainerHighest.withValues(alpha: 0.55),
+        borderRadius: BorderRadius.circular(10),
+      ),
+      child: Row(
+        children: [
+          _buildSegment(
+            context,
+            label: '按项目',
+            icon: Icons.folder_outlined,
+            selected: !isRecent,
+            onTap: () => onSelect('project'),
+          ),
+          _buildSegment(
+            context,
+            label: '最近对话',
+            icon: Icons.schedule_rounded,
+            selected: isRecent,
+            onTap: () => onSelect('recent'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildSegment(
+    BuildContext context, {
+    required String label,
+    required IconData icon,
+    required bool selected,
+    required VoidCallback onTap,
+  }) {
+    final scheme = Theme.of(context).colorScheme;
+    return Expanded(
+      child: InkWell(
+        borderRadius: BorderRadius.circular(8),
+        onTap: onTap,
+        child: Container(
+          padding: const EdgeInsets.symmetric(vertical: 5),
+          decoration: BoxDecoration(
+            color: selected ? scheme.surface : Colors.transparent,
+            borderRadius: BorderRadius.circular(8),
+          ),
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              Icon(
+                icon,
+                size: 13.5,
+                color: selected ? scheme.primary : scheme.onSurfaceVariant,
+              ),
+              const SizedBox(width: 4),
+              Text(
+                label,
+                style: TextStyle(
+                  fontSize: 12,
+                  fontWeight: selected ? FontWeight.w600 : FontWeight.normal,
+                  color: selected ? scheme.onSurface : scheme.onSurfaceVariant,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _ProcessDropdownCard extends StatefulWidget {
+  final List<_ProcessStep> steps;
+  final bool initiallyExpanded;
+  final ValueChanged<int> onExpandSeq;
+
+  const _ProcessDropdownCard({
+    super.key,
+    required this.steps,
+    this.initiallyExpanded = false,
+    required this.onExpandSeq,
+  });
+
+  @override
+  State<_ProcessDropdownCard> createState() => _ProcessDropdownCardState();
+}
+
+class _ProcessDropdownCardState extends State<_ProcessDropdownCard> {
+  late bool _expanded = widget.initiallyExpanded;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    var reasoningCount = 0;
+    var reasoningChars = 0;
+    var toolCallCount = 0;
+    var toolResultCount = 0;
+    var errorCount = 0;
+    final toolNames = <String>[];
+    String latestThoughtPreview = '';
+
+    for (final s in widget.steps) {
+      final b = s.block;
+      if (b.type == 'reasoning') {
+        reasoningCount += 1;
+        reasoningChars += b.text.length;
+        final cleaned = b.text.replaceAll(RegExp(r'\s+'), ' ').trim();
+        if (cleaned.isNotEmpty) {
+          latestThoughtPreview = cleaned;
+        }
+      } else if (b.type == 'tool_call') {
+        toolCallCount += 1;
+        final n = b.name.trim();
+        if (n.isNotEmpty && !toolNames.contains(n)) {
+          toolNames.add(n);
+        }
+      } else if (b.type == 'tool_result') {
+        toolResultCount += 1;
+        if (b.isError) errorCount += 1;
+        final n = b.name.trim();
+        if (n.isNotEmpty && !toolNames.contains(n)) {
+          toolNames.add(n);
+        }
+      }
+    }
+
+    final totalTools = toolCallCount > 0 ? toolCallCount : toolResultCount;
+    final headerTitle = (reasoningCount > 0 && totalTools > 0)
+        ? '思考与工具过程'
+        : (reasoningCount > 0 ? '思考过程' : '工具调用过程');
+
+    final summaryParts = <String>[];
+    if (reasoningCount > 0) {
+      summaryParts.add(
+        reasoningCount > 1
+            ? '已思考 $reasoningCount 段（共 $reasoningChars 字）'
+            : '已思考（$reasoningChars 字）',
+      );
+    }
+    if (totalTools > 0) {
+      final namesPreview = toolNames.isEmpty
+          ? ''
+          : '：${toolNames.take(2).join("、")}${toolNames.length > 2 ? " 等" : ""}';
+      summaryParts.add('执行 $totalTools 次工具$namesPreview');
+    }
+    if (errorCount > 0) {
+      summaryParts.add('含 $errorCount 项异常');
+    }
+    final summaryLine = summaryParts.join(' · ');
+    final extraNote = latestThoughtPreview.isNotEmpty
+        ? latestThoughtPreview
+        : '点击下拉查看完整推理与工具执行明细';
+
+    return Align(
+      alignment: Alignment.centerLeft,
+      child: Container(
+        width: double.infinity,
+        margin: const EdgeInsets.only(bottom: 6, right: 20),
+        decoration: BoxDecoration(
+          color: scheme.surfaceContainerHighest.withValues(alpha: 0.36),
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(
+            color: errorCount > 0
+                ? scheme.error.withValues(alpha: 0.35)
+                : scheme.outlineVariant.withValues(alpha: 0.45),
+          ),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            InkWell(
+              borderRadius: BorderRadius.circular(12),
+              onTap: () => setState(() => _expanded = !_expanded),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Padding(
+                      padding: const EdgeInsets.only(top: 1),
+                      child: Icon(
+                        totalTools > 0
+                            ? Icons.auto_awesome_motion_outlined
+                            : Icons.psychology_outlined,
+                        size: 15,
+                        color: errorCount > 0 ? scheme.error : scheme.primary,
+                      ),
+                    ),
+                    const SizedBox(width: 7),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Row(
+                            children: [
+                              Text(
+                                headerTitle,
+                                style: TextStyle(
+                                  fontSize: 12.5,
+                                  fontWeight: FontWeight.w600,
+                                  color: scheme.onSurface,
+                                ),
+                              ),
+                              const SizedBox(width: 6),
+                              Expanded(
+                                child: Text(
+                                  summaryLine,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontSize: 11,
+                                    color: errorCount > 0
+                                        ? scheme.error
+                                        : scheme.onSurfaceVariant,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            extraNote,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 11,
+                              color: scheme.onSurfaceVariant.withValues(alpha: 0.8),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(width: 4),
+                    Icon(
+                      _expanded ? Icons.expand_less_rounded : Icons.expand_more_rounded,
+                      size: 18,
+                      color: scheme.onSurfaceVariant,
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            if (_expanded) ...[
+              Divider(height: 1, color: scheme.outlineVariant.withValues(alpha: 0.35)),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(8, 4, 8, 6),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    for (final step in widget.steps) _buildStepItem(context, step),
+                  ],
+                ),
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildStepItem(BuildContext context, _ProcessStep step) {
+    final scheme = Theme.of(context).colorScheme;
+    final block = step.block;
+    switch (block.type) {
+      case 'reasoning':
+        return _CompactCollapsibleBlock(
+          icon: Icons.psychology_outlined,
+          iconColor: scheme.onSurfaceVariant,
+          title: '思考 · ${block.text.length} 字',
+          initiallyExpanded: widget.steps.length == 1,
+          child: Container(
+            width: double.infinity,
+            margin: const EdgeInsets.only(top: 4, bottom: 2),
+            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+            decoration: BoxDecoration(
+              color: scheme.surface.withValues(alpha: 0.65),
+              borderRadius: BorderRadius.circular(8),
+            ),
+            child: SelectableText(
+              block.text,
+              style: TextStyle(fontSize: 11.5, color: scheme.onSurfaceVariant, height: 1.38),
+            ),
+          ),
+        );
+      case 'tool_call':
+        return _CompactCollapsibleBlock(
+          icon: Icons.build_outlined,
+          iconColor: scheme.onSurfaceVariant,
+          title: '工具: ${block.name}',
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Container(
+                width: double.infinity,
+                margin: const EdgeInsets.only(top: 4),
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+                decoration: BoxDecoration(
+                  color: scheme.surface.withValues(alpha: 0.65),
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                child: SelectableText(
+                  block.text,
+                  style: const TextStyle(fontFamily: 'monospace', fontSize: 11.5),
+                ),
+              ),
+              if (block.truncated)
+                TextButton(
+                  style: TextButton.styleFrom(
+                    padding: const EdgeInsets.symmetric(horizontal: 4),
+                    minimumSize: const Size(0, 28),
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  ),
+                  onPressed: () => widget.onExpandSeq(step.seq),
+                  child: const Text('展开完整参数', style: TextStyle(fontSize: 11.5)),
+                ),
+            ],
+          ),
+        );
+      case 'tool_result':
+        return _CompactCollapsibleBlock(
+          icon: block.isError ? Icons.error_outline : Icons.check_circle_outline,
+          iconColor: block.isError ? scheme.error : Colors.green.shade400,
+          title: '结果${block.name.isNotEmpty ? ": ${block.name}" : ""}'
+              '${block.truncated ? " · ${block.totalChars} 字" : ""}',
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Container(
+                width: double.infinity,
+                margin: const EdgeInsets.only(top: 4),
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+                decoration: BoxDecoration(
+                  color: scheme.surface.withValues(alpha: 0.7),
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                child: SelectableText(
+                  block.text,
+                  style: const TextStyle(fontFamily: 'monospace', fontSize: 11.5),
+                ),
+              ),
+              if (block.truncated)
+                TextButton(
+                  style: TextButton.styleFrom(
+                    padding: const EdgeInsets.symmetric(horizontal: 4),
+                    minimumSize: const Size(0, 28),
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  ),
+                  onPressed: () => widget.onExpandSeq(step.seq),
+                  child: Text(
+                    '加载完整输出 (${block.totalChars} 字)',
+                    style: const TextStyle(fontSize: 11.5),
+                  ),
+                ),
+            ],
+          ),
+        );
+      default:
+        return const SizedBox.shrink();
+    }
+  }
+}
+
 class _MessageBubble extends StatelessWidget {
   final BridgeMessage message;
+  final List<MessageBlock>? blocksOverride;
   final bool autoExpandReasoning;
   final VoidCallback onExpand;
 
   const _MessageBubble({
+    super.key,
     required this.message,
+    this.blocksOverride,
     this.autoExpandReasoning = false,
     required this.onExpand,
   });
@@ -1921,9 +3041,10 @@ class _MessageBubble extends StatelessWidget {
     final scheme = Theme.of(context).colorScheme;
     final isUser = message.role == 'user';
     final isTool = message.role == 'tool';
+    final blocks = blocksOverride ?? message.blocks;
 
     if (isUser) {
-      final text = message.blocks.map((b) => b.text).join('\n');
+      final text = blocks.map((b) => b.text).join('\n');
       return Align(
         alignment: Alignment.centerRight,
         child: Container(
@@ -1941,7 +3062,7 @@ class _MessageBubble extends StatelessWidget {
       );
     }
 
-    final hasMainText = message.blocks.any((b) => b.type == 'text' && b.text.trim().isNotEmpty);
+    final hasMainText = blocks.any((b) => b.type == 'text' && b.text.trim().isNotEmpty);
 
     return Align(
       alignment: Alignment.centerLeft,
@@ -1959,7 +3080,7 @@ class _MessageBubble extends StatelessWidget {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            for (final block in message.blocks) _buildBlock(context, block),
+            for (final block in blocks) _buildBlock(context, block),
             if (message.interrupted)
               Padding(
                 padding: const EdgeInsets.only(top: 4),
@@ -2089,8 +3210,26 @@ class _MessageBubble extends StatelessWidget {
               tableBorder: TableBorder.all(
                 color: scheme.outlineVariant.withValues(alpha: 0.6),
                 width: 0.8,
+                borderRadius: BorderRadius.circular(8),
               ),
-              tableCellsPadding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+              tableColumnWidth: const BoundedIntrinsicColumnWidth(
+                minWidth: 72,
+                maxWidth: 220,
+              ),
+              tableScrollbarThumbVisibility: true,
+              tablePadding: const EdgeInsets.only(top: 4, bottom: 10),
+              tableHeadAlign: TextAlign.left,
+              tableHead: const TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600, height: 1.35),
+              tableBody: const TextStyle(fontSize: 13.5, height: 1.4),
+              tableHeadCellsPadding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+              tableCellsPadding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+              tableHeadCellsDecoration: BoxDecoration(
+                color: scheme.surfaceContainerHighest.withValues(alpha: 0.85),
+              ),
+              tableCellsDecoration: BoxDecoration(
+                color: scheme.surface.withValues(alpha: 0.35),
+              ),
+              tableVerticalAlignment: TableCellVerticalAlignment.top,
             ),
           ),
         );
@@ -2124,9 +3263,23 @@ class _StreamingBubble extends StatelessWidget {
             if (reasoning.isNotEmpty)
               Padding(
                 padding: const EdgeInsets.only(bottom: 6),
-                child: Text(
-                  '思考中: $reasoning',
-                  style: TextStyle(fontSize: 12, color: scheme.onSurfaceVariant),
+                child: _CompactCollapsibleBlock(
+                  icon: Icons.psychology_outlined,
+                  iconColor: scheme.primary,
+                  title: '思考中 · ${reasoning.length} 字（点击展开实时推理）',
+                  child: Container(
+                    width: double.infinity,
+                    margin: const EdgeInsets.only(top: 4),
+                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+                    decoration: BoxDecoration(
+                      color: scheme.surface.withValues(alpha: 0.65),
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                    child: SelectableText(
+                      reasoning,
+                      style: TextStyle(fontSize: 11.5, color: scheme.onSurfaceVariant, height: 1.38),
+                    ),
+                  ),
                 ),
               ),
             Text(
@@ -2258,5 +3411,116 @@ class _CompactCollapsibleBlockState extends State<_CompactCollapsibleBlock> {
         ],
       ),
     );
+  }
+}
+
+class _WorkingSpinner extends StatefulWidget {
+  final double size;
+  final Color color;
+
+  const _WorkingSpinner({
+    this.size = 16,
+    required this.color,
+  });
+
+  @override
+  State<_WorkingSpinner> createState() => _WorkingSpinnerState();
+}
+
+class _WorkingSpinnerState extends State<_WorkingSpinner>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _anim;
+
+  @override
+  void initState() {
+    super.initState();
+    _anim = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 950),
+    )..repeat();
+  }
+
+  @override
+  void dispose() {
+    _anim.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return SizedBox(
+      width: widget.size,
+      height: widget.size,
+      child: AnimatedBuilder(
+        animation: _anim,
+        builder: (context, _) {
+          return CustomPaint(
+            painter: _WorkingSpinnerPainter(
+              progress: _anim.value,
+              color: widget.color,
+            ),
+          );
+        },
+      ),
+    );
+  }
+}
+
+class _WorkingSpinnerPainter extends CustomPainter {
+  final double progress;
+  final Color color;
+
+  const _WorkingSpinnerPainter({
+    required this.progress,
+    required this.color,
+  });
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final stroke = (size.width * 0.14).clamp(1.6, 2.4);
+    final rect = Offset.zero & size;
+    final insetRect = rect.deflate(stroke / 2);
+
+    final trackPaint = Paint()
+      ..color = color.withValues(alpha: 0.22)
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = stroke;
+    canvas.drawOval(insetRect, trackPaint);
+
+    final arcPaint = Paint()
+      ..color = color
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = stroke
+      ..strokeCap = StrokeCap.round;
+
+    final startAngle = progress * math.pi * 2 - math.pi / 2;
+    const sweepAngle = math.pi * 1.15;
+    canvas.drawArc(insetRect, startAngle, sweepAngle, false, arcPaint);
+  }
+
+  @override
+  bool shouldRepaint(_WorkingSpinnerPainter oldDelegate) =>
+      oldDelegate.progress != progress || oldDelegate.color != color;
+}
+
+class BoundedIntrinsicColumnWidth extends IntrinsicColumnWidth {
+  final double minWidth;
+  final double maxWidth;
+
+  const BoundedIntrinsicColumnWidth({
+    this.minWidth = 72,
+    this.maxWidth = 220,
+  });
+
+  @override
+  double minIntrinsicWidth(Iterable<RenderBox> cells, double containerWidth) {
+    final w = super.minIntrinsicWidth(cells, containerWidth);
+    return w.clamp(minWidth, maxWidth);
+  }
+
+  @override
+  double maxIntrinsicWidth(Iterable<RenderBox> cells, double containerWidth) {
+    final w = super.maxIntrinsicWidth(cells, containerWidth);
+    return w.clamp(minWidth, maxWidth);
   }
 }

@@ -13,13 +13,19 @@ use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::net::TcpListener;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, RwLock};
 use tower_http::cors::CorsLayer;
 
 use crate::adapter_bus::HubBus;
 use crate::auth::PairingAuthStore;
+use crate::e2ee::{
+    aead_open, aead_seal, derive_pair_keys, derive_rpc_req_key, derive_rpc_resp_key,
+    derive_ws_auth_key, derive_ws_session_keys, ephemeral_x25519_exchange, open_ws_frame,
+    seal_ws_frame, sign_ws_server_hs_v2, verify_ws_auth_v2, ReplayGuard,
+};
 use crate::network::{discover_detailed_endpoints, discover_endpoints};
 use crate::pairing::{encode_pairing_uri, render_pairing_page_html, render_terminal_qr};
+use crate::tunnel::{TunnelConfig, TunnelController};
 use crate::voice::{VoiceAsrService, VoiceTranscribeRequest};
 
 #[derive(Clone)]
@@ -27,8 +33,10 @@ pub struct AppState {
     pub bus: Arc<HubBus>,
     pub auth: Arc<PairingAuthStore>,
     pub voice: Arc<VoiceAsrService>,
+    pub replay: Arc<ReplayGuard>,
+    pub tunnel: Arc<TunnelController>,
     pub port: u16,
-    pub public_url: Option<String>,
+    pub public_url: Arc<RwLock<Option<String>>>,
 }
 
 pub struct HubConfig {
@@ -36,6 +44,9 @@ pub struct HubConfig {
     pub port: u16,
     pub public_url: Option<String>,
     pub auth_store_path: Option<PathBuf>,
+    pub tunnel_config_path: Option<PathBuf>,
+    pub tunnel_subdomain: Option<String>,
+    pub disable_tunnel: bool,
     pub host_name: Option<String>,
 }
 
@@ -46,6 +57,9 @@ impl Default for HubConfig {
             port: 19527,
             public_url: None,
             auth_store_path: None,
+            tunnel_config_path: None,
+            tunnel_subdomain: None,
+            disable_tunnel: false,
             host_name: None,
         }
     }
@@ -53,9 +67,12 @@ impl Default for HubConfig {
 
 pub struct RunningHub {
     pub addr: SocketAddr,
+    pub tunnel_addr: SocketAddr,
     pub state: AppState,
     shutdown_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    tunnel_shutdown_tx: Option<tokio::sync::oneshot::Sender<()>>,
     join_handle: tokio::task::JoinHandle<()>,
+    tunnel_join_handle: tokio::task::JoinHandle<()>,
 }
 
 impl RunningHub {
@@ -64,10 +81,16 @@ impl RunningHub {
     }
 
     pub fn pairing_payload(&self) -> QrPairingPayload {
+        let pub_url = self
+            .state
+            .public_url
+            .try_read()
+            .ok()
+            .and_then(|g| g.clone());
         QrPairingPayload {
             v: 1,
             host_name: self.state.bus.host_name().to_string(),
-            endpoints: discover_endpoints(self.addr.port(), self.state.public_url.as_deref()),
+            endpoints: discover_endpoints(self.addr.port(), pub_url.as_deref()),
             pair_token: self.state.auth.pair_token(),
         }
     }
@@ -84,7 +107,11 @@ impl RunningHub {
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
         }
+        if let Some(tx) = self.tunnel_shutdown_tx.take() {
+            let _ = tx.send(());
+        }
         let _ = self.join_handle.await;
+        let _ = self.tunnel_join_handle.await;
     }
 }
 
@@ -93,6 +120,18 @@ pub async fn start_hub(config: HubConfig) -> std::io::Result<RunningHub> {
     let listener = TcpListener::bind(&bind_addr).await?;
     let addr = listener.local_addr()?;
 
+    // Dedicated loopback-only E2EE listener for external SSH reverse tunnels (physical port isolation)
+    let preferred_tunnel_port = if config.port == 0 {
+        0
+    } else {
+        addr.port().saturating_add(1)
+    };
+    let tunnel_listener = match TcpListener::bind(format!("127.0.0.1:{preferred_tunnel_port}")).await {
+        Ok(l) => l,
+        Err(_) => TcpListener::bind("127.0.0.1:0").await?,
+    };
+    let tunnel_addr = tunnel_listener.local_addr()?;
+
     let host_name = config.host_name.unwrap_or_else(|| {
         hostname::get()
             .ok()
@@ -100,16 +139,29 @@ pub async fn start_hub(config: HubConfig) -> std::io::Result<RunningHub> {
             .unwrap_or_else(|| "PC".to_string())
     });
 
+    let tunnel = Arc::new(TunnelController::new(
+        config.tunnel_config_path,
+        addr.port(),
+        tunnel_addr.port(),
+        config.public_url.clone(),
+        config.tunnel_subdomain,
+        config.disable_tunnel,
+    ));
+
     let state = AppState {
         bus: HubBus::new(host_name),
         auth: Arc::new(PairingAuthStore::new(config.auth_store_path)),
         voice: Arc::new(VoiceAsrService::new()),
+        replay: Arc::new(ReplayGuard::new()),
+        tunnel,
         port: addr.port(),
-        public_url: config.public_url,
+        public_url: Arc::new(RwLock::new(config.public_url)),
     };
 
     let router = build_router(state.clone());
+    let tunnel_router = build_public_tunnel_router(state.clone());
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let (tunnel_shutdown_tx, tunnel_shutdown_rx) = tokio::sync::oneshot::channel::<()>();
 
     let join_handle = tokio::spawn(async move {
         let _ = axum::serve(
@@ -122,26 +174,63 @@ pub async fn start_hub(config: HubConfig) -> std::io::Result<RunningHub> {
         .await;
     });
 
+    let tunnel_join_handle = tokio::spawn(async move {
+        let _ = axum::serve(
+            tunnel_listener,
+            tunnel_router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move {
+            let _ = tunnel_shutdown_rx.await;
+        })
+        .await;
+    });
+
     Ok(RunningHub {
         addr,
+        tunnel_addr,
         state,
         shutdown_tx: Some(shutdown_tx),
+        tunnel_shutdown_tx: Some(tunnel_shutdown_tx),
         join_handle,
+        tunnel_join_handle,
     })
+}
+
+/// Strictly isolated router mounted ONLY on the dedicated loopback tunnel port (`127.0.0.1:19528`).
+/// Management routes (`/pair`, `/api/v1/local/*`, `/ws/v1/adapter`) and all plaintext APIs
+/// physically DO NOT EXIST on this listener, making header-spoofing bypass impossible.
+fn build_public_tunnel_router(state: AppState) -> Router {
+    Router::new()
+        .route("/api/v1/health", get(get_public_health))
+        .route("/api/v1/e2ee/pair", post(post_e2ee_pair))
+        .route(
+            "/api/v1/e2ee/rpc",
+            post(post_e2ee_rpc).layer(DefaultBodyLimit::max(24 * 1024 * 1024)),
+        )
+        .route("/ws/v1/stream", get(ws_mobile_stream_e2ee_only))
+        .layer(CorsLayer::permissive())
+        .with_state(state)
 }
 
 fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/", get(get_pair_page))
         .route("/pair", get(get_pair_page))
+        .route("/api/v1/local/pair-uri", get(get_local_pair_uri))
         .route("/api/v1/local/rotate-pair", post(post_rotate_pair))
         .route("/api/v1/local/devices/{device_id}", delete(delete_device))
         .route("/api/v1/health", get(get_health))
         .route("/api/v1/pair", post(post_pair))
+        .route("/api/v1/e2ee/pair", post(post_e2ee_pair))
+        .route(
+            "/api/v1/e2ee/rpc",
+            post(post_e2ee_rpc).layer(DefaultBodyLimit::max(24 * 1024 * 1024)),
+        )
         .route("/api/v1/snapshot", get(get_snapshot))
         .route("/api/v1/host/dirs", get(get_host_dirs))
         .route("/api/v1/host/agents", get(get_host_agents))
         .route("/api/v1/host/agents/{agent_id}/launch", post(post_launch_host_agent))
+        .route("/api/v1/host/tunnel", get(get_host_tunnel).post(post_host_tunnel))
         .route(
             "/api/v1/voice/transcribe",
             post(post_voice_transcribe).layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
@@ -194,15 +283,77 @@ fn err_response(code: u16, msg: impl Into<String>) -> Response {
     (status, Json(json!({ "error": msg.into() }))).into_response()
 }
 
-fn require_loopback(addr: SocketAddr) -> Result<(), Response> {
-    if addr.ip().is_loopback() {
-        Ok(())
+fn is_private_or_local_host(host_header: &str) -> bool {
+    let raw = host_header.trim().to_ascii_lowercase();
+    let host = if raw.starts_with('[') {
+        raw.split(']').next().unwrap_or("").trim_start_matches('[')
     } else {
-        Err(err_response(
-            403,
-            "This endpoint is only accessible from localhost on the host PC",
-        ))
+        raw.split(':').next().unwrap_or("")
+    };
+    if host.is_empty() || host == "localhost" || host == "127.0.0.1" || host == "::1" {
+        return true;
     }
+    if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
+        let o = ip.octets();
+        return o[0] == 127
+            || o[0] == 10
+            || (o[0] == 192 && o[1] == 168)
+            || (o[0] == 172 && (16..=31).contains(&o[1]))
+            || (o[0] == 100 && (64..=127).contains(&o[1]));
+    }
+    false
+}
+
+fn is_strict_loopback_host(host_header: &str) -> bool {
+    let raw = host_header.trim().to_ascii_lowercase();
+    let host = if raw.starts_with('[') {
+        raw.split(']').next().unwrap_or("").trim_start_matches('[')
+    } else {
+        raw.split(':').next().unwrap_or("")
+    };
+    host.is_empty() || host == "localhost" || host == "127.0.0.1" || host == "::1"
+}
+
+/// Detect whether a request arrived via an external reverse-proxy / SSH tunnel
+/// (even though the local TCP peer address is 127.0.0.1).
+fn is_proxied_request(headers: &HeaderMap) -> bool {
+    for h in [
+        "x-forwarded-for",
+        "x-forwarded-host",
+        "x-forwarded-proto",
+        "x-real-ip",
+        "forwarded",
+        "cf-connecting-ip",
+        "via",
+    ] {
+        if headers.contains_key(h) {
+            return true;
+        }
+    }
+    if let Some(host_val) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) {
+        if !is_private_or_local_host(host_val) {
+            return true;
+        }
+    }
+    false
+}
+
+fn require_loopback_direct(addr: SocketAddr, headers: &HeaderMap) -> Result<(), Response> {
+    if !addr.ip().is_loopback() || is_proxied_request(headers) {
+        return Err(err_response(
+            403,
+            "This endpoint is only accessible directly from localhost on the host PC",
+        ));
+    }
+    if let Some(host_val) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) {
+        if !is_strict_loopback_host(host_val) {
+            return Err(err_response(
+                403,
+                "This endpoint is only accessible directly from localhost on the host PC",
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn extract_bearer(headers: &HeaderMap) -> Option<String> {
@@ -215,6 +366,12 @@ fn extract_bearer(headers: &HeaderMap) -> Option<String> {
 }
 
 fn require_auth(state: &AppState, headers: &HeaderMap) -> Result<String, Response> {
+    if is_proxied_request(headers) {
+        return Err(err_response(
+            403,
+            "Plaintext API is disabled over public tunnels; upgrade client to E2EE",
+        ));
+    }
     let token = extract_bearer(headers);
     state
         .auth
@@ -225,11 +382,13 @@ fn require_auth(state: &AppState, headers: &HeaderMap) -> Result<String, Respons
 async fn get_pair_page(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     State(state): State<AppState>,
+    headers: HeaderMap,
 ) -> Response {
-    if let Err(e) = require_loopback(addr) {
+    if let Err(e) = require_loopback_direct(addr, &headers) {
         return e;
     }
-    let detailed = discover_detailed_endpoints(state.port, state.public_url.as_deref());
+    let pub_url = state.public_url.read().await.clone();
+    let detailed = discover_detailed_endpoints(state.port, pub_url.as_deref());
     let payload = QrPairingPayload {
         v: 1,
         host_name: state.bus.host_name().to_string(),
@@ -249,18 +408,45 @@ async fn get_pair_page(
     .into_response()
 }
 
-async fn post_rotate_pair(
+async fn get_local_pair_uri(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     State(state): State<AppState>,
+    headers: HeaderMap,
 ) -> Response {
-    if let Err(e) = require_loopback(addr) {
+    if let Err(e) = require_loopback_direct(addr, &headers) {
         return e;
     }
-    state.auth.rotate_pair_token();
+    let pub_url = state.public_url.read().await.clone();
+    let endpoints = discover_endpoints(state.port, pub_url.as_deref());
     let payload = QrPairingPayload {
         v: 1,
         host_name: state.bus.host_name().to_string(),
-        endpoints: discover_endpoints(state.port, state.public_url.as_deref()),
+        endpoints: endpoints.clone(),
+        pair_token: state.auth.pair_token(),
+    };
+    Json(json!({
+        "ok": true,
+        "hostName": payload.host_name,
+        "endpoints": endpoints,
+        "pairingUri": encode_pairing_uri(&payload),
+    }))
+    .into_response()
+}
+
+async fn post_rotate_pair(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(e) = require_loopback_direct(addr, &headers) {
+        return e;
+    }
+    state.auth.rotate_pair_token();
+    let pub_url = state.public_url.read().await.clone();
+    let payload = QrPairingPayload {
+        v: 1,
+        host_name: state.bus.host_name().to_string(),
+        endpoints: discover_endpoints(state.port, pub_url.as_deref()),
         pair_token: state.auth.pair_token(),
     };
     Json(json!({ "ok": true, "pairingUri": encode_pairing_uri(&payload) })).into_response()
@@ -269,9 +455,10 @@ async fn post_rotate_pair(
 async fn delete_device(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     State(state): State<AppState>,
+    headers: HeaderMap,
     Path(device_id): Path<String>,
 ) -> Response {
-    if let Err(e) = require_loopback(addr) {
+    if let Err(e) = require_loopback_direct(addr, &headers) {
         return e;
     }
     let removed = state.auth.revoke_device(&device_id);
@@ -281,14 +468,30 @@ async fn delete_device(
     Json(json!({ "removed": removed })).into_response()
 }
 
-async fn get_health(State(state): State<AppState>) -> Response {
+async fn get_public_health() -> Response {
+    Json(json!({
+        "ok": true,
+        "runtime": "rust",
+        "protocolVersion": 2,
+        "e2ee": "v2",
+    }))
+    .into_response()
+}
+
+async fn get_health(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if is_proxied_request(&headers) {
+        return get_public_health().await;
+    }
     let agents = state.bus.agent_ids().await;
+    let public_url = state.public_url.read().await.clone();
     Json(json!({
         "ok": true,
         "runtime": "rust",
         "hostName": state.bus.host_name(),
-        "protocolVersion": 1,
+        "protocolVersion": 2,
+        "e2ee": "v2",
         "agents": agents,
+        "publicUrl": public_url,
     }))
     .into_response()
 }
@@ -300,19 +503,449 @@ struct PairBody {
     device_name: Option<String>,
 }
 
-async fn post_pair(State(state): State<AppState>, Json(body): Json<PairBody>) -> Response {
+async fn post_pair(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<PairBody>,
+) -> Response {
+    if is_proxied_request(&headers) {
+        return err_response(
+            403,
+            "Plaintext pairing is disabled over public tunnels; use /api/v1/e2ee/pair",
+        );
+    }
     let pair_token = body.pair_token.unwrap_or_default();
     let device_name = body.device_name.unwrap_or_else(|| "Android".into());
+    let pub_url = state.public_url.read().await.clone();
     match state.auth.pair_with_token(&pair_token, &device_name) {
         Some((device_id, token)) => Json(json!({
             "deviceId": device_id,
             "token": token,
             "hostName": state.bus.host_name(),
-            "endpoints": discover_endpoints(state.port, state.public_url.as_deref()),
+            "endpoints": discover_endpoints(state.port, pub_url.as_deref()),
+            "relaySecret": state.auth.relay_secret(),
         }))
         .into_response(),
         None => err_response(401, "Invalid or expired QR pairing token"),
     }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct E2eePairInner {
+    pair_token: String,
+    device_name: Option<String>,
+    ts: i64,
+    nonce: String,
+}
+
+async fn post_e2ee_pair(State(state): State<AppState>, body: String) -> Response {
+    let current_pair_token = state.auth.pair_token();
+    let (k_req, k_resp) = derive_pair_keys(&current_pair_token);
+    let Some(plain) = aead_open(&k_req, b"ab2:pair:req", &body) else {
+        return err_response(401, "Invalid or expired QR pairing token");
+    };
+    let Ok(inner) = serde_json::from_slice::<E2eePairInner>(&plain) else {
+        return err_response(400, "Invalid encrypted pairing payload");
+    };
+    if !state.replay.check_and_record("pair", inner.ts, &inner.nonce) {
+        return err_response(401, "Expired or replayed pairing request");
+    }
+    let device_name = inner.device_name.unwrap_or_else(|| "Android".into());
+    let pub_url = state.public_url.read().await.clone();
+    match state.auth.pair_with_token(&inner.pair_token, &device_name) {
+        Some((device_id, token)) => {
+            let resp_json = json!({
+                "deviceId": device_id,
+                "token": token,
+                "hostName": state.bus.host_name(),
+                "endpoints": discover_endpoints(state.port, pub_url.as_deref()),
+                "relaySecret": state.auth.relay_secret(),
+            });
+            let encoded = serde_json::to_vec(&resp_json).unwrap_or_default();
+            let resp_aad = format!("ab2:pair:resp:{}", inner.nonce);
+            let cipher = aead_seal(&k_resp, resp_aad.as_bytes(), &encoded);
+            (
+                StatusCode::OK,
+                [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+                cipher,
+            )
+                .into_response()
+        }
+        None => err_response(401, "Invalid or expired QR pairing token"),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct E2eeRpcInner {
+    method: String,
+    path: String,
+    #[serde(default)]
+    body: Option<Value>,
+    ts: i64,
+    nonce: String,
+}
+
+fn percent_decode_component(input: &str, plus_as_space: bool) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if plus_as_space && bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+        } else if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex_str = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
+            if let Ok(b) = u8::from_str_radix(hex_str, 16) {
+                out.push(b);
+                i += 3;
+                continue;
+            }
+            out.push(bytes[i]);
+            i += 1;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+fn parse_query_map(query: &str) -> std::collections::HashMap<String, String> {
+    let mut map = std::collections::HashMap::new();
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, v) = match pair.split_once('=') {
+            Some((k, v)) => (
+                percent_decode_component(k, true),
+                percent_decode_component(v, true),
+            ),
+            None => (percent_decode_component(pair, true), String::new()),
+        };
+        map.insert(k, v);
+    }
+    map
+}
+
+async fn dispatch_e2ee_inner(
+    state: &AppState,
+    method: &str,
+    raw_path: &str,
+    body: Option<Value>,
+) -> (u16, Value) {
+    let (path_only, query_str) = raw_path.split_once('?').unwrap_or((raw_path, ""));
+    let query = parse_query_map(query_str);
+    let segs: Vec<String> = path_only
+        .trim_start_matches('/')
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .map(|s| percent_decode_component(s, false))
+        .collect();
+    let seg_refs: Vec<&str> = segs.iter().map(String::as_str).collect();
+    let method_upper = method.trim().to_ascii_uppercase();
+
+    match (method_upper.as_str(), seg_refs.as_slice()) {
+        ("GET", ["api", "v1", "snapshot"]) => match state.bus.build_snapshot().await {
+            Ok(snap) => (200, serde_json::to_value(snap).unwrap_or(Value::Null)),
+            Err((c, m)) => (c, json!({ "error": m })),
+        },
+        ("GET", ["api", "v1", "host", "dirs"]) => {
+            let raw_p = query.get("path").cloned().unwrap_or_default().trim().to_string();
+            match tokio::task::spawn_blocking(move || list_host_directories(&raw_p)).await {
+                Ok(Ok(payload)) => (200, payload),
+                Ok(Err(m)) => (400, json!({ "error": m })),
+                Err(e) => (500, json!({ "error": e.to_string() })),
+            }
+        }
+        ("GET", ["api", "v1", "host", "agents"]) => {
+            let agents = crate::launcher::list_host_agents(&state.bus).await;
+            (200, json!({ "agents": agents }))
+        }
+        ("POST", ["api", "v1", "host", "agents", agent_id, "launch"]) => {
+            match crate::launcher::launch_host_agent(&state.bus, agent_id).await {
+                Ok(msg) => (200, json!({ "launched": true, "message": msg })),
+                Err((c, m)) => (c, json!({ "error": m })),
+            }
+        }
+        ("GET", ["api", "v1", "host", "tunnel"]) => {
+            let live_url = state.public_url.read().await.clone();
+            (200, state.tunnel.info_json(live_url).await)
+        }
+        ("POST", ["api", "v1", "host", "tunnel"]) => {
+            let Some(val) = body else {
+                return (400, json!({ "error": "Missing tunnel config body" }));
+            };
+            match serde_json::from_value::<TunnelConfig>(val) {
+                Ok(cfg) => match state.tunnel.update_config(cfg).await {
+                    Ok(_) => {
+                        let live_url = state.public_url.read().await.clone();
+                        (200, state.tunnel.info_json(live_url).await)
+                    }
+                    Err(e) => (400, json!({ "error": e })),
+                },
+                Err(e) => (400, json!({ "error": format!("Invalid tunnel config: {e}") })),
+            }
+        }
+        ("POST", ["api", "v1", "voice", "transcribe"]) => {
+            let Some(val) = body else {
+                return (400, json!({ "error": "Missing body" }));
+            };
+            match serde_json::from_value::<VoiceTranscribeRequest>(val) {
+                Ok(req) => match state.voice.transcribe(req).await {
+                    Ok(res) => (200, res),
+                    Err((c, m)) => (c, json!({ "error": m })),
+                },
+                Err(e) => (400, json!({ "error": format!("Invalid voice request: {e}") })),
+            }
+        }
+        ("POST", ["api", "v1", "agents", agent_id, "workspaces"]) => {
+            match state
+                .bus
+                .call_rpc(agent_id, "createWorkspace", body.unwrap_or_else(|| json!({})))
+                .await
+            {
+                Ok(ws) => (201, json!({ "workspace": ws })),
+                Err((c, m)) => (c, json!({ "error": m })),
+            }
+        }
+        ("DELETE", ["api", "v1", "agents", agent_id, "workspaces", workspace_id]) => {
+            match state
+                .bus
+                .call_rpc(
+                    agent_id,
+                    "deleteWorkspace",
+                    json!({ "workspaceId": workspace_id }),
+                )
+                .await
+            {
+                Ok(_) => (200, json!({ "deleted": true })),
+                Err((c, m)) => (c, json!({ "error": m })),
+            }
+        }
+        ("POST", ["api", "v1", "agents", agent_id, "sessions"]) => {
+            match state
+                .bus
+                .call_rpc(agent_id, "createSession", body.unwrap_or_else(|| json!({})))
+                .await
+            {
+                Ok(session) => (201, json!({ "session": session })),
+                Err((c, m)) => (c, json!({ "error": m })),
+            }
+        }
+        ("DELETE", ["api", "v1", "agents", agent_id, "sessions", session_id]) => {
+            match state
+                .bus
+                .call_rpc(agent_id, "deleteSession", json!({ "sessionId": session_id }))
+                .await
+            {
+                Ok(_) => (200, json!({ "deleted": true })),
+                Err((c, m)) => (c, json!({ "error": m })),
+            }
+        }
+        ("PATCH", ["api", "v1", "agents", agent_id, "sessions", session_id]) => {
+            let parsed: PatchSessionBody = body
+                .and_then(|v| serde_json::from_value(v).ok())
+                .unwrap_or(PatchSessionBody {
+                    title: None,
+                    pinned: None,
+                });
+            let mut out = serde_json::Map::new();
+            if let Some(title) = parsed.title {
+                match state
+                    .bus
+                    .call_rpc(
+                        agent_id,
+                        "renameSession",
+                        json!({ "sessionId": session_id, "title": title }),
+                    )
+                    .await
+                {
+                    Ok(v) => {
+                        if let Some(t) = v.get("title") {
+                            out.insert("title".into(), t.clone());
+                        }
+                    }
+                    Err((c, m)) => return (c, json!({ "error": m })),
+                }
+            }
+            if let Some(pinned) = parsed.pinned {
+                match state
+                    .bus
+                    .call_rpc(
+                        agent_id,
+                        "setPinSession",
+                        json!({ "sessionId": session_id, "pinned": pinned }),
+                    )
+                    .await
+                {
+                    Ok(_) => {
+                        out.insert("pinned".into(), json!(pinned));
+                    }
+                    Err((c, m)) => return (c, json!({ "error": m })),
+                }
+            }
+            (200, Value::Object(out))
+        }
+        ("GET", ["api", "v1", "agents", agent_id, "sessions", session_id, "messages"]) => {
+            let limit = query
+                .get("limit")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(25)
+                .clamp(1, 100);
+            let before_seq = query.get("beforeSeq").and_then(|s| s.parse::<i64>().ok());
+            match state
+                .bus
+                .call_rpc(
+                    agent_id,
+                    "getMessagesPage",
+                    json!({
+                        "sessionId": session_id,
+                        "beforeSeq": before_seq,
+                        "limit": limit,
+                    }),
+                )
+                .await
+            {
+                Ok(page) => (200, page),
+                Err((c, m)) => (c, json!({ "error": m })),
+            }
+        }
+        ("POST", ["api", "v1", "agents", agent_id, "sessions", session_id, "messages"]) => {
+            let mut payload = body.unwrap_or_else(|| json!({}));
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("sessionId".into(), json!(session_id));
+            }
+            match state.bus.call_rpc(agent_id, "sendMessage", payload).await {
+                Ok(ack) => (200, ack),
+                Err((c, m)) => (c, json!({ "error": m })),
+            }
+        }
+        ("GET", ["api", "v1", "agents", agent_id, "sessions", session_id, "messages", seq_str]) => {
+            let Ok(seq) = seq_str.parse::<i64>() else {
+                return (400, json!({ "error": "Invalid seq" }));
+            };
+            match state
+                .bus
+                .call_rpc(
+                    agent_id,
+                    "getMessageDetail",
+                    json!({ "sessionId": session_id, "seq": seq }),
+                )
+                .await
+            {
+                Ok(Value::Null) => (404, json!({ "error": "Message not found" })),
+                Ok(msg) => (200, json!({ "message": msg })),
+                Err((c, m)) => (c, json!({ "error": m })),
+            }
+        }
+        ("POST", ["api", "v1", "agents", agent_id, "sessions", session_id, "cancel"]) => {
+            match state
+                .bus
+                .call_rpc(agent_id, "cancelSession", json!({ "sessionId": session_id }))
+                .await
+            {
+                Ok(_) => (200, json!({ "cancelled": true })),
+                Err((c, m)) => (c, json!({ "error": m })),
+            }
+        }
+        ("GET", ["api", "v1", "agents", agent_id, "models"]) => {
+            match state.bus.call_rpc(agent_id, "getModelCatalog", json!({})).await {
+                Ok(cat) => (200, cat),
+                Err((c, m)) => (c, json!({ "error": m })),
+            }
+        }
+        ("POST", ["api", "v1", "agents", agent_id, "sessions", session_id, "model"]) => {
+            let mut payload = body.unwrap_or_else(|| json!({}));
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("sessionId".into(), json!(session_id));
+            }
+            match state.bus.call_rpc(agent_id, "selectModel", payload).await {
+                Ok(v) => (200, v),
+                Err((c, m)) => (c, json!({ "error": m })),
+            }
+        }
+        ("POST", ["api", "v1", "agents", agent_id, "approvals", request_id]) => {
+            let mut payload = body.unwrap_or_else(|| json!({}));
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("requestId".into(), json!(request_id));
+            }
+            match state.bus.call_rpc(agent_id, "respondApproval", payload).await {
+                Ok(resolved) => (200, json!({ "resolved": resolved })),
+                Err((c, m)) => (c, json!({ "error": m })),
+            }
+        }
+        _ => (404, json!({ "error": format!("Unknown RPC route: {method_upper} {path_only}") })),
+    }
+}
+
+async fn post_e2ee_rpc(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: String,
+) -> Response {
+    let Some(kid) = headers
+        .get("x-ab-key-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return err_response(401, "Missing E2EE key identifier");
+    };
+    let Some(client_epk) = headers
+        .get("x-ab-epk")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return err_response(401, "Missing ephemeral X25519 key");
+    };
+    let Some((_device_id, master_key)) = state.auth.resolve_e2ee_device(kid) else {
+        return err_response(401, "Unknown or revoked E2EE device");
+    };
+    let k_req = derive_rpc_req_key(&master_key);
+    let req_aad = format!("ab2:rpc:req:{kid}:{client_epk}");
+    let Some(plain) = aead_open(&k_req, req_aad.as_bytes(), &body) else {
+        return err_response(401, "E2EE v2 decryption or AAD/Poly1305 verification failed");
+    };
+    let Ok(inner) = serde_json::from_slice::<E2eeRpcInner>(&plain) else {
+        return err_response(400, "Invalid E2EE RPC payload");
+    };
+    if !state
+        .replay
+        .check_and_record(&format!("rpc:{kid}"), inner.ts, &inner.nonce)
+    {
+        return err_response(401, "Expired or replayed E2EE RPC request");
+    }
+
+    let Some((server_epk, dh_shared)) = ephemeral_x25519_exchange(client_epk) else {
+        return err_response(400, "Invalid client X25519 ephemeral key");
+    };
+
+    let (status_code, resp_body) =
+        dispatch_e2ee_inner(&state, &inner.method, &inner.path, inner.body).await;
+    let envelope = json!({
+        "status": status_code,
+        "body": resp_body,
+    });
+    let encoded = serde_json::to_vec(&envelope).unwrap_or_default();
+    let k_resp = derive_rpc_resp_key(&dh_shared, &master_key, &inner.nonce);
+    let resp_aad = format!("ab2:rpc:resp:{kid}:{}:{server_epk}", inner.nonce);
+    let cipher = aead_seal(&k_resp, resp_aad.as_bytes(), &encoded);
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "text/plain; charset=utf-8".to_string()),
+            (
+                header::HeaderName::from_static("x-ab-epk"),
+                server_epk,
+            ),
+        ],
+        cipher,
+    )
+        .into_response()
 }
 
 async fn get_snapshot(State(state): State<AppState>, headers: HeaderMap) -> Response {
@@ -423,6 +1056,31 @@ async fn post_launch_host_agent(
     match crate::launcher::launch_host_agent(&state.bus, &agent_id).await {
         Ok(msg) => Json(json!({ "launched": true, "message": msg })).into_response(),
         Err((code, msg)) => err_response(code, msg),
+    }
+}
+
+async fn get_host_tunnel(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(e) = require_auth(&state, &headers) {
+        return e;
+    }
+    let live_url = state.public_url.read().await.clone();
+    Json(state.tunnel.info_json(live_url).await).into_response()
+}
+
+async fn post_host_tunnel(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<TunnelConfig>,
+) -> Response {
+    if let Err(e) = require_auth(&state, &headers) {
+        return e;
+    }
+    match state.tunnel.update_config(body).await {
+        Ok(_) => {
+            let live_url = state.public_url.read().await.clone();
+            Json(state.tunnel.info_json(live_url).await).into_response()
+        }
+        Err(msg) => err_response(400, msg),
     }
 }
 
@@ -710,6 +1368,80 @@ async fn post_approval(
 #[derive(Deserialize)]
 struct WsTokenQuery {
     token: Option<String>,
+    e2ee: Option<String>,
+    kid: Option<String>,
+    ts: Option<i64>,
+    nonce: Option<String>,
+    epk: Option<String>,
+    sig: Option<String>,
+}
+
+struct E2eeWsSession {
+    kid: String,
+    k_c2s: [u8; 32],
+    k_s2c: [u8; 32],
+    handshake_frame: String,
+}
+
+fn negotiate_e2ee_ws(
+    state: &AppState,
+    query: &WsTokenQuery,
+) -> Result<(String, E2eeWsSession), Response> {
+    let (Some(kid), Some(ts), Some(nonce), Some(client_epk), Some(sig)) = (
+        query.kid.as_deref(),
+        query.ts,
+        query.nonce.as_deref(),
+        query.epk.as_deref(),
+        query.sig.as_deref(),
+    ) else {
+        return Err(err_response(401, "Missing E2EE v2 WebSocket auth parameters"));
+    };
+    let Some((device_id, master_key)) = state.auth.resolve_e2ee_device(kid) else {
+        return Err(err_response(401, "Unknown or revoked E2EE device"));
+    };
+    if !state.replay.check_and_record(&format!("ws:{kid}"), ts, nonce) {
+        return Err(err_response(401, "Expired or replayed E2EE WebSocket handshake"));
+    }
+    let ws_auth_key = derive_ws_auth_key(&master_key);
+    if !verify_ws_auth_v2(&ws_auth_key, kid, ts, nonce, client_epk, sig) {
+        return Err(err_response(401, "Invalid E2EE v2 WebSocket signature"));
+    }
+    let Some((server_epk, dh_shared)) = ephemeral_x25519_exchange(client_epk) else {
+        return Err(err_response(400, "Invalid client X25519 ephemeral key"));
+    };
+    let (k_c2s, k_s2c) = derive_ws_session_keys(&dh_shared, &master_key, kid, ts, nonce);
+    let server_sig = sign_ws_server_hs_v2(&ws_auth_key, kid, ts, nonce, client_epk, &server_epk);
+    let handshake_frame = json!({
+        "ab2_hs": 1,
+        "spk": server_epk,
+        "sig": server_sig,
+    })
+    .to_string();
+    Ok((
+        device_id,
+        E2eeWsSession {
+            kid: kid.to_string(),
+            k_c2s,
+            k_s2c,
+            handshake_frame,
+        },
+    ))
+}
+
+async fn ws_mobile_stream_e2ee_only(
+    ws: WebSocketUpgrade,
+    State(state): State<AppState>,
+    Query(query): Query<WsTokenQuery>,
+) -> Response {
+    if query.e2ee.as_deref() != Some("2") {
+        return err_response(403, "E2EE v2 WebSocket is mandatory on tunnel listener");
+    }
+    match negotiate_e2ee_ws(&state, &query) {
+        Ok((device_id, session)) => {
+            ws.on_upgrade(move |socket| handle_mobile_ws(socket, state, device_id, Some(session)))
+        }
+        Err(resp) => resp,
+    }
 }
 
 async fn ws_mobile_stream(
@@ -718,45 +1450,106 @@ async fn ws_mobile_stream(
     headers: HeaderMap,
     Query(query): Query<WsTokenQuery>,
 ) -> Response {
+    if query.e2ee.as_deref() == Some("2") {
+        return match negotiate_e2ee_ws(&state, &query) {
+            Ok((device_id, session)) => ws.on_upgrade(move |socket| {
+                handle_mobile_ws(socket, state, device_id, Some(session))
+            }),
+            Err(resp) => resp,
+        };
+    }
+
+    if is_proxied_request(&headers) {
+        return err_response(403, "E2EE v2 WebSocket is required over public tunnels");
+    }
     let token = query.token.or_else(|| extract_bearer(&headers));
     let Some(device_id) = state.auth.verify_access_token(token.as_deref()) else {
         return err_response(401, "Unauthorized WebSocket");
     };
-    ws.on_upgrade(move |socket| handle_mobile_ws(socket, state, device_id))
+    ws.on_upgrade(move |socket| handle_mobile_ws(socket, state, device_id, None))
 }
 
-async fn handle_mobile_ws(socket: WebSocket, state: AppState, device_id: String) {
+async fn handle_mobile_ws(
+    socket: WebSocket,
+    state: AppState,
+    device_id: String,
+    e2ee_session: Option<E2eeWsSession>,
+) {
     let (mut sink, mut stream) = socket.split();
     let (tx, mut rx) = mpsc::unbounded_channel::<String>();
 
-    let client_id = state.bus.register_client(device_id, tx.clone()).await;
+    let is_e2ee = e2ee_session.is_some();
+    let reader_e2ee = e2ee_session.as_ref().map(|s| (s.kid.clone(), s.k_c2s));
+    let writer_e2ee = e2ee_session.map(|s| (s.kid, s.k_s2c, s.handshake_frame));
 
     let writer = tokio::spawn(async move {
+        let mut s2c_seq: u64 = 0;
+        let mut crypto_state: Option<(String, [u8; 32])> = None;
+        if let Some((kid, k_s2c, hs_frame)) = writer_e2ee {
+            if sink.send(Message::Text(hs_frame.into())).await.is_err() {
+                return;
+            }
+            crypto_state = Some((kid, k_s2c));
+        }
         while let Some(text) = rx.recv().await {
-            if sink.send(Message::Text(text.into())).await.is_err() {
+            let outbound = match &crypto_state {
+                Some((kid, k_s2c)) => {
+                    s2c_seq += 1;
+                    seal_ws_frame(k_s2c, "s2c", kid, s2c_seq, text.as_bytes())
+                }
+                None => text,
+            };
+            if sink.send(Message::Text(outbound.into())).await.is_err() {
                 break;
             }
         }
     });
 
-    // Send hello (with fresh host endpoints so paired clients auto-learn new LAN/Tailscale IPs) + snapshot
-    let endpoints = discover_endpoints(state.port, state.public_url.as_deref());
+    let client_id = state.bus.register_client(device_id, tx.clone()).await;
+
+    // Send hello (with fresh host endpoints + relaySecret so paired clients auto-learn wireless URLs) + snapshot
+    let pub_url = state.public_url.read().await.clone();
+    let endpoints = discover_endpoints(state.port, pub_url.as_deref());
     let _ = tx.send(
         json!({
             "type": "hello",
             "hostName": state.bus.host_name(),
-            "protocolVersion": 1,
+            "protocolVersion": 2,
+            "e2ee": is_e2ee,
             "endpoints": endpoints,
+            "relaySecret": state.auth.relay_secret(),
         })
         .to_string(),
     );
-    if let Ok(snap) = state.bus.build_snapshot().await {
-        let _ = tx.send(json!({ "type": "snapshot", "snapshot": snap }).to_string());
-    }
+    // Send initial snapshot asynchronously so ping/pong and subscriptions never stall while snapshot builds
+    let snap_bus = Arc::clone(&state.bus);
+    let snap_tx = tx.clone();
+    tokio::spawn(async move {
+        if let Ok(snap) = snap_bus.build_snapshot().await {
+            let _ = snap_tx.send(json!({ "type": "snapshot", "snapshot": snap }).to_string());
+        }
+    });
 
+    let mut last_c2s_seq: u64 = 0;
     while let Some(Ok(msg)) = stream.next().await {
         if let Message::Text(text) = msg {
-            if let Ok(cmd) = serde_json::from_str::<HubClientCommand>(text.as_str()) {
+            let plain_str = match &reader_e2ee {
+                Some((kid, k_c2s)) => {
+                    let Some((seq, bytes)) =
+                        open_ws_frame(k_c2s, "c2s", kid, last_c2s_seq, text.as_str())
+                    else {
+                        // Strict anti-downgrade & anti-replay: reject tampered/replayed/plaintext frames
+                        continue;
+                    };
+                    last_c2s_seq = seq;
+                    let Ok(s) = String::from_utf8(bytes) else {
+                        continue;
+                    };
+                    s
+                }
+                None => text.to_string(),
+            };
+            if let Ok(cmd) = serde_json::from_str::<HubClientCommand>(plain_str.as_str()) {
                 match cmd {
                     HubClientCommand::Ping { ts } => {
                         let _ = tx.send(json!({ "type": "pong", "ts": ts }).to_string());
@@ -794,8 +1587,9 @@ async fn ws_adapter_bridge(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     ws: WebSocketUpgrade,
     State(state): State<AppState>,
+    headers: HeaderMap,
 ) -> Response {
-    if let Err(e) = require_loopback(addr) {
+    if let Err(e) = require_loopback_direct(addr, &headers) {
         return e;
     }
     ws.on_upgrade(move |socket| handle_adapter_ws(socket, state))

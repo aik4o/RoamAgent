@@ -1,8 +1,11 @@
 use std::env;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
 
 use bridge_hub::antigravity_adapter::{spawn_antigravity_adapter, AntigravityConfig};
 use bridge_hub::codex_adapter::spawn_codex_adapter;
+use bridge_hub::tunnel::spawn_managed_tunnel;
 use bridge_hub::{start_hub, HubConfig};
 
 struct CliOptions {
@@ -19,9 +22,19 @@ fn default_auth_path() -> Option<PathBuf> {
     Some(PathBuf::from(home).join(".agent-bridge").join("devices.json"))
 }
 
+fn default_tunnel_config_path() -> Option<PathBuf> {
+    let home = env::var_os("USERPROFILE").or_else(|| env::var_os("HOME"))?;
+    Some(PathBuf::from(home).join(".agent-bridge").join("tunnel.json"))
+}
+
 fn parse_args() -> CliOptions {
     let mut cfg = HubConfig {
         auth_store_path: default_auth_path(),
+        tunnel_config_path: default_tunnel_config_path(),
+        disable_tunnel: env::var("AGENT_BRIDGE_NO_TUNNEL").is_ok(),
+        tunnel_subdomain: env::var("AGENT_BRIDGE_TUNNEL_SUBDOMAIN")
+            .ok()
+            .filter(|s| !s.trim().is_empty()),
         ..HubConfig::default()
     };
     let mut print_qr = true;
@@ -50,6 +63,12 @@ fn parse_args() -> CliOptions {
             }
             "--no-qr" => {
                 print_qr = false;
+            }
+            "--no-tunnel" => {
+                cfg.disable_tunnel = true;
+            }
+            "--tunnel-subdomain" => {
+                cfg.tunnel_subdomain = args.next();
             }
             "--no-codex" => {
                 enable_codex = false;
@@ -93,6 +112,22 @@ async fn main() {
             std::process::exit(1);
         }
     };
+
+    spawn_managed_tunnel(
+        Arc::clone(&hub.state.tunnel),
+        Arc::clone(&hub.state.public_url),
+        hub.bus(),
+        hub.state.auth.relay_secret(),
+    );
+    if hub.state.tunnel.get_config().await.provider != "direct_only" {
+        // Wait briefly so initial pairing QR already contains the wireless HTTPS URL
+        for _ in 0..16 {
+            if hub.state.public_url.read().await.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+    }
 
     if opts.enable_codex {
         spawn_codex_adapter(hub.bus());

@@ -262,7 +262,8 @@ class _SessionsScreenState extends State<SessionsScreen> {
               onChanged: (v) => setState(() => _query = v.trim()),
               decoration: InputDecoration(
                 prefixIcon: const Icon(Icons.search_rounded, size: 20),
-                hintText: '搜索会话标题或目录...',
+                hintText: '搜索会话',
+                hintMaxLines: 1,
                 isDense: true,
                 filled: true,
                 border: OutlineInputBorder(

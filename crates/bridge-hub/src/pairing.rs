@@ -53,16 +53,23 @@ pub fn render_pairing_page_html(
         })
         .unwrap_or_default();
 
+    let pub_endpoint = detailed_endpoints
+        .iter()
+        .find(|e| e.kind == EndpointKind::Public);
     let ts_endpoint = detailed_endpoints
         .iter()
         .find(|e| e.kind == EndpointKind::Tailscale);
 
-    let ts_banner = match ts_endpoint {
-        Some(ts) => format!(
+    let ts_banner = match (pub_endpoint, ts_endpoint) {
+        (Some(pub_ep), _) => format!(
+            r#"<div class="banner banner-ok"><strong>无线外网穿透已自动就绪</strong>：<code>{}</code>（手机在 4G/5G、任意 Wi-Fi、甚至开代理 VPN 下均可免数据线直连）</div>"#,
+            escape_html(&pub_ep.url)
+        ),
+        (None, Some(ts)) => format!(
             r#"<div class="banner banner-ok"><strong>Tailscale 外网穿透已就绪</strong>：<code>{}</code>（手机在 4G/5G 下可直接安全穿透直连，无需暴露公网端口）</div>"#,
             escape_html(&ts.url)
         ),
-        None => r#"<div class="banner banner-warn"><strong>尚未检测到 Tailscale</strong>（当前仅限同一 Wi-Fi 局域网使用）。在电脑和手机安装并登录 <a href="https://tailscale.com/download" target="_blank" rel="noreferrer">Tailscale</a> 后刷新本页，即可自动生成外网 5G 可直连二维码。</div>"#.to_string(),
+        (None, None) => r#"<div class="banner banner-warn"><strong>无线外网隧道正在初始化</strong>（请等待 3~5 秒后刷新本页；若持续未就绪，请确认电脑联网或安装 Tailscale）。</div>"#.to_string(),
     };
 
     let endpoints_html = detailed_endpoints

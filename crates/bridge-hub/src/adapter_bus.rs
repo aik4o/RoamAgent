@@ -6,6 +6,7 @@ use bridge_protocol::{
     AdapterToHubFrame, AgentDescriptor, BridgeSessionSummary, BridgeWorkspace, HubSnapshot,
     HubToAdapterFrame, PendingApproval,
 };
+use futures_util::future::join_all;
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, oneshot, RwLock};
 use uuid::Uuid;
@@ -141,11 +142,12 @@ impl HubBus {
         }
     }
 
-    pub async fn call_rpc(
+    pub async fn call_rpc_with_timeout(
         &self,
         agent_id: &str,
         method: &str,
         params: Value,
+        timeout: Duration,
     ) -> Result<Value, (u16, String)> {
         let tx = {
             let guard = self.adapters.read().await;
@@ -170,7 +172,7 @@ impl HubBus {
             return Err((503, format!("Agent \"{agent_id}\" channel closed")));
         }
 
-        match tokio::time::timeout(Duration::from_secs(20), resp_rx).await {
+        match tokio::time::timeout(timeout, resp_rx).await {
             Ok(Ok(Ok(val))) => Ok(val),
             Ok(Ok(Err(msg))) => Err((500, msg)),
             Ok(Err(_)) => Err((503, "Adapter disconnected while processing request".into())),
@@ -179,6 +181,16 @@ impl HubBus {
                 Err((504, format!("Adapter RPC timeout: {method}")))
             }
         }
+    }
+
+    pub async fn call_rpc(
+        &self,
+        agent_id: &str,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, (u16, String)> {
+        self.call_rpc_with_timeout(agent_id, method, params, Duration::from_secs(20))
+            .await
     }
 
     pub async fn build_snapshot(&self) -> Result<HubSnapshot, (u16, String)> {
@@ -190,29 +202,37 @@ impl HubBus {
             .map(|a| a.descriptor.clone())
             .collect();
 
+        let snap_timeout = Duration::from_secs(6);
+        let per_agent = join_all(descriptors.iter().map(|desc| async move {
+            let (ws_res, ss_res, ap_res) = tokio::join!(
+                self.call_rpc_with_timeout(&desc.id, "listWorkspaces", json!({}), snap_timeout),
+                self.call_rpc_with_timeout(&desc.id, "listSessions", json!({}), snap_timeout),
+                self.call_rpc_with_timeout(&desc.id, "listPendingApprovals", json!({}), snap_timeout),
+            );
+            let ws = ws_res
+                .ok()
+                .and_then(|v| serde_json::from_value::<Vec<BridgeWorkspace>>(v).ok())
+                .unwrap_or_default();
+            let ss = ss_res
+                .ok()
+                .and_then(|v| serde_json::from_value::<Vec<BridgeSessionSummary>>(v).ok())
+                .unwrap_or_default();
+            let ap = ap_res
+                .ok()
+                .and_then(|v| serde_json::from_value::<Vec<PendingApproval>>(v).ok())
+                .unwrap_or_default();
+            (ws, ss, ap)
+        }))
+        .await;
+
         let mut workspaces: Vec<BridgeWorkspace> = Vec::new();
         let mut sessions: Vec<BridgeSessionSummary> = Vec::new();
         let mut pending_approvals: Vec<PendingApproval> = Vec::new();
 
-        for desc in &descriptors {
-            if let Ok(val) = self.call_rpc(&desc.id, "listWorkspaces", json!({})).await {
-                if let Ok(mut ws) = serde_json::from_value::<Vec<BridgeWorkspace>>(val) {
-                    workspaces.append(&mut ws);
-                }
-            }
-            if let Ok(val) = self.call_rpc(&desc.id, "listSessions", json!({})).await {
-                if let Ok(mut ss) = serde_json::from_value::<Vec<BridgeSessionSummary>>(val) {
-                    sessions.append(&mut ss);
-                }
-            }
-            if let Ok(val) = self
-                .call_rpc(&desc.id, "listPendingApprovals", json!({}))
-                .await
-            {
-                if let Ok(mut ap) = serde_json::from_value::<Vec<PendingApproval>>(val) {
-                    pending_approvals.append(&mut ap);
-                }
-            }
+        for (mut ws, mut ss, mut ap) in per_agent {
+            workspaces.append(&mut ws);
+            sessions.append(&mut ss);
+            pending_approvals.append(&mut ap);
         }
 
         sessions.sort_by(|a, b| {

@@ -2,10 +2,13 @@ pub mod adapter_bus;
 pub mod antigravity_adapter;
 pub mod auth;
 pub mod codex_adapter;
+pub mod e2ee;
 pub mod launcher;
 pub mod network;
 pub mod pairing;
+pub mod rendezvous;
 pub mod server;
+pub mod tunnel;
 pub mod voice;
 
 pub use server::{start_hub, HubConfig, RunningHub};

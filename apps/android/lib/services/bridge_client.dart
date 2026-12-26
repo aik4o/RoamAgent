@@ -2,8 +2,10 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 import 'package:http/http.dart' as http;
+import 'package:web_socket_channel/io.dart';
 import 'package:web_socket_channel/web_socket_channel.dart';
 import '../models/bridge_models.dart';
+import 'e2ee_v2.dart';
 
 class BridgeApiException implements Exception {
   final int statusCode;
@@ -16,6 +18,12 @@ class BridgeApiException implements Exception {
 }
 
 class BridgeClient {
+  static const Map<String, String> _tunnelHeaders = {
+    'X-Pinggy-No-Screen': 'true',
+    'ngrok-skip-browser-warning': 'true',
+    'User-Agent': 'AgentBridgeMobile/1.0',
+  };
+
   final http.Client _http;
   PairedHostConfig? _config;
 
@@ -36,24 +44,68 @@ class BridgeClient {
     for (final endpoint in payload.endpoints) {
       final clean = endpoint.replaceAll(RegExp(r'/+$'), '');
       try {
-        final uri = Uri.parse('$clean/api/v1/pair');
-        final res = await _http
-            .post(
-              uri,
-              headers: {'content-type': 'application/json'},
-              body: jsonEncode({
-                'pairToken': payload.pairToken,
-                'deviceName': deviceName,
-              }),
-            )
-            .timeout(const Duration(seconds: 4));
+        final timeout = Duration(seconds: clean.startsWith('https://') ? 10 : 4);
+        final (kPairReq, kPairResp) = await E2eeV2.derivePairKeys(payload.pairToken);
+        final reqNonce = E2eeV2.randomNonceHex();
+        final innerReq = jsonEncode({
+          'pairToken': payload.pairToken,
+          'deviceName': deviceName,
+          'ts': DateTime.now().millisecondsSinceEpoch,
+          'nonce': reqNonce,
+        });
+        final encryptedReq = await E2eeV2.aeadSeal(
+          kPairReq,
+          utf8.encode('ab2:pair:req'),
+          utf8.encode(innerReq),
+        );
 
+        var res = await _http
+            .post(
+              Uri.parse('$clean/api/v1/e2ee/pair'),
+              headers: {
+                ..._tunnelHeaders,
+                'content-type': 'text/plain; charset=utf-8',
+              },
+              body: encryptedReq,
+            )
+            .timeout(timeout);
+
+        Map<String, dynamic>? data;
         if (res.statusCode == 200) {
-          final data = jsonDecode(res.body) as Map<String, dynamic>;
+          final plain = await E2eeV2.aeadOpen(
+            kPairResp,
+            utf8.encode('ab2:pair:resp:$reqNonce'),
+            res.body,
+          );
+          if (plain == null) {
+            throw const BridgeApiException(401, '配对加密响应校验失败');
+          }
+          data = jsonDecode(utf8.decode(plain)) as Map<String, dynamic>;
+        } else if (res.statusCode == 404 && !clean.startsWith('https://')) {
+          // Legacy local/LAN Hub fallback without /api/v1/e2ee/pair
+          res = await _http
+              .post(
+                Uri.parse('$clean/api/v1/pair'),
+                headers: {
+                  ..._tunnelHeaders,
+                  'content-type': 'application/json',
+                },
+                body: jsonEncode({
+                  'pairToken': payload.pairToken,
+                  'deviceName': deviceName,
+                }),
+              )
+              .timeout(timeout);
+          if (res.statusCode == 200) {
+            data = jsonDecode(res.body) as Map<String, dynamic>;
+          }
+        }
+
+        if (data != null) {
           final remoteEndpoints = (data['endpoints'] as List? ?? payload.endpoints)
               .map((e) => e.toString())
               .toList();
-          // Preserve the working endpoint (e.g. USB adb reverse 127.0.0.1) alongside remote LAN/Tailscale endpoints
+          // Preserve the working endpoint alongside remote wireless/LAN endpoints
           final mergedEndpoints = <String>[
             clean,
             ...remoteEndpoints.where((e) => e != clean),
@@ -66,6 +118,7 @@ class BridgeClient {
             activeEndpoint: clean,
             endpoints: mergedEndpoints,
             token: data['token'].toString(),
+            relaySecret: (data['relaySecret'] ?? '').toString(),
             lastConnectedAt: DateTime.now().millisecondsSinceEpoch,
           );
           _config = cfg;
@@ -84,36 +137,108 @@ class BridgeClient {
     throw Exception('无法连接到电脑主机 (${payload.endpoints.join(", ")}): $lastError');
   }
 
-  /// Probe all saved endpoints in parallel so the fastest reachable one (USB / Wi-Fi / Tailscale)
-  /// wins immediately instead of blocking sequentially on dead virtual interfaces.
-  Future<PairedHostConfig> resolveReachableEndpoint(PairedHostConfig cfg) async {
-    final seen = <String>{};
-    final candidates = <String>[];
-    for (final raw in [cfg.activeEndpoint, ...cfg.endpoints]) {
-      final clean = raw.replaceAll(RegExp(r'/+$'), '');
-      if (clean.isNotEmpty && seen.add(clean)) {
-        candidates.add(clean);
-      }
-    }
-    if (candidates.isEmpty) {
-      throw Exception('没有可用的主机地址');
-    }
+  static bool isLoopbackEndpoint(String ep) {
+    final lower = ep.toLowerCase();
+    return lower.contains('://127.0.0.1') || lower.contains('://localhost');
+  }
 
+  static bool isEphemeralTunnel(String ep) {
+    final lower = ep.toLowerCase();
+    return lower.contains('.serveousercontent.com') ||
+        lower.contains('.lhr.life') ||
+        lower.contains('.trycloudflare.com') ||
+        lower.contains('.pinggy.net') ||
+        lower.contains('.pinggy.link') ||
+        lower.contains('.pinggy-free.link') ||
+        lower.contains('.ngrok-free.app') ||
+        lower.contains('.ngrok-free.dev') ||
+        lower.contains('.ngrok.io') ||
+        lower.contains('.ngrok.app') ||
+        lower.contains('bore.pub:');
+  }
+
+  bool get hasE2ee {
+    final cfg = _config;
+    return cfg != null && cfg.token.isNotEmpty && cfg.relaySecret.isNotEmpty;
+  }
+
+  String? get _currentE2eeKeyId {
+    final cfg = _config;
+    if (cfg == null || cfg.token.isEmpty || cfg.relaySecret.isEmpty) return null;
+    return E2eeV2.deriveDeviceKeyId(E2eeV2.sha256Hex(cfg.token));
+  }
+
+  Uint8List? get _currentMasterKey {
+    final cfg = _config;
+    if (cfg == null || cfg.token.isEmpty || cfg.relaySecret.isEmpty) return null;
+    return E2eeV2.deriveDeviceMasterKey(E2eeV2.sha256Hex(cfg.token), cfg.relaySecret);
+  }
+
+  /// Fetch latest ChaCha20-Poly1305 encrypted wireless endpoints from ntfy rendezvous channel.
+  Future<List<String>> discoverEndpointsFromRelay(String relaySecret) async {
+    if (relaySecret.trim().isEmpty) return const [];
+    try {
+      final topic = E2eeV2.deriveRelayTopic(relaySecret);
+      final relayKey = await E2eeV2.deriveRelayKey(relaySecret);
+      final relayAad = utf8.encode('ab2:relay:$topic');
+      final uri = Uri.parse('https://ntfy.sh/$topic/json?poll=1&since=12h');
+      final res = await _http
+          .get(uri, headers: const {'User-Agent': 'AgentBridgeMobile/1.0'})
+          .timeout(const Duration(seconds: 8));
+      if (res.statusCode != 200 || res.body.isEmpty) return const [];
+
+      List<String> bestEndpoints = const [];
+      var bestTs = -1;
+      for (final line in LineSplitter.split(res.body)) {
+        final t = line.trim();
+        if (t.isEmpty) continue;
+        try {
+          final frame = jsonDecode(t);
+          if (frame is! Map<String, dynamic>) continue;
+          final msg = frame['message']?.toString();
+          if (msg == null || !msg.startsWith('ab2.')) continue;
+          final plain = await E2eeV2.aeadOpen(relayKey, relayAad, msg);
+          if (plain == null) continue;
+          final payload = jsonDecode(utf8.decode(plain));
+          if (payload is! Map<String, dynamic>) continue;
+          final ts = (payload['ts'] as num?)?.toInt() ?? 0;
+          final eps = (payload['endpoints'] as List? ?? const [])
+              .map((e) => e.toString().replaceAll(RegExp(r'/+$'), ''))
+              .where((e) => e.isNotEmpty)
+              .toList();
+          if (eps.isNotEmpty && ts >= bestTs) {
+            bestTs = ts;
+            bestEndpoints = eps;
+          }
+        } catch (_) {}
+      }
+      return bestEndpoints;
+    } catch (_) {
+      return const [];
+    }
+  }
+
+  Future<String?> _probeEndpointsParallel(List<String> candidates) async {
+    if (candidates.isEmpty) return null;
     final winner = Completer<String?>();
     var remaining = candidates.length;
 
     for (final ep in candidates) {
       () async {
         try {
+          final timeout = Duration(milliseconds: ep.startsWith('https://') ? 7500 : 2500);
           final res = await _http
-              .get(Uri.parse('$ep/api/v1/health'))
-              .timeout(const Duration(milliseconds: 2500));
-          if (res.statusCode == 200 && !winner.isCompleted) {
-            winner.complete(ep);
-            return;
+              .get(Uri.parse('$ep/api/v1/health'), headers: _tunnelHeaders)
+              .timeout(timeout);
+          if (res.statusCode == 200) {
+            final decoded = jsonDecode(res.body);
+            if (decoded is Map && decoded['ok'] == true && !winner.isCompleted) {
+              winner.complete(ep);
+              return;
+            }
           }
         } catch (_) {
-          // Ignore unreachable endpoint
+          // Ignore unreachable or non-JSON splash endpoints
         } finally {
           remaining -= 1;
           if (remaining == 0 && !winner.isCompleted) {
@@ -122,30 +247,102 @@ class BridgeClient {
         }
       }();
     }
+    return winner.future;
+  }
 
-    final reachable = await winner.future;
+  /// Probe wireless endpoints first (so plugging/unplugging USB never interrupts wireless),
+  /// automatically falling back to encrypted relay discovery if the tunnel URL rotated,
+  /// and finally loopback USB only if no wireless route is reachable.
+  Future<PairedHostConfig> resolveReachableEndpoint(PairedHostConfig cfg) async {
+    final seen = <String>{};
+    final wirelessCandidates = <String>[];
+    final loopbackCandidates = <String>[];
+    for (final raw in [cfg.activeEndpoint, ...cfg.endpoints]) {
+      final clean = raw.replaceAll(RegExp(r'/+$'), '');
+      if (clean.isEmpty || !seen.add(clean)) continue;
+      if (isLoopbackEndpoint(clean)) {
+        loopbackCandidates.add(clean);
+      } else {
+        wirelessCandidates.add(clean);
+      }
+    }
+
+    var mergedEndpoints = [...cfg.endpoints];
+    String? reachable = await _probeEndpointsParallel(wirelessCandidates);
+
+    // If saved wireless endpoints failed (e.g. tunnel rotated or PC rebooted), query encrypted relay
+    if (reachable == null && cfg.relaySecret.isNotEmpty) {
+      final fresh = await discoverEndpointsFromRelay(cfg.relaySecret);
+      if (fresh.isNotEmpty) {
+        final freshWireless = fresh.where((e) => !isLoopbackEndpoint(e)).toList();
+        reachable = await _probeEndpointsParallel(freshWireless);
+        if (reachable != null) {
+          mergedEndpoints = <String>[
+            ...fresh,
+            ...mergedEndpoints.where((e) => !fresh.contains(e) && !isEphemeralTunnel(e)),
+          ];
+        }
+      }
+    }
+
+    // Last-resort fallback to USB loopback if present
+    reachable ??= await _probeEndpointsParallel(loopbackCandidates);
+
     if (reachable == null) {
-      throw Exception('无法连接到主机 ${cfg.hostName}（请检查 USB 通道、同一 Wi-Fi 或 Tailscale）');
+      throw Exception('无法连接到主机 ${cfg.hostName}（请检查电脑是否开机联网）');
     }
 
     final next = cfg.copyWith(
       activeEndpoint: reachable,
+      endpoints: mergedEndpoints,
       lastConnectedAt: DateTime.now().millisecondsSinceEpoch,
     );
     _config = next;
     return next;
   }
 
-  WebSocketChannel connectWebSocket() {
+  Future<(WebSocketChannel, E2eeWsClientState?)> connectWebSocket() async {
     final cfg = _requireConfig();
     final base = Uri.parse(cfg.activeEndpoint);
     final wsScheme = base.scheme == 'https' ? 'wss' : 'ws';
+    final kid = _currentE2eeKeyId;
+    final master = _currentMasterKey;
+    if (kid != null && master != null) {
+      final ts = DateTime.now().millisecondsSinceEpoch;
+      final nonce = E2eeV2.randomNonceHex();
+      final clientKp = await E2eeV2.generateEphemeralX25519();
+      final clientEpk = await E2eeV2.extractPublicKeyB64(clientKp);
+      final wsAuthKey = await E2eeV2.deriveWsAuthKey(master);
+      final sig = E2eeV2.signWsAuthV2(wsAuthKey, kid, ts, nonce, clientEpk);
+      final wsUri = base.replace(
+        scheme: wsScheme,
+        path: '/ws/v1/stream',
+        queryParameters: {
+          'e2ee': '2',
+          'kid': kid,
+          'ts': ts.toString(),
+          'nonce': nonce,
+          'epk': clientEpk,
+          'sig': sig,
+        },
+      );
+      final state = E2eeWsClientState(
+        kid: kid,
+        ts: ts,
+        nonce: nonce,
+        clientEpk: clientEpk,
+        masterKey: master,
+        wsAuthKey: wsAuthKey,
+        clientKeyPair: clientKp,
+      );
+      return (IOWebSocketChannel.connect(wsUri, headers: _tunnelHeaders), state);
+    }
     final wsUri = base.replace(
       scheme: wsScheme,
       path: '/ws/v1/stream',
       queryParameters: {'token': cfg.token},
     );
-    return WebSocketChannel.connect(wsUri);
+    return (IOWebSocketChannel.connect(wsUri, headers: _tunnelHeaders), null);
   }
 
   Future<Map<String, dynamic>> fetchSnapshot() async {
@@ -174,6 +371,20 @@ class BridgeClient {
     return (data['message'] ?? '正在启动...').toString();
   }
 
+  Future<HostTunnelInfo> fetchHostTunnel() async {
+    final data = await _requestJson('GET', '/api/v1/host/tunnel');
+    return HostTunnelInfo.fromJson(data);
+  }
+
+  Future<HostTunnelInfo> updateHostTunnel(TunnelConfig config) async {
+    final data = await _requestJson(
+      'POST',
+      '/api/v1/host/tunnel',
+      body: config.toJson(),
+    );
+    return HostTunnelInfo.fromJson(data);
+  }
+
   Future<Map<String, dynamic>> transcribeVoice({
     required Uint8List wavBytes,
     String mode = 'final',
@@ -184,39 +395,22 @@ class BridgeClient {
     String? recentContext,
     List<String> vocabHints = const [],
   }) async {
-    final cfg = _requireConfig();
-    final uri = Uri.parse('${cfg.activeEndpoint}/api/v1/voice/transcribe');
     final timeout = mode == 'partial' ? const Duration(seconds: 12) : const Duration(seconds: 65);
-    final res = await _http
-        .post(
-          uri,
-          headers: {
-            'authorization': 'Bearer ${cfg.token}',
-            'content-type': 'application/json',
-          },
-          body: jsonEncode({
-            'audioBase64': base64Encode(wavBytes),
-            'mode': mode,
-            'draftText': draftText ?? '',
-            'language': language,
-            'projectTitle': projectTitle ?? '',
-            'agentName': agentName ?? '',
-            'recentContext': recentContext ?? '',
-            'vocabHints': vocabHints,
-          }),
-        )
-        .timeout(timeout);
-    if (res.statusCode < 200 || res.statusCode >= 300) {
-      String msg = res.body;
-      try {
-        final err = jsonDecode(res.body);
-        if (err is Map && err['error'] != null) {
-          msg = err['error'].toString();
-        }
-      } catch (_) {}
-      throw BridgeApiException(res.statusCode, msg);
-    }
-    return jsonDecode(res.body) as Map<String, dynamic>;
+    return await _requestJson(
+      'POST',
+      '/api/v1/voice/transcribe',
+      body: {
+        'audioBase64': base64Encode(wavBytes),
+        'mode': mode,
+        'draftText': draftText ?? '',
+        'language': language,
+        'projectTitle': projectTitle ?? '',
+        'agentName': agentName ?? '',
+        'recentContext': recentContext ?? '',
+        'vocabHints': vocabHints,
+      },
+      timeout: timeout,
+    );
   }
 
   Future<BridgeWorkspace> createWorkspace(
@@ -310,17 +504,22 @@ class BridgeClient {
     return BridgeMessage.fromJson(data['message'] as Map<String, dynamic>);
   }
 
-  Future<void> sendMessage(
+  Future<BridgeSessionSummary?> sendMessage(
     String agentId,
     String sessionId,
     String text, {
     String mode = 'queue',
   }) async {
-    await _requestJson(
+    final res = await _requestJson(
       'POST',
       '/api/v1/agents/${Uri.encodeComponent(agentId)}/sessions/${Uri.encodeComponent(sessionId)}/messages',
       body: {'text': text, 'mode': mode},
     );
+    final cont = res['session'];
+    if (cont is Map<String, dynamic>) {
+      return BridgeSessionSummary.fromJson(cont);
+    }
+    return null;
   }
 
   Future<void> cancelSession(String agentId, String sessionId) async {
@@ -348,27 +547,99 @@ class BridgeClient {
     String method,
     String path, {
     Map<String, dynamic>? body,
+    Duration timeout = const Duration(seconds: 25),
   }) async {
     final cfg = _requireConfig();
+    final kid = _currentE2eeKeyId;
+    final master = _currentMasterKey;
+    if (kid != null && master != null) {
+      final reqNonce = E2eeV2.randomNonceHex();
+      final clientKp = await E2eeV2.generateEphemeralX25519();
+      final clientEpk = await E2eeV2.extractPublicKeyB64(clientKp);
+      final kReq = await E2eeV2.deriveRpcReqKey(master);
+      final inner = jsonEncode({
+        'method': method,
+        'path': path,
+        'body': ?body,
+        'ts': DateTime.now().millisecondsSinceEpoch,
+        'nonce': reqNonce,
+      });
+      final cipher = await E2eeV2.aeadSeal(
+        kReq,
+        utf8.encode('ab2:rpc:req:$kid:$clientEpk'),
+        utf8.encode(inner),
+      );
+      final res = await _http
+          .post(
+            Uri.parse('${cfg.activeEndpoint}/api/v1/e2ee/rpc'),
+            headers: {
+              ..._tunnelHeaders,
+              'x-ab-key-id': kid,
+              'x-ab-epk': clientEpk,
+              'content-type': 'text/plain; charset=utf-8',
+            },
+            body: cipher,
+          )
+          .timeout(timeout);
+      if (res.statusCode < 200 || res.statusCode >= 300) {
+        String msg = res.body;
+        try {
+          final decoded = jsonDecode(res.body);
+          if (decoded is Map && decoded['error'] != null) {
+            msg = decoded['error'].toString();
+          }
+        } catch (_) {}
+        throw BridgeApiException(res.statusCode, msg);
+      }
+      final serverEpk = res.headers['x-ab-epk']?.trim() ?? '';
+      if (serverEpk.isEmpty) {
+        throw const BridgeApiException(502, 'E2EE v2 响应缺少临时公钥');
+      }
+      final dh = await E2eeV2.computeX25519Shared(clientKp, serverEpk);
+      if (dh == null) {
+        throw const BridgeApiException(502, 'E2EE v2 临时密钥协商失败');
+      }
+      final kResp = await E2eeV2.deriveRpcRespKey(dh, master, reqNonce);
+      final plainBytes = await E2eeV2.aeadOpen(
+        kResp,
+        utf8.encode('ab2:rpc:resp:$kid:$reqNonce:$serverEpk'),
+        res.body,
+      );
+      if (plainBytes == null) {
+        throw const BridgeApiException(502, 'E2EE v2 响应解密或完整性校验失败');
+      }
+      final envelope = jsonDecode(utf8.decode(plainBytes)) as Map<String, dynamic>;
+      final innerStatus = (envelope['status'] as num?)?.toInt() ?? 500;
+      final innerBody = envelope['body'];
+      if (innerStatus < 200 || innerStatus >= 300) {
+        final errMsg = (innerBody is Map && innerBody['error'] != null)
+            ? innerBody['error'].toString()
+            : innerBody.toString();
+        throw BridgeApiException(innerStatus, errMsg);
+      }
+      return innerBody is Map<String, dynamic> ? innerBody : <String, dynamic>{};
+    }
+
     final uri = Uri.parse('${cfg.activeEndpoint}$path');
     final headers = <String, String>{
+      ..._tunnelHeaders,
       'authorization': 'Bearer ${cfg.token}',
       if (body != null) 'content-type': 'application/json',
     };
     late http.Response res;
     switch (method) {
       case 'GET':
-        res = await _http.get(uri, headers: headers).timeout(const Duration(seconds: 15));
+        res = await _http.get(uri, headers: headers).timeout(timeout);
       case 'POST':
         res = await _http
             .post(uri, headers: headers, body: body == null ? null : jsonEncode(body))
-            .timeout(const Duration(seconds: 15));
+            .timeout(timeout);
       case 'PATCH':
         res = await _http
             .patch(uri, headers: headers, body: body == null ? null : jsonEncode(body))
-            .timeout(const Duration(seconds: 15));
+            .timeout(timeout);
       case 'DELETE':
-        res = await _http.delete(uri, headers: headers).timeout(const Duration(seconds: 15));
+        res = await _http.delete(uri, headers: headers).timeout(timeout);
       default:
         throw UnsupportedError('Unsupported method $method');
     }

@@ -68,6 +68,7 @@ struct AntigravityAdapterState {
     cfg: AntigravityConfig,
     http: Client,
     followed_sessions: RwLock<HashMap<String, i64>>,
+    last_workspaces: RwLock<HashMap<String, BridgeWorkspace>>,
     last_sessions: RwLock<HashMap<String, BridgeSessionSummary>>,
 }
 
@@ -702,7 +703,10 @@ impl AntigravityAdapterState {
             .unwrap_or_default())
     }
 
-    async fn list_workspaces_internal(&self) -> Result<Vec<BridgeWorkspace>, String> {
+    async fn list_workspaces_with_sessions(
+        &self,
+        sessions: &[BridgeSessionSummary],
+    ) -> Vec<BridgeWorkspace> {
         let db_path = self.cfg.app_data_dir.join("conversation_summaries.db");
         let mut workspaces =
             tokio::task::spawn_blocking(move || {
@@ -718,9 +722,8 @@ impl AntigravityAdapterState {
             .await
             .unwrap_or_default();
 
-        let sessions = self.list_sessions_internal().await.unwrap_or_default();
         let mut by_ws: HashMap<String, Vec<String>> = HashMap::new();
-        for s in &sessions {
+        for s in sessions {
             if let Some(wid) = &s.workspace_id {
                 by_ws.entry(wid.clone()).or_default().push(s.id.clone());
             }
@@ -747,17 +750,36 @@ impl AntigravityAdapterState {
                 });
             }
         }
-        Ok(workspaces)
+        workspaces
+    }
+
+    async fn list_workspaces_internal(&self) -> Result<Vec<BridgeWorkspace>, String> {
+        let sessions = self.list_sessions_internal().await.unwrap_or_default();
+        Ok(self.list_workspaces_with_sessions(&sessions).await)
     }
 
     async fn handle_rpc(&self, method: &str, params: Value) -> Result<Value, String> {
         match method {
             "listWorkspaces" => {
-                let ws = self.list_workspaces_internal().await?;
+                let mut cached: Vec<BridgeWorkspace> =
+                    self.last_workspaces.read().await.values().cloned().collect();
+                let ws = if !cached.is_empty() {
+                    cached.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| a.title.cmp(&b.title)));
+                    cached
+                } else {
+                    self.list_workspaces_internal().await?
+                };
                 serde_json::to_value(ws).map_err(|e| e.to_string())
             }
             "listSessions" => {
-                let ss = self.list_sessions_internal().await?;
+                let mut cached: Vec<BridgeSessionSummary> =
+                    self.last_sessions.read().await.values().cloned().collect();
+                let ss = if !cached.is_empty() {
+                    cached.sort_by(|a, b| b.pinned.cmp(&a.pinned).then_with(|| b.updated_at.cmp(&a.updated_at)));
+                    cached
+                } else {
+                    self.list_sessions_internal().await?
+                };
                 serde_json::to_value(ss).map_err(|e| e.to_string())
             }
             "listPendingApprovals" => Ok(json!([])),
@@ -778,6 +800,10 @@ impl AntigravityAdapterState {
                 .await
                 .map_err(|e| e.to_string())??;
 
+                self.last_workspaces
+                    .write()
+                    .await
+                    .insert(ws.id.clone(), ws.clone());
                 self.bus
                     .handle_adapter_frame(
                         AGENT_ID,
@@ -1018,7 +1044,161 @@ impl AntigravityAdapterState {
                 }
             }
             "sendMessage" => {
-                Err("Antigravity 本地接口支持新建对话时直接发送首条消息，以及实时查看/重命名/置顶/归档历史对话；已有对话追问请点“新对话”或在电脑端继续".into())
+                let sid = params
+                    .get("sessionId")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "Missing sessionId".to_string())?
+                    .to_string();
+                let text = params
+                    .get("text")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "消息内容不能为空".to_string())?
+                    .to_string();
+
+                let mut project_id = self
+                    .last_sessions
+                    .read()
+                    .await
+                    .get(&sid)
+                    .and_then(|s| s.workspace_id.clone());
+                let mut orig_title = self
+                    .last_sessions
+                    .read()
+                    .await
+                    .get(&sid)
+                    .map(|s| s.title.clone())
+                    .unwrap_or_else(|| "对话".into());
+                let mut environment_id: Option<String> = None;
+
+                if let Ok(conv) = self
+                    .call_conversation_service("GetConversation", json!({ "conversationId": sid }))
+                    .await
+                {
+                    if let Some(pid) = conv
+                        .get("metadata")
+                        .and_then(|m| m.get("projectId"))
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && *s != "outside-of-project")
+                    {
+                        project_id = Some(pid.to_string());
+                    }
+                    if let Some(eid) = conv
+                        .get("metadata")
+                        .and_then(|m| m.get("environmentId"))
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        environment_id = Some(eid.to_string());
+                    }
+                    if let Some(s) = conversation_json_to_summary(&conv) {
+                        if !s.title.trim().is_empty() {
+                            orig_title = s.title;
+                        }
+                    }
+                }
+
+                let dir = self.cfg.app_data_dir.clone();
+                let sid_clone = sid.clone();
+                let (transcript_path_str, recent_excerpt) = tokio::task::spawn_blocking(move || {
+                    let transcript_path = dir
+                        .join("brain")
+                        .join(&sid_clone)
+                        .join(".system_generated")
+                        .join("logs")
+                        .join("transcript.jsonl");
+                    let msgs = read_transcript_messages(&dir, &sid_clone, false);
+                    let mut lines = Vec::new();
+                    for m in msgs.iter().rev().take(10).collect::<Vec<_>>().into_iter().rev() {
+                        let text_only: Vec<&str> = m
+                            .blocks
+                            .iter()
+                            .filter_map(|b| match b {
+                                MessageBlock::Text { text } if !text.trim().is_empty() => {
+                                    Some(text.trim())
+                                }
+                                _ => None,
+                            })
+                            .collect();
+                        if !text_only.is_empty() {
+                            let role_label = if m.role == "user" { "用户" } else { "助手" };
+                            let joined = text_only.join("\n");
+                            let (snippet, _, _) = truncate_preview(&joined, 320);
+                            lines.push(format!("[{role_label}] {snippet}"));
+                        }
+                    }
+                    (
+                        transcript_path.to_string_lossy().to_string(),
+                        lines.join("\n"),
+                    )
+                })
+                .await
+                .unwrap_or_default();
+
+                let base_title = orig_title
+                    .trim_start_matches("续: ")
+                    .trim_start_matches("续:")
+                    .trim();
+                let (clean_base, _, _) = truncate_preview(base_title, 48);
+                let next_title = format!("续: {clean_base}");
+
+                let full_prompt = if recent_excerpt.is_empty() {
+                    format!(
+                        "（续接原对话 {sid}，完整记录见 {transcript_path_str}）\n\n{text}"
+                    )
+                } else {
+                    format!(
+                        "请续接之前的对话（原对话 ID: {sid}，完整记录见 {transcript_path_str}）。\n最近对话摘录：\n{recent_excerpt}\n\n用户的新追问：\n{text}"
+                    )
+                };
+
+                let mut body = serde_json::Map::new();
+                if let Some(pid) = &project_id {
+                    if !pid.starts_with("custom-") {
+                        body.insert("projectId".into(), json!(pid));
+                        if let Some(eid) = &environment_id {
+                            body.insert("environmentId".into(), json!(eid));
+                        }
+                    }
+                }
+                body.insert("title".into(), json!(next_title));
+                body.insert("prompt".into(), json!([{ "text": full_prompt }]));
+
+                let res = self
+                    .call_conversation_service("CreateConversation", Value::Object(body))
+                    .await?;
+                let conv = res
+                    .get("conversation")
+                    .ok_or_else(|| "CreateConversation returned no conversation".to_string())?;
+                let summary = conversation_json_to_summary(conv)
+                    .ok_or_else(|| "Invalid conversation payload".to_string())?;
+
+                self.last_sessions
+                    .write()
+                    .await
+                    .insert(summary.id.clone(), summary.clone());
+                self.bus
+                    .handle_adapter_frame(
+                        AGENT_ID,
+                        AdapterToHubFrame::GlobalEvent {
+                            event: json!({
+                                "type": "session.upsert",
+                                "session": summary,
+                            }),
+                        },
+                    )
+                    .await;
+
+                Ok(json!({
+                    "ok": true,
+                    "continued": true,
+                    "session": summary,
+                }))
             }
             "cancelSession" => Err("Antigravity 本地接口暂不支持远程中断运行中的对话".into()),
             _ => Err(format!("Unsupported Antigravity RPC method: {method}")),
@@ -1027,6 +1207,51 @@ impl AntigravityAdapterState {
 
     async fn poll_once(&self) {
         if let Ok(fresh) = self.list_sessions_internal().await {
+            // Sync workspace additions/updates/removals first so sessions land inside their project
+            let fresh_ws = self.list_workspaces_with_sessions(&fresh).await;
+            {
+                let mut prev_ws = self.last_workspaces.write().await;
+                let mut seen_ws = HashSet::new();
+                for w in fresh_ws {
+                    seen_ws.insert(w.id.clone());
+                    let changed = prev_ws.get(&w.id).map(|old| old != &w).unwrap_or(true);
+                    if changed {
+                        prev_ws.insert(w.id.clone(), w.clone());
+                        self.bus
+                            .handle_adapter_frame(
+                                AGENT_ID,
+                                AdapterToHubFrame::GlobalEvent {
+                                    event: json!({
+                                        "type": "workspace.upsert",
+                                        "workspace": w,
+                                    }),
+                                },
+                            )
+                            .await;
+                    }
+                }
+                let removed_ws: Vec<String> = prev_ws
+                    .keys()
+                    .filter(|k| !seen_ws.contains(*k))
+                    .cloned()
+                    .collect();
+                for rid in removed_ws {
+                    prev_ws.remove(&rid);
+                    self.bus
+                        .handle_adapter_frame(
+                            AGENT_ID,
+                            AdapterToHubFrame::GlobalEvent {
+                                event: json!({
+                                    "type": "workspace.remove",
+                                    "agentId": AGENT_ID,
+                                    "workspaceId": rid,
+                                }),
+                            },
+                        )
+                        .await;
+                }
+            }
+
             let mut prev = self.last_sessions.write().await;
             let mut seen = HashSet::new();
             for s in fresh {
@@ -1123,13 +1348,24 @@ pub fn spawn_antigravity_adapter(bus: Arc<HubBus>, cfg: AntigravityConfig) {
         let state = Arc::new(AntigravityAdapterState {
             bus: Arc::clone(&bus),
             cfg,
-            http: Client::new(),
+            http: Client::builder()
+                .no_proxy()
+                .build()
+                .unwrap_or_else(|_| Client::new()),
             followed_sessions: RwLock::new(HashMap::new()),
+            last_workspaces: RwLock::new(HashMap::new()),
             last_sessions: RwLock::new(HashMap::new()),
         });
 
-        // Pre-populate initial session map so poller only broadcasts real diffs
+        // Pre-populate initial workspace & session maps so poller only broadcasts real diffs
         if let Ok(initial) = state.list_sessions_internal().await {
+            let initial_ws = state.list_workspaces_with_sessions(&initial).await;
+            {
+                let mut ws_map = state.last_workspaces.write().await;
+                for w in initial_ws {
+                    ws_map.insert(w.id.clone(), w);
+                }
+            }
             let mut map = state.last_sessions.write().await;
             for s in initial {
                 map.insert(s.id.clone(), s);
@@ -1163,7 +1399,7 @@ pub fn spawn_antigravity_adapter(bus: Arc<HubBus>, cfg: AntigravityConfig) {
         // Background live sync poller
         let poll_state = Arc::clone(&state);
         tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(Duration::from_secs(3));
+            let mut ticker = tokio::time::interval(Duration::from_secs(2));
             ticker.tick().await;
             loop {
                 ticker.tick().await;

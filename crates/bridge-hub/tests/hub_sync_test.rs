@@ -15,6 +15,7 @@ async fn rust_hub_end_to_end_adapter_and_mobile_sync() {
         public_url: None,
         auth_store_path: None,
         host_name: Some("RUST-TEST-PC".into()),
+        ..HubConfig::default()
     })
     .await
     .expect("start rust hub");
@@ -340,6 +341,7 @@ async fn rust_hub_supports_multiple_concurrent_terminals() {
         public_url: None,
         auth_store_path: None,
         host_name: Some("MULTI-TERM-PC".into()),
+        ..HubConfig::default()
     })
     .await
     .expect("start rust hub");

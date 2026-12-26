@@ -5,6 +5,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:web_socket_channel/web_socket_channel.dart';
 import '../models/bridge_models.dart';
 import 'bridge_client.dart';
+import 'e2ee_v2.dart';
 
 enum ConnectionStatus { disconnected, connecting, connected, reconnecting }
 
@@ -44,6 +45,9 @@ class BridgeController extends ChangeNotifier {
   List<HostAgentInfo> _hostAgents = const [];
   List<HostAgentInfo> get hostAgents => _hostAgents;
 
+  HostTunnelInfo? _hostTunnel;
+  HostTunnelInfo? get hostTunnel => _hostTunnel;
+
   final Set<String> _launchingAgents = {};
   bool isLaunchingAgent(String agentId) => _launchingAgents.contains(agentId);
 
@@ -66,8 +70,13 @@ class BridgeController extends ChangeNotifier {
   bool _hasInitialSnapshot = false;
 
   WebSocketChannel? _channel;
+  E2eeWsClientState? _wsE2ee;
+  final List<String> _pendingWsOut = <String>[];
+  Future<void> _wsSendChain = Future<void>.value();
+  Future<void> _wsRecvChain = Future<void>.value();
   StreamSubscription? _wsSub;
   Timer? _pingTimer;
+  Timer? _pongTimeoutTimer;
   Timer? _reconnectTimer;
   int _reconnectAttempt = 0;
   int _connectGen = 0;
@@ -76,6 +85,7 @@ class BridgeController extends ChangeNotifier {
   String? _subscribedAgentId;
   String? _subscribedSessionId;
   String? _activeSessionId;
+  int _lastOpenedLimit = 25;
 
   List<BridgeMessage> messagesFor(String sessionId) =>
       _messagesBySession[sessionId] ?? const [];
@@ -137,6 +147,7 @@ class BridgeController extends ChangeNotifier {
   void _clearRuntimeHostState() {
     _agents = const [];
     _hostAgents = const [];
+    _hostTunnel = null;
     _launchingAgents.clear();
     _workspaces = const [];
     _sessions = const [];
@@ -282,8 +293,8 @@ class BridgeController extends ChangeNotifier {
     try {
       final payload = QrPairingPayload.parse(rawQr);
       final cfg = await client.pairFromQr(payload);
+      await _closeSocketOnly();
       if (prevHost?.id != cfg.id) {
-        await _closeSocketOnly();
         _clearRuntimeHostState();
         await _loadUnreadForHost(cfg.id);
       }
@@ -335,9 +346,11 @@ class BridgeController extends ChangeNotifier {
   Future<void> _openWebSocket(int gen) async {
     await _closeSocketOnly();
     if (_manualDisconnect || gen != _connectGen) return;
-    final ch = client.connectWebSocket();
+    final (ch, e2eeState) = await client.connectWebSocket();
     _channel = ch;
-    await ch.ready.timeout(const Duration(seconds: 5));
+    _wsE2ee = e2eeState;
+    _pendingWsOut.clear();
+    await ch.ready.timeout(const Duration(seconds: 12));
     if (_manualDisconnect || gen != _connectGen) {
       try {
         await ch.sink.close();
@@ -356,17 +369,44 @@ class BridgeController extends ChangeNotifier {
         'agentId': _subscribedAgentId,
         'sessionId': _subscribedSessionId,
       });
+      void syncActive() async => _refreshActiveSessionMessages();
+      syncActive();
     }
 
     _pingTimer?.cancel();
-    _pingTimer = Timer.periodic(const Duration(seconds: 15), (_) {
-      _sendWs({'type': 'ping', 'ts': DateTime.now().millisecondsSinceEpoch});
+    _pongTimeoutTimer?.cancel();
+    _pingTimer = Timer.periodic(const Duration(seconds: 20), (_) {
+      _sendPingWithWatchdog(gen, timeoutSeconds: 15);
+    });
+
+    // If initial WS snapshot hasn't populated sessions/workspaces within 4s, fetch via HTTP fallback
+    Timer(const Duration(seconds: 4), () {
+      if (!_manualDisconnect &&
+          gen == _connectGen &&
+          _status == ConnectionStatus.connected &&
+          _workspaces.isEmpty &&
+          _sessions.isEmpty) {
+        void fallback() async {
+          try {
+            final snap = await client.fetchSnapshot();
+            if (!_manualDisconnect && gen == _connectGen) {
+              _applySnapshot(snap);
+            }
+          } catch (_) {}
+        }
+        fallback();
+      }
     });
 
     _wsSub = ch.stream.listen(
       (raw) {
         if (gen != _connectGen) return;
-        _handleWsFrame(raw.toString());
+        _pongTimeoutTimer?.cancel();
+        final frameStr = raw.toString();
+        _wsRecvChain = _wsRecvChain.then((_) async {
+          if (gen != _connectGen) return;
+          await _handleIncomingWsFrame(gen, frameStr);
+        });
       },
       onError: (Object err) {
         if (gen != _connectGen) return;
@@ -382,9 +422,27 @@ class BridgeController extends ChangeNotifier {
     );
   }
 
+  void _sendPingWithWatchdog(int gen, {int timeoutSeconds = 6}) {
+    if (_manualDisconnect || gen != _connectGen || _channel == null) return;
+    _sendWs({'type': 'ping', 'ts': DateTime.now().millisecondsSinceEpoch});
+    _pongTimeoutTimer?.cancel();
+    _pongTimeoutTimer = Timer(Duration(seconds: timeoutSeconds), () {
+      if (!_manualDisconnect && gen == _connectGen) {
+        void recover() async {
+          await _closeSocketOnly();
+          if (!_manualDisconnect && gen == _connectGen) {
+            _scheduleReconnect(gen);
+          }
+        }
+        recover();
+      }
+    });
+  }
+
   void _scheduleReconnect(int gen) {
     if (_manualDisconnect || _hostConfig == null || gen != _connectGen) return;
     _pingTimer?.cancel();
+    _pongTimeoutTimer?.cancel();
     _status = ConnectionStatus.reconnecting;
     notifyListeners();
 
@@ -397,6 +455,23 @@ class BridgeController extends ChangeNotifier {
         connectFuture();
       }
     });
+  }
+
+  /// Called when the app returns to foreground so zombie sockets and missed events recover immediately.
+  Future<void> onAppResumed() async {
+    if (_hostConfig == null || _manualDisconnect) return;
+    if (_status != ConnectionStatus.connected || _channel == null) {
+      await connect(manual: true);
+      return;
+    }
+    _sendPingWithWatchdog(_connectGen, timeoutSeconds: 10);
+    try {
+      await refreshSnapshot(includeActiveSession: true);
+    } catch (_) {
+      if (!_manualDisconnect && _hostConfig != null) {
+        await connect(manual: true);
+      }
+    }
   }
 
   /// Disconnect from current host and show the host manager screen.
@@ -421,8 +496,11 @@ class BridgeController extends ChangeNotifier {
 
   Future<void> _closeSocketOnly() async {
     _pingTimer?.cancel();
+    _pongTimeoutTimer?.cancel();
     await _wsSub?.cancel();
     _wsSub = null;
+    _wsE2ee = null;
+    _pendingWsOut.clear();
     try {
       await _channel?.sink.close();
     } catch (_) {}
@@ -432,9 +510,70 @@ class BridgeController extends ChangeNotifier {
   void _sendWs(Map<String, dynamic> payload) {
     final ch = _channel;
     if (ch == null) return;
-    try {
-      ch.sink.add(jsonEncode(payload));
-    } catch (_) {}
+    final rawJson = jsonEncode(payload);
+    final e2ee = _wsE2ee;
+    if (e2ee == null) {
+      try {
+        ch.sink.add(rawJson);
+      } catch (_) {}
+      return;
+    }
+    if (!e2ee.isReady) {
+      _pendingWsOut.add(rawJson);
+      return;
+    }
+    _enqueueEncryptedWsSend(ch, e2ee, rawJson);
+  }
+
+  void _enqueueEncryptedWsSend(
+    WebSocketChannel ch,
+    E2eeWsClientState e2ee,
+    String rawJson,
+  ) {
+    _wsSendChain = _wsSendChain.then((_) async {
+      if (_channel != ch || _wsE2ee != e2ee) return;
+      try {
+        final sealed = await e2ee.sealOutgoing(rawJson);
+        if (sealed != null && _channel == ch) {
+          ch.sink.add(sealed);
+        }
+      } catch (_) {}
+    });
+  }
+
+  Future<void> _handleIncomingWsFrame(int gen, String raw) async {
+    final e2ee = _wsE2ee;
+    if (e2ee == null) {
+      _handleWsFrame(raw);
+      return;
+    }
+    if (!e2ee.isReady) {
+      final ok = await e2ee.completeServerHandshake(raw);
+      if (gen != _connectGen) return;
+      if (!ok) {
+        // Strict anti-MITM: reject forged or downgraded server handshake immediately
+        _lastError = 'E2EE v2 握手校验失败，已断开不安全连接';
+        await _closeSocketOnly();
+        _scheduleReconnect(gen);
+        return;
+      }
+      final ch = _channel;
+      if (ch != null && _pendingWsOut.isNotEmpty) {
+        final queued = List<String>.from(_pendingWsOut);
+        _pendingWsOut.clear();
+        for (final item in queued) {
+          _enqueueEncryptedWsSend(ch, e2ee, item);
+        }
+      }
+      return;
+    }
+
+    // Strict anti-downgrade & anti-replay: NEVER fall back to plaintext on E2EE socket
+    final plain = await e2ee.openIncoming(raw);
+    if (gen != _connectGen || plain == null) {
+      return;
+    }
+    _handleWsFrame(plain);
   }
 
   void _handleWsFrame(String raw) {
@@ -447,16 +586,29 @@ class BridgeController extends ChangeNotifier {
               ?.map((e) => e.toString())
               .where((e) => e.isNotEmpty)
               .toList();
+          final incomingRelaySecret = map['relaySecret']?.toString() ?? '';
           final current = _hostConfig;
-          if (current != null && incomingEndpoints != null && incomingEndpoints.isNotEmpty) {
-            final merged = <String>[
-              current.activeEndpoint,
-              ...incomingEndpoints.where((e) => e != current.activeEndpoint),
-              ...current.endpoints
-                  .where((e) => e != current.activeEndpoint && !incomingEndpoints.contains(e)),
-            ];
+          if (current != null &&
+              ((incomingEndpoints != null && incomingEndpoints.isNotEmpty) ||
+                  incomingRelaySecret.isNotEmpty)) {
+            final eps = incomingEndpoints ?? const <String>[];
+            final merged = eps.isNotEmpty
+                ? <String>[
+                    ...eps,
+                    if (!eps.contains(current.activeEndpoint) &&
+                        !BridgeClient.isEphemeralTunnel(current.activeEndpoint))
+                      current.activeEndpoint,
+                    ...current.endpoints.where((e) =>
+                        e != current.activeEndpoint &&
+                        !eps.contains(e) &&
+                        !BridgeClient.isEphemeralTunnel(e)),
+                  ]
+                : current.endpoints;
             final updated = current.copyWith(
               endpoints: merged,
+              relaySecret: incomingRelaySecret.isNotEmpty
+                  ? incomingRelaySecret
+                  : current.relaySecret,
               lastConnectedAt: DateTime.now().millisecondsSinceEpoch,
             );
             _hostConfig = updated;
@@ -470,7 +622,10 @@ class BridgeController extends ChangeNotifier {
           _upsertWorkspace(BridgeWorkspace.fromJson(map['workspace'] as Map<String, dynamic>));
         case 'workspace.remove':
           final wsId = map['workspaceId']?.toString();
-          _workspaces = _workspaces.where((w) => w.id != wsId).toList();
+          final agentId = map['agentId']?.toString();
+          _workspaces = _workspaces
+              .where((w) => !(w.id == wsId && (agentId == null || w.agentId == agentId)))
+              .toList();
           notifyListeners();
         case 'workspace.order':
           final order = (map['workspaceIds'] as List? ?? const []).map((e) => e.toString()).toList();
@@ -631,7 +786,7 @@ class BridgeController extends ChangeNotifier {
   }
 
   void _upsertWorkspace(BridgeWorkspace ws) {
-    final idx = _workspaces.indexWhere((w) => w.id == ws.id);
+    final idx = _workspaces.indexWhere((w) => w.agentId == ws.agentId && w.id == ws.id);
     final next = [..._workspaces];
     if (idx >= 0) {
       next[idx] = ws;
@@ -704,10 +859,42 @@ class BridgeController extends ChangeNotifier {
 
   // ---- High-level User Actions (all sync live to Desktop) ----
 
-  Future<void> refreshSnapshot() async {
+  Future<void> refreshSnapshot({bool includeActiveSession = true}) async {
+    if (_hostConfig == null) return;
+    if (_status != ConnectionStatus.connected || _channel == null) {
+      await connect(manual: true);
+    }
     final snap = await client.fetchSnapshot();
     _applySnapshot(snap);
     await refreshHostAgents();
+    if (includeActiveSession) {
+      await _refreshActiveSessionMessages();
+    }
+  }
+
+  Future<void> _refreshActiveSessionMessages() async {
+    final agentId = _subscribedAgentId;
+    final sid = _subscribedSessionId;
+    if (agentId == null || sid == null || _hostConfig == null) return;
+    try {
+      final page = await client.fetchMessagesPage(agentId, sid, limit: _lastOpenedLimit);
+      final existing = _messagesBySession[sid];
+      if (existing == null || existing.isEmpty) {
+        _messagesBySession[sid] = page.messages;
+        _hasMoreBySession[sid] = page.hasMore;
+        _nextBeforeSeqBySession[sid] = page.nextBeforeSeq;
+      } else {
+        final bySeq = {for (final m in existing) m.seq: m};
+        for (final m in page.messages) {
+          bySeq[m.seq] = m;
+        }
+        final merged = bySeq.values.toList()..sort((a, b) => a.seq.compareTo(b.seq));
+        _messagesBySession[sid] = merged;
+      }
+      notifyListeners();
+    } catch (_) {
+      // Non-fatal: active stream or next tick will recover
+    }
   }
 
   Future<void> refreshHostAgents() async {
@@ -809,6 +996,7 @@ class BridgeController extends ChangeNotifier {
     _subscribedAgentId = session.agentId;
     _subscribedSessionId = session.id;
     _activeSessionId = session.id;
+    _lastOpenedLimit = limit;
     if (_unreadSessionIds.remove(session.id)) {
       _persistUnreadForCurrentHost();
     }
@@ -877,8 +1065,12 @@ class BridgeController extends ChangeNotifier {
     _appendCommittedMessage(session.id, detail);
   }
 
-  Future<void> sendMessage(BridgeSessionSummary session, String text) async {
-    await client.sendMessage(session.agentId, session.id, text);
+  Future<BridgeSessionSummary?> sendMessage(BridgeSessionSummary session, String text) async {
+    final continued = await client.sendMessage(session.agentId, session.id, text);
+    if (continued != null) {
+      _upsertSession(continued);
+    }
+    return continued;
   }
 
   Future<void> cancelSession(BridgeSessionSummary session) async {
@@ -889,6 +1081,20 @@ class BridgeController extends ChangeNotifier {
     await client.respondApproval(approval.agentId, approval.requestId, allow);
     _pendingApprovals = _pendingApprovals.where((a) => a.requestId != approval.requestId).toList();
     notifyListeners();
+  }
+
+  Future<HostTunnelInfo> fetchHostTunnel() async {
+    final info = await client.fetchHostTunnel();
+    _hostTunnel = info;
+    notifyListeners();
+    return info;
+  }
+
+  Future<HostTunnelInfo> updateHostTunnel(TunnelConfig config) async {
+    final info = await client.updateHostTunnel(config);
+    _hostTunnel = info;
+    notifyListeners();
+    return info;
   }
 
   Future<Map<String, dynamic>> transcribeVoice({
@@ -918,6 +1124,7 @@ class BridgeController extends ChangeNotifier {
     _manualDisconnect = true;
     _reconnectTimer?.cancel();
     _pingTimer?.cancel();
+    _pongTimeoutTimer?.cancel();
     _wsSub?.cancel();
     _channel?.sink.close();
     super.dispose();

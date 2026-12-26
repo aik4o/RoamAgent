@@ -206,6 +206,8 @@ struct CodexAdapterState {
     running_threads: RwLock<HashSet<String>>,
     workspace_overrides: RwLock<HashMap<String, String>>,
     followed_sessions: RwLock<HashSet<String>>,
+    last_workspaces: RwLock<HashMap<String, BridgeWorkspace>>,
+    last_sessions: RwLock<HashMap<String, BridgeSessionSummary>>,
     /// Per-thread synthetic seq counter for live committed messages
     live_seq: Mutex<HashMap<String, i64>>,
     notif_tx: mpsc::UnboundedSender<(String, Value)>,
@@ -818,16 +820,18 @@ impl CodexAdapterState {
         Ok(sessions)
     }
 
-    async fn list_workspaces_internal(&self) -> Result<Vec<BridgeWorkspace>, String> {
+    fn list_workspaces_with_sessions(
+        &self,
+        sessions: &[BridgeSessionSummary],
+    ) -> Vec<BridgeWorkspace> {
         let gstate = load_codex_global_state();
-        let sessions = self.list_sessions_internal().await.unwrap_or_default();
         let mut by_ws: HashMap<String, Vec<String>> = HashMap::new();
-        for s in &sessions {
+        for s in sessions {
             if let Some(wid) = &s.workspace_id {
                 by_ws.entry(wid.clone()).or_default().push(s.id.clone());
             }
         }
-        let workspaces = gstate
+        gstate
             .projects
             .into_iter()
             .map(|p| {
@@ -843,8 +847,102 @@ impl CodexAdapterState {
                     updated_at: p.updated_at,
                 }
             })
+            .collect()
+    }
+
+    async fn list_workspaces_internal(&self) -> Result<Vec<BridgeWorkspace>, String> {
+        let sessions = self.list_sessions_internal().await.unwrap_or_default();
+        Ok(self.list_workspaces_with_sessions(&sessions))
+    }
+
+    async fn poll_once(&self) {
+        let Ok(fresh_sessions) = self.list_sessions_internal().await else {
+            return;
+        };
+        let fresh_ws = self.list_workspaces_with_sessions(&fresh_sessions);
+        {
+            let mut prev_ws = self.last_workspaces.write().await;
+            let mut seen_ws = HashSet::new();
+            for w in fresh_ws {
+                seen_ws.insert(w.id.clone());
+                let changed = prev_ws.get(&w.id).map(|old| old != &w).unwrap_or(true);
+                if changed {
+                    prev_ws.insert(w.id.clone(), w.clone());
+                    self.bus
+                        .handle_adapter_frame(
+                            AGENT_ID,
+                            AdapterToHubFrame::GlobalEvent {
+                                event: json!({
+                                    "type": "workspace.upsert",
+                                    "workspace": w,
+                                }),
+                            },
+                        )
+                        .await;
+                }
+            }
+            let removed_ws: Vec<String> = prev_ws
+                .keys()
+                .filter(|k| !seen_ws.contains(*k))
+                .cloned()
+                .collect();
+            for rid in removed_ws {
+                prev_ws.remove(&rid);
+                self.bus
+                    .handle_adapter_frame(
+                        AGENT_ID,
+                        AdapterToHubFrame::GlobalEvent {
+                            event: json!({
+                                "type": "workspace.remove",
+                                "agentId": AGENT_ID,
+                                "workspaceId": rid,
+                            }),
+                        },
+                    )
+                    .await;
+            }
+        }
+
+        let mut prev_s = self.last_sessions.write().await;
+        let mut seen_s = HashSet::new();
+        for s in fresh_sessions {
+            seen_s.insert(s.id.clone());
+            let changed = prev_s.get(&s.id).map(|old| old != &s).unwrap_or(true);
+            if changed {
+                prev_s.insert(s.id.clone(), s.clone());
+                self.bus
+                    .handle_adapter_frame(
+                        AGENT_ID,
+                        AdapterToHubFrame::GlobalEvent {
+                            event: json!({
+                                "type": "session.upsert",
+                                "session": s,
+                            }),
+                        },
+                    )
+                    .await;
+            }
+        }
+        let removed_s: Vec<String> = prev_s
+            .keys()
+            .filter(|k| !seen_s.contains(*k))
+            .cloned()
             .collect();
-        Ok(workspaces)
+        for rid in removed_s {
+            prev_s.remove(&rid);
+            self.bus
+                .handle_adapter_frame(
+                    AGENT_ID,
+                    AdapterToHubFrame::GlobalEvent {
+                        event: json!({
+                            "type": "session.remove",
+                            "agentId": AGENT_ID,
+                            "sessionId": rid,
+                        }),
+                    },
+                )
+                .await;
+        }
     }
 
     async fn fetch_thread_messages(
@@ -925,11 +1023,25 @@ impl CodexAdapterState {
     async fn handle_rpc(&self, method: &str, params: Value) -> Result<Value, String> {
         match method {
             "listWorkspaces" => {
-                let ws = self.list_workspaces_internal().await?;
+                let mut cached: Vec<BridgeWorkspace> =
+                    self.last_workspaces.read().await.values().cloned().collect();
+                let ws = if !cached.is_empty() {
+                    cached.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| a.title.cmp(&b.title)));
+                    cached
+                } else {
+                    self.list_workspaces_internal().await?
+                };
                 serde_json::to_value(ws).map_err(|e| e.to_string())
             }
             "listSessions" => {
-                let ss = self.list_sessions_internal().await?;
+                let mut cached: Vec<BridgeSessionSummary> =
+                    self.last_sessions.read().await.values().cloned().collect();
+                let ss = if !cached.is_empty() {
+                    cached.sort_by(|a, b| b.pinned.cmp(&a.pinned).then_with(|| b.updated_at.cmp(&a.updated_at)));
+                    cached
+                } else {
+                    self.list_sessions_internal().await?
+                };
                 serde_json::to_value(ss).map_err(|e| e.to_string())
             }
             "listPendingApprovals" => Ok(json!([])),
@@ -949,6 +1061,10 @@ impl CodexAdapterState {
                 .await
                 .map_err(|e| e.to_string())??;
 
+                self.last_workspaces
+                    .write()
+                    .await
+                    .insert(ws.id.clone(), ws.clone());
                 self.bus
                     .handle_adapter_frame(
                         AGENT_ID,
@@ -1034,6 +1150,10 @@ impl CodexAdapterState {
                         model: None,
                     });
 
+                self.last_sessions
+                    .write()
+                    .await
+                    .insert(summary.id.clone(), summary.clone());
                 self.bus
                     .handle_adapter_frame(
                         AGENT_ID,
@@ -1439,9 +1559,26 @@ pub fn spawn_codex_adapter(bus: Arc<HubBus>) {
             running_threads: RwLock::new(HashSet::new()),
             workspace_overrides: RwLock::new(HashMap::new()),
             followed_sessions: RwLock::new(HashSet::new()),
+            last_workspaces: RwLock::new(HashMap::new()),
+            last_sessions: RwLock::new(HashMap::new()),
             live_seq: Mutex::new(HashMap::new()),
             notif_tx,
         });
+
+        // Pre-populate initial workspace & session maps so background poller only broadcasts real diffs
+        if let Ok(initial) = state.list_sessions_internal().await {
+            let initial_ws = state.list_workspaces_with_sessions(&initial);
+            {
+                let mut ws_map = state.last_workspaces.write().await;
+                for w in initial_ws {
+                    ws_map.insert(w.id.clone(), w);
+                }
+            }
+            let mut s_map = state.last_sessions.write().await;
+            for s in initial {
+                s_map.insert(s.id.clone(), s);
+            }
+        }
 
         let descriptor = AgentDescriptor {
             id: AGENT_ID.to_string(),
@@ -1470,6 +1607,17 @@ pub fn spawn_codex_adapter(bus: Arc<HubBus>) {
         tokio::spawn(async move {
             while let Some((method, params)) = notif_rx.recv().await {
                 notif_state.handle_notification(&method, params).await;
+            }
+        });
+
+        // Background live sync poller for desktop-side Codex project/session changes
+        let poll_state = Arc::clone(&state);
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(4));
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                poll_state.poll_once().await;
             }
         });
 

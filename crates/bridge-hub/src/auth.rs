@@ -31,11 +31,14 @@ pub struct PairedDeviceView {
 #[derive(Debug, Serialize, Deserialize)]
 struct PersistedAuth {
     version: u8,
+    #[serde(default)]
+    relay_secret: Option<String>,
     devices: Vec<PairedDevice>,
 }
 
 struct Inner {
     pair_token: String,
+    relay_secret: String,
     devices: Vec<PairedDevice>,
 }
 
@@ -79,22 +82,36 @@ fn ct_eq(a: &str, b: &str) -> bool {
 impl PairingAuthStore {
     pub fn new(persist_path: Option<PathBuf>) -> Self {
         let mut devices = Vec::new();
+        let mut relay_secret: Option<String> = None;
         if let Some(ref p) = persist_path {
             if let Ok(raw) = fs::read_to_string(p) {
                 if let Ok(parsed) = serde_json::from_str::<PersistedAuth>(&raw) {
                     if parsed.version == 1 {
                         devices = parsed.devices;
+                        relay_secret = parsed.relay_secret.filter(|s| !s.trim().is_empty());
                     }
                 }
             }
         }
-        Self {
+        let generated_relay = relay_secret.is_none();
+        let relay_secret = relay_secret.unwrap_or_else(|| random_base64url(32));
+        let store = Self {
             persist_path,
             inner: RwLock::new(Inner {
                 pair_token: random_base64url(24),
+                relay_secret,
                 devices,
             }),
+        };
+        if generated_relay {
+            let guard = store.inner.read().unwrap();
+            store.save_locked(&guard.devices, &guard.relay_secret);
         }
+        store
+    }
+
+    pub fn relay_secret(&self) -> String {
+        self.inner.read().unwrap().relay_secret.clone()
     }
 
     pub fn pair_token(&self) -> String {
@@ -146,7 +163,7 @@ impl PairingAuthStore {
         });
         // Rotate QR pair token after pairing succeeds.
         guard.pair_token = random_base64url(24);
-        self.save_locked(&guard.devices);
+        self.save_locked(&guard.devices, &guard.relay_secret);
         Some((device_id, token))
     }
 
@@ -166,24 +183,44 @@ impl PairingAuthStore {
         None
     }
 
+    /// Look up a paired device by its non-secret E2EE key identifier and return
+    /// `(device_id, master_key_32b)` without ever sending any raw token on the wire.
+    pub fn resolve_e2ee_device(&self, key_id: &str) -> Option<(String, [u8; 32])> {
+        if key_id.is_empty() {
+            return None;
+        }
+        let mut guard = self.inner.write().unwrap();
+        let relay = guard.relay_secret.clone();
+        for device in &mut guard.devices {
+            let expected_kid = crate::e2ee::derive_device_key_id(&device.token_hash);
+            if ct_eq(&expected_kid, key_id) {
+                device.last_seen_at = now_ms();
+                let master = crate::e2ee::derive_device_master_key(&device.token_hash, &relay);
+                return Some((device.id.clone(), master));
+            }
+        }
+        None
+    }
+
     pub fn revoke_device(&self, device_id: &str) -> bool {
         let mut guard = self.inner.write().unwrap();
         let before = guard.devices.len();
         guard.devices.retain(|d| d.id != device_id);
         if guard.devices.len() != before {
-            self.save_locked(&guard.devices);
+            self.save_locked(&guard.devices, &guard.relay_secret);
             return true;
         }
         false
     }
 
-    fn save_locked(&self, devices: &[PairedDevice]) {
+    fn save_locked(&self, devices: &[PairedDevice], relay_secret: &str) {
         if let Some(ref path) = self.persist_path {
             if let Some(parent) = path.parent() {
                 let _ = fs::create_dir_all(parent);
             }
             let payload = PersistedAuth {
                 version: 1,
+                relay_secret: Some(relay_secret.to_string()),
                 devices: devices.to_vec(),
             };
             if let Ok(json) = serde_json::to_string_pretty(&payload) {

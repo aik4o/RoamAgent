@@ -10,6 +10,7 @@ class AppSettings extends ChangeNotifier {
   static const _kDefaultAgentId = 'ab_setting_default_agent_id';
   static const _kVoiceLanguage = 'ab_setting_voice_language';
   static const _kCollapsedWorkspaces = 'ab_setting_collapsed_workspaces';
+  static const _kSidebarSortMode = 'ab_setting_sidebar_sort_mode';
 
   static const _deviceChannel = MethodChannel('agent_bridge/device');
 
@@ -34,6 +35,9 @@ class AppSettings extends ChangeNotifier {
   Set<String> _collapsedWorkspaces = <String>{};
   bool isWorkspaceCollapsed(String key) => _collapsedWorkspaces.contains(key);
 
+  String _sidebarSortMode = 'project';
+  String get sidebarSortMode => _sidebarSortMode;
+
   Future<void> load() async {
     final prefs = await SharedPreferences.getInstance();
     final themeStr = prefs.getString(_kThemeMode) ?? 'system';
@@ -48,6 +52,8 @@ class AppSettings extends ChangeNotifier {
     _defaultAgentId = prefs.getString(_kDefaultAgentId) ?? '';
     _voiceLanguage = prefs.getString(_kVoiceLanguage) ?? 'auto';
     _collapsedWorkspaces = (prefs.getStringList(_kCollapsedWorkspaces) ?? const <String>[]).toSet();
+    final sortRaw = prefs.getString(_kSidebarSortMode) ?? 'project';
+    _sidebarSortMode = sortRaw == 'recent' ? 'recent' : 'project';
     await _applyKeepScreenOn(_keepScreenOn);
     notifyListeners();
   }
@@ -122,6 +128,15 @@ class AppSettings extends ChangeNotifier {
     notifyListeners();
     final prefs = await SharedPreferences.getInstance();
     await prefs.setStringList(_kCollapsedWorkspaces, _collapsedWorkspaces.toList());
+  }
+
+  Future<void> setSidebarSortMode(String mode) async {
+    final normalized = mode == 'recent' ? 'recent' : 'project';
+    if (_sidebarSortMode == normalized) return;
+    _sidebarSortMode = normalized;
+    notifyListeners();
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_kSidebarSortMode, normalized);
   }
 
   Future<void> _applyKeepScreenOn(bool enabled) async {

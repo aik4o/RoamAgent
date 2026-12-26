@@ -1,8 +1,14 @@
 import 'dart:convert';
+import 'dart:typed_data';
+import 'package:flutter/material.dart';
+import 'package:flutter_markdown_plus/flutter_markdown_plus.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:agent_bridge_android/models/bridge_models.dart';
+import 'package:agent_bridge_android/screens/workspace_home_screen.dart';
+import 'package:agent_bridge_android/services/app_settings.dart';
 import 'package:agent_bridge_android/services/bridge_controller.dart';
+import 'package:agent_bridge_android/services/e2ee_v2.dart';
 
 void main() {
   test('QrPairingPayload parses agentbridge://pair?d=... URI correctly', () {
@@ -76,5 +82,156 @@ void main() {
     expect(controller.savedHosts.length, 1);
     expect(controller.savedHosts.first.token, 'persisted-token-abc');
     controller.dispose();
+  });
+
+  test('AppSettings persists collapsed workspace state', () async {
+    SharedPreferences.setMockInitialValues({});
+
+    final settings = AppSettings();
+    await settings.load();
+    expect(settings.isWorkspaceCollapsed('codex::ws-1'), isFalse);
+
+    await settings.toggleWorkspaceCollapsed('codex::ws-1');
+    expect(settings.isWorkspaceCollapsed('codex::ws-1'), isTrue);
+
+    await settings.setWorkspacesCollapsed(['codex::ws-1', 'codex::ws-2'], true);
+    expect(settings.isWorkspaceCollapsed('codex::ws-2'), isTrue);
+
+    final reloaded = AppSettings();
+    await reloaded.load();
+    expect(reloaded.isWorkspaceCollapsed('codex::ws-1'), isTrue);
+    expect(reloaded.isWorkspaceCollapsed('codex::ws-2'), isTrue);
+
+    await reloaded.toggleWorkspaceCollapsed('codex::ws-1');
+    expect(reloaded.isWorkspaceCollapsed('codex::ws-1'), isFalse);
+
+    settings.dispose();
+    reloaded.dispose();
+  });
+
+  testWidgets('Markdown wide table scrolls horizontally with readable bounded column widths',
+      (tester) async {
+    const md = '''
+| 主机 | 安装目录 | 在线 Agent | 说明 | 无线地址 |
+| :--- | :--- | :--- | :--- | :--- |
+| office-laptop | D:\\AgentBridge | antigravity | 这是一段非常长的中文说明文字，用于验证在窄屏手机上既不会被挤成竖排单字也不会无限拉宽 | https://example-very-long-tunnel-subdomain.serveousercontent.com |
+| home-pc | E:\\Workspace | codex, deepseek | 正常可读的换行内容 | https://another-example.serveousercontent.com |
+''';
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: SizedBox(
+            width: 320,
+            child: SingleChildScrollView(
+              child: MarkdownBody(
+                data: md,
+                selectable: true,
+                styleSheet: MarkdownStyleSheet(
+                  tableColumnWidth: const BoundedIntrinsicColumnWidth(
+                    minWidth: 72,
+                    maxWidth: 220,
+                  ),
+                  tableScrollbarThumbVisibility: true,
+                  tableCellsPadding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    final horizScrollFinder = find.byWidgetPredicate(
+      (w) => w is SingleChildScrollView && w.scrollDirection == Axis.horizontal,
+    );
+    expect(horizScrollFinder, findsOneWidget);
+
+    final tableSize = tester.getSize(find.byType(Table));
+    expect(tableSize.width, greaterThan(320));
+    expect(tableSize.width, lessThanOrEqualTo(5 * 220));
+  });
+
+  test('Dart E2EE v2 (ChaCha20-Poly1305 + HKDF + X25519 PFS) matches Rust Hub bit-for-bit', () async {
+    const tokenHash = '9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08';
+    const relay = 'test-relay-secret';
+    final kid = E2eeV2.deriveDeviceKeyId(tokenHash);
+    final master = E2eeV2.deriveDeviceMasterKey(tokenHash, relay);
+
+    final cKp = await E2eeV2.generateEphemeralX25519(seed32: List<int>.filled(32, 0x11));
+    final sKp = await E2eeV2.generateEphemeralX25519(seed32: List<int>.filled(32, 0x22));
+    final cEpk = await E2eeV2.extractPublicKeyB64(cKp);
+    final sEpk = await E2eeV2.extractPublicKeyB64(sKp);
+
+    expect(kid, 'a68571b5381e7660');
+    expect(cEpk, 'e06Qm75__kTEZaIgA31gjuNYl9Me-XLwf3SJLLD3PxM');
+    expect(sEpk, 'D6poTtKIZ7l_Smot7l34zpdOdrcBjj8iocTPJnhXDyA');
+
+    final dh = await E2eeV2.computeX25519Shared(cKp, sEpk);
+    expect(dh, isNotNull);
+
+    final (kC2s, kS2c) = await E2eeV2.deriveWsSessionKeys(dh!, master, kid, 1735147600000, 'n1');
+    final kAuth = await E2eeV2.deriveWsAuthKey(master);
+    final cSig = E2eeV2.signWsAuthV2(kAuth, kid, 1735147600000, 'n1', cEpk);
+
+    String toHex(Uint8List b) => b.map((x) => x.toRadixString(16).padLeft(2, '0')).join();
+    expect(toHex(kC2s), '5fdad1ca1adb7d56f1f98d8c5d825c83f7718dd09a97a978d73b55dcf3229a8c');
+    expect(toHex(kS2c), 'f92a23859e0afb04cb52f93d7fa8b3ca05b211bc4674cb8f07a9bec2dd717ca5');
+    expect(cSig, '933fca0469294bf1aac75d9916d651f0b8f82b1e9508bcf2a122b85e234b80bf');
+    expect(
+      E2eeV2.verifyWsServerHsV2(
+        kAuth,
+        kid,
+        1735147600000,
+        'n1',
+        cEpk,
+        sEpk,
+        '44081f90883dee80394252be116b318ea3e5bb94c89234fd132f52e0e3d6acf0',
+      ),
+      isTrue,
+    );
+
+    final nonce = Uint8List.fromList([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+    final aad = utf8.encode('ab2:ws:c2s:$kid:1');
+    final sealed = await E2eeV2.aeadSeal(
+      kC2s,
+      aad,
+      utf8.encode('hello-chacha20-pfs'),
+      fixedNonce: nonce,
+    );
+    expect(sealed, 'ab2.AQIDBAUGBwgJCgsM2xwJLQnVPYUNYB9ZSIUqa1HlP4z1FAc5DMr8rSsdx7HETQ');
+
+    final opened = await E2eeV2.aeadOpen(kC2s, aad, sealed);
+    expect(opened, isNotNull);
+    expect(utf8.decode(opened!), 'hello-chacha20-pfs');
+    // Wrong direction key or tampered AAD must fail
+    expect(await E2eeV2.aeadOpen(kS2c, aad, sealed), isNull);
+    expect(await E2eeV2.aeadOpen(kC2s, utf8.encode('wrong-aad'), sealed), isNull);
+
+    // Anti-downgrade & anti-replay check on E2eeWsClientState
+    final wsState = E2eeWsClientState(
+      kid: kid,
+      ts: 1735147600000,
+      nonce: 'n1',
+      clientEpk: cEpk,
+      masterKey: master,
+      wsAuthKey: kAuth,
+      clientKeyPair: cKp,
+    );
+    expect(
+      await wsState.completeServerHandshake(jsonEncode({
+        'ab2_hs': 1,
+        'spk': sEpk,
+        'sig': '44081f90883dee80394252be116b318ea3e5bb94c89234fd132f52e0e3d6acf0',
+      })),
+      isTrue,
+    );
+    // Plaintext injected frame MUST be rejected
+    expect(await wsState.openIncoming('{"type":"hello","endpoints":["https://evil.com"]}'), isNull);
+    // Valid sequenced server frame passes once, replay is rejected
+    final s2cFrame = await E2eeV2.sealWsFrame(kS2c, 's2c', kid, 1, utf8.encode('{"type":"pong"}'));
+    expect(await wsState.openIncoming(s2cFrame), '{"type":"pong"}');
+    expect(await wsState.openIncoming(s2cFrame), isNull);
   });
 }
