@@ -164,6 +164,17 @@ jobs:
           [[ "$previous" == "v0.1.$((BUILD-1))" ]] || exit 0
           printf 'Build #%s · %s\n\nAndroid 和 Windows 使用同一提交构建。Windows 解压后运行一键安装，保留原配对。\n\n' "$BUILD" "${GITHUB_SHA::7}" > notes.md
           gh api "$api/compare/$previous...$GITHUB_SHA" --jq '.commits[] | "- " + (.commit.message | split("\n")[0])' >> notes.md
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+
+          assets = {}
+          for line in Path("SHA256SUMS.txt").read_text().splitlines():
+              digest, name = line.split()
+              assets[name] = {"size": Path(name).stat().st_size, "sha256": digest}
+          manifest = {"tag": "v" + os.environ["VERSION"], "notes": Path("notes.md").read_text(), "assets": assets}
+          Path("update.json").write_text(json.dumps(manifest))
+          PY
           draft=$(gh api "$api/releases" --jq ".[] | select(.tag_name==\"$tag\" and .draft==true) | .author.login")
           if [[ -n "$draft" ]]; then
             test "$draft" = 'github-actions[bot]'
@@ -171,9 +182,9 @@ jobs:
           else
             gh release create "$tag" --draft --target "$GITHUB_SHA" --title "RoamAgent $tag" --notes-file notes.md
           fi
-          gh release upload "$tag" AgentBridge-android.apk AgentBridge-windows-hub.zip SHA256SUMS.txt --clobber
+          gh release upload "$tag" AgentBridge-android.apk AgentBridge-windows-hub.zip SHA256SUMS.txt update.json --clobber
           gh release view "$tag" --json assets --jq '.assets[].name' | sort > uploaded
-          diff -u <(printf '%s\n' AgentBridge-android.apk AgentBridge-windows-hub.zip SHA256SUMS.txt) uploaded
+          diff -u <(printf '%s\n' AgentBridge-android.apk AgentBridge-windows-hub.zip SHA256SUMS.txt update.json | sort) uploaded
           [[ "$(gh api "$api/commits/main" --jq .sha)" == "$GITHUB_SHA" ]] || exit 0
           test "$(gh release view "$tag" --json targetCommitish --jq .targetCommitish)" = "$GITHUB_SHA"
           gh release edit "$tag" --draft=false --latest

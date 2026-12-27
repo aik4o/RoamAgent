@@ -10,9 +10,9 @@ Status: implemented
 
 [发布工作流](../../../../.github/workflows/android-auto-release.yml)在 main 推送时执行，每小时第 17 分钟检查漏发，也支持手动触发。以最新正式版的补丁号加一作为下一版和 Android 构建号。比较提交、串行发布，同一提交重复检查时跳过构建。
 
-仅发布任务接收仓库的 Actions Secrets `ANDROID_KEYSTORE_BASE64` 与 `ANDROID_STORE_PASS`。APK 使用 v0.1.107 对应证书签名，核对指纹、应用 ID、版本号和 Windows 清单。两个安装包和 SHA-256 清单齐全才公开草稿。
+仅发布任务接收仓库的 Actions Secrets `ANDROID_KEYSTORE_BASE64` 与 `ANDROID_STORE_PASS`。APK 使用 v0.1.107 对应证书签名，核对指纹、应用 ID、版本号和 Windows 清单。两个安装包、SHA-256 清单和[更新清单](../bug-fix/2026-12-27-release-download.md)齐全才公开草稿。
 
-[Windows 更新器](../../../../scripts/update-windows.ps1)按当前用户运行，校验 GitHub 提供的固定仓库资产地址和摘要，解压到独立目录。保留配对、原目录和无关插件配置。启动校验失败恢复旧 Hub、插件路径和登录入口。更新器不在开发机上编译或发布。
+[Windows 更新器](../../../../scripts/update-windows.ps1)按当前用户运行，按版本从固定仓库下载并校验大小和摘要，解压到独立目录。保留配对、原目录和无关插件配置。启动校验失败恢复旧 Hub、插件路径和登录入口。更新器不在开发机上编译或发布。
 
 ## Alternatives considered
 

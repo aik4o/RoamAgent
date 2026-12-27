@@ -154,7 +154,7 @@ def check_agent_notes(errors: list[str]) -> None:
         if len(lines) < 4:
             errors.append(f"Agent Note 内容过短: {rel_full}")
             continue
-        if not lines[0].startswith("# Agent Note: "):
+        if not re.match(r"^# Agent Note: \S", lines[0]):
             errors.append(f"第 1 行必须以 '# Agent Note: ' 开头: {rel_full}")
         if lines[1].strip() != "":
             errors.append(f"第 2 行必须为空行: {rel_full}")
@@ -173,25 +173,30 @@ def check_agent_notes(errors: list[str]) -> None:
                 errors.append(f"archived/ 下第 4 行必须为 'Archived: YYYY-MM-DD': {rel_full}")
             continue
 
-        h2 = set(extract_h2_headings("\n".join(lines)))
+        body = strip_code_fences("\n".join(lines))
+        body = re.sub(r"<!--.*?-->", "", body, flags=re.DOTALL)
+        if lines[3] or sum(line.startswith("Status:") for line in body.splitlines()) != 1:
+            errors.append(f"Status 必须唯一且第 4 行须为空行: {rel_full}")
+        sections = re.split(r"^## ([^\n]*)$", body, flags=re.MULTILINE)
+        headings = [name.strip() for name in sections[1::2]]
+        if headings[:1] != ["Problem"]:
+            errors.append(f"Agent Note 首节必须为 Problem: {rel_full}")
+        required = {"Problem", "Alternatives considered"}
         if lifecycle == "proposed":
-            required = {"Problem", "Proposal", "Alternatives considered", "Acceptance criteria", "Risks"}
-            missing = required - h2
-            if missing:
-                errors.append(f"proposed Agent Note 缺少必备章节 {sorted(missing)}: {rel_full}")
+            required.update({"Proposal", "Acceptance criteria", "Risks"})
         elif lifecycle == "implemented":
-            required = {"Problem", "Decision", "Alternatives considered", "Consequences"}
-            missing = required - h2
-            if missing:
-                errors.append(f"implemented Agent Note 缺少必备章节 {sorted(missing)}: {rel_full}")
-            forbidden = {"Proposal", "Plan", "Migration plan", "Acceptance criteria"} & h2
-            if forbidden:
-                errors.append(f"implemented Agent Note 禁止残留提案期章节 {sorted(forbidden)}: {rel_full}")
-        elif lifecycle == "rejected":
-            required = {"Problem", "Proposal", "Alternatives considered"}
-            missing = required - h2
-            if missing:
-                errors.append(f"rejected Agent Note 缺少必备章节 {sorted(missing)}: {rel_full}")
+            required.update({"Decision", "Consequences"})
+            for title in headings:
+                if re.match(r"^(Proposal|Plan|Migration plan|Acceptance criteria)\b", title, re.I):
+                    errors.append(f"implemented Agent Note 禁止残留提案期章节 {title}: {rel_full}")
+        else:
+            required.add("Proposal")
+        missing = required.difference(headings)
+        if missing:
+            errors.append(f"{lifecycle} Agent Note 缺少必备章节 {sorted(missing)}: {rel_full}")
+        for title, content in zip(headings, sections[2::2]):
+            if title in required and not content.strip():
+                errors.append(f"Agent Note 必备章节 {title} 缺少正文: {rel_full}")
 
 
 def check_postmortems(errors: list[str]) -> None:

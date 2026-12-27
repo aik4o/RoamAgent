@@ -6,7 +6,7 @@ $ErrorActionPreference = 'Stop'
 $task = 'RoamAgent-Update-' + [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 $root = Split-Path -Parent $PSScriptRoot
 $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
-$api = 'https://api.github.com/repos/aik4o/RoamAgent/releases/latest'
+$releases = 'https://github.com/aik4o/RoamAgent/releases'
 $port = 19527
 
 function Register-RoamUpdate([string]$ScriptFile) {
@@ -56,14 +56,15 @@ if ($Register) {
 }
 $ProgressPreference = 'SilentlyContinue'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-$release = Invoke-RestMethod -Uri $api -Headers @{Accept='application/vnd.github+json'; 'User-Agent'='RoamAgent-Windows'} -TimeoutSec 30
-if ($release.draft -or $release.prerelease -or $release.tag_name -cnotmatch '^v(0\.1\.[1-9][0-9]{0,7})$') { throw 'Not a stable release' }
+$response = Invoke-WebRequest -UseBasicParsing -Uri "$releases/latest/download/update.json" -TimeoutSec 30
+$release = [Text.Encoding]::UTF8.GetString($response.RawContentStream.ToArray()) | ConvertFrom-Json
+if ($release.tag -isnot [string] -or $release.tag -cnotmatch '^v(0\.1\.[1-9][0-9]{0,7})\z') { throw 'Not a stable release' }
 $next = $Matches[1]
 if ([version]$next -le [version]$local) { Write-Output "Installed $local, latest $next"; return }
 $zipName = 'AgentBridge-windows-hub.zip'
-$asset = @($release.assets | Where-Object { $_.name -ceq $zipName })
-$url = "https://github.com/aik4o/RoamAgent/releases/download/v$next/$zipName"
-if ($asset.Count -ne 1 -or $asset[0].browser_download_url -cne $url -or $asset[0].digest -notmatch '^sha256:[a-f0-9]{64}$') {
+$asset = $release.assets.$zipName
+$url = "$releases/download/v$next/$zipName"
+if ($asset.sha256 -isnot [string] -or $asset.sha256 -cnotmatch '^[a-f0-9]{64}\z' -or [long]$asset.size -le 0) {
   throw 'Missing verified Windows asset'
 }
 if ($CheckOnly) { Write-Output "Available $next for $local"; return }
@@ -79,7 +80,9 @@ $dest = Join-Path $base ("v$next-" + [guid]::NewGuid().ToString('N').Substring(0
 $zip = Join-Path $env:TEMP ([guid]::NewGuid().ToString('N') + '.zip')
 try {
   Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $zip -TimeoutSec 180
-  if ('sha256:' + (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne $asset[0].digest) { throw 'Windows archive checksum mismatch' }
+  if ((Get-Item -LiteralPath $zip).Length -ne [long]$asset.size -or (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne $asset.sha256) {
+    throw 'Windows archive checksum mismatch'
+  }
   Add-Type -AssemblyName System.IO.Compression.FileSystem
   [IO.Compression.ZipFile]::ExtractToDirectory($zip, $dest)
 } finally {

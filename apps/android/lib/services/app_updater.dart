@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'package:crypto/crypto.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
@@ -11,7 +12,7 @@ class AppUpdateRelease {
   final String apkDownloadUrl;
   final int apkSizeBytes;
   final int remoteBuildNumber;
-  final String publishedAt;
+  final String apkSha256;
 
   const AppUpdateRelease({
     required this.tagName,
@@ -20,7 +21,7 @@ class AppUpdateRelease {
     required this.apkDownloadUrl,
     required this.apkSizeBytes,
     required this.remoteBuildNumber,
-    required this.publishedAt,
+    required this.apkSha256,
   });
 
   String get formattedSize {
@@ -49,6 +50,8 @@ class AppUpdater {
     defaultValue: '',
   );
 
+  static const _releases = 'https://github.com/$githubRepo/releases';
+  static const _apkName = 'AgentBridge-android.apk';
   static String? _dismissedTagThisSession;
 
   static Future<(String versionName, int buildNumber)> currentVersionInfo() async {
@@ -105,51 +108,29 @@ class AppUpdater {
     final httpClient = client ?? http.Client();
     final shouldClose = client == null;
     try {
-      final uri = Uri.parse('https://api.github.com/repos/$githubRepo/releases/latest');
       final res = await httpClient.get(
-        uri,
-        headers: const {
-          'Accept': 'application/vnd.github+json',
-          'User-Agent': 'RoamAgentAndroid/1.0',
-        },
+        Uri.parse('$_releases/latest/download/update.json'),
+        headers: const {'User-Agent': 'RoamAgentAndroid/1.0'},
       ).timeout(const Duration(seconds: 10));
-      if (res.statusCode != 200) return null;
-
-      final data = jsonDecode(res.body);
-      if (data is! Map<String, dynamic>) return null;
-      final tag = (data['tag_name'] ?? '').toString().trim();
-      final title = (data['name'] ?? tag).toString().trim();
-      final notes = (data['body'] ?? '').toString().trim();
-      final publishedAt = (data['published_at'] ?? '').toString().trim();
-
-      final assets = (data['assets'] as List? ?? const []).whereType<Map>();
-      String apkUrl = '';
-      int apkSize = 0;
-      for (final asset in assets) {
-        final name = (asset['name'] ?? '').toString().toLowerCase();
-        if (name.endsWith('.apk')) {
-          apkUrl = (asset['browser_download_url'] ?? '').toString().trim();
-          apkSize = (asset['size'] as num?)?.toInt() ?? 0;
-          break;
-        }
+      if (res.statusCode != 200) {
+        throw HttpException('更新清单请求失败 (HTTP ${res.statusCode})');
       }
-      if (tag.isEmpty || apkUrl.isEmpty) return null;
-
-      // Extract trailing build number from tags like `v0.1.105` or `Build #105`
-      int remoteBuild = 0;
-      final buildMatch = RegExp(r'Build\s*#(\d+)').firstMatch(notes);
-      if (buildMatch != null) {
-        remoteBuild = int.tryParse(buildMatch.group(1) ?? '') ?? 0;
-      } else {
-        final parts = parseVersionParts(tag);
-        if (parts.length >= 3 && parts[2] > 0) {
-          remoteBuild = parts[2];
-        }
+      final data = jsonDecode(utf8.decode(res.bodyBytes)) as Map<String, dynamic>;
+      final tag = data['tag'];
+      final asset = data['assets']?[_apkName];
+      final apkSize = asset?['size'];
+      final digest = asset?['sha256'];
+      if (tag is! String || !RegExp(r'^v0\.1\.[1-9][0-9]{0,7}$').hasMatch(tag) ||
+          apkSize is! int || apkSize <= 0 ||
+          digest is! String || !RegExp(r'^[a-f0-9]{64}$').hasMatch(digest)) {
+        throw const FormatException('更新清单无效');
       }
 
+      final notes = (data['notes'] as String? ?? '').trim();
+      final remoteBuild = parseVersionParts(tag)[2];
       final (localVer, localBuild) = await currentVersionInfo();
       if (bakedCommitSha.isNotEmpty &&
-          title.contains(bakedCommitSha) &&
+          notes.startsWith('Build #$remoteBuild · $bakedCommitSha') &&
           remoteBuild <= localBuild) {
         return null;
       }
@@ -164,15 +145,13 @@ class AppUpdater {
 
       return AppUpdateRelease(
         tagName: tag,
-        title: title.isNotEmpty ? title : tag,
+        title: 'RoamAgent $tag',
         notes: notes,
-        apkDownloadUrl: apkUrl,
+        apkDownloadUrl: '$_releases/download/$tag/$_apkName',
         apkSizeBytes: apkSize,
         remoteBuildNumber: remoteBuild,
-        publishedAt: publishedAt,
+        apkSha256: digest,
       );
-    } catch (_) {
-      return null;
     } finally {
       if (shouldClose) httpClient.close();
     }
@@ -214,10 +193,14 @@ class AppUpdater {
       } finally {
         await sink.close();
       }
-      if (received < 1024 * 100) {
-        throw Exception('下载的安装包不完整，请重试');
+      if (received < 1024 * 100 || received != release.apkSizeBytes ||
+          (await sha256.bind(file.openRead()).first).toString() != release.apkSha256) {
+        throw Exception('安装包大小或校验值不符，请重试');
       }
       return targetPath;
+    } catch (_) {
+      if (await file.exists()) await file.delete();
+      rethrow;
     } finally {
       client.close();
     }
@@ -231,7 +214,17 @@ class AppUpdater {
     BuildContext context, {
     bool manual = false,
   }) async {
-    final release = await checkLatestRelease();
+    final AppUpdateRelease? release;
+    try {
+      release = await checkLatestRelease();
+    } catch (_) {
+      if (manual && context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('检查更新失败，请稍后重试')),
+        );
+      }
+      return;
+    }
     if (!context.mounted) return;
     if (release == null) {
       if (manual) {

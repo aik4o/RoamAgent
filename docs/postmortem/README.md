@@ -14,3 +14,4 @@
 | [0006](0006-session-options-writer.md) | Codex 设置读取争抢写入权 | 只读查询与下一轮选项分离 |
 | [0007](0007-cli-retention.md) | CLI 启动清理其他项目的历史 | 隔离配置与进程级保留参数 |
 | [0008](0008-opencode-background-sync.md) | OpenCode 后台列举超时 | 区分自动代理与用户设置，验证连续同步 |
+| [0010](0010-release-rate-limit.md) | GitHub 匿名 API 限流阻断查更新 | 两端按固定地址读清单并校验指定版本的安装包 |

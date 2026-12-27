@@ -4,6 +4,7 @@ RoamAgent（AgentBridge）是面向电脑原生桌面 AI Agent 的移动端双�
 
 ## 不可逾越红线
 
+- **改动范围**：用户明确要求的改动和必要的小修可直接做。超出要求的大改必须先说明原因、范围和影响，征得用户同意后再动手。
 - **严禁调整或格式化无关代码**：仅做最小化精准改动，绝不对未修改的代码行重新排版、重排导入或全局格式化。
 - **桌面 Agent 接口**：本项目长期允许使用公开和未公开接口，无需按接口或用途另行授权。遵守身份验证与用户权限边界，保护凭证，按[防御性模式清单](docs/defensive-patterns.md)处理本机通信。
 - **严禁明文降级 E2EE v2**：已协商 E2EE v2 的 WebSocket 与 RPC 通道禁止回退明文，且必须严格校验单调递增序号防重放。
@@ -52,5 +53,5 @@ python scripts/verify_docs.py
 - **引入新领域概念或重命名核心术语**：先登记到 [docs/glossary.md](docs/glossary.md)，全仓统一用词。
 - **做出有取舍的设计决策或否决某技术路线**：同一次提交新增或更新 `.agents/notes/`（纯样式微调或机械改动免写）。
 - **修完隐蔽、高代价或系统性 Bug**：补充一篇 `docs/postmortem/` 复盘，并把新护栏沉淀到 [docs/defensive-patterns.md](docs/defensive-patterns.md) 或自动化测试。
-- **用户提出的优化与后续更正**：按主题在 Agent Notes 记录最终要求、处理结果、验收证据和未验证项，沿用[移动端验收记录](.agents/notes/implemented/testing/2026-12-27-mobile-regression.md)的写法。不得收录私聊原文、设备标识或密钥。
+- **用户提出的优化与后续更正**：按[记录规范](.agents/notes/README.md)在同一改动中更新对应主题。交付前逐项核对为什么改、怎么改、放弃了什么、实际效果和代价，注明验证依据与未验证项。不得收录私聊原文、设备标识或密钥。
 - **用户可感知的功能新增、修复或破坏性变更**：当次同步追加到 [CHANGELOG.md](CHANGELOG.md) 的 `Unreleased` 段落。

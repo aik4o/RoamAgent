@@ -1,6 +1,6 @@
 # Agent Notes（决策与变更动机记录）
 
-本目录专门承载代码和现行文档无法承载的内容：**为什么做出这项决定、否决了哪些替代方案，以及这项取舍的代价与收益**。规范参考 DeepSeek Harness 的 Agent Note 机制，由 [`scripts/verify_docs.py`](../../scripts/verify_docs.py) 强制校验格式。
+本目录专门承载代码和现行文档无法承载的内容：**为什么做出这项决定、否决了哪些替代方案，以及这项取舍的代价与收益**。规范参考 [DeepSeek Harness 的 Agent Note 机制](https://github.com/deepseek-ai/deepseek-harness/blob/master/.agents/notes/README.md)，由 [`scripts/verify_docs.py`](../../scripts/verify_docs.py) 强制校验格式。
 
 ## 目录双轴编码：`{生命周期}/{类别}/YYYY-MM-DD-主题.md`
 
@@ -22,12 +22,12 @@
 ## 什么时候必须写 / 什么时候免写
 
 - **必须写**：涉及架构选型、协议变更、核心依赖替换、安全边界裁决、有明显取舍的交互/数据流设计。如果已有对应主题的 `implemented/` 笔记，直接更新或新增新笔记并互相链接，不重复建两份。
-- **免写**：纯样式微调、文案修改、机械性变量重命名、显而易见的局部小改动。
+- **免写**：纯样式微调、文案修改和机械性重命名可免单独建篇。涉及长期行为、兼容性或故障修复的取舍，即使只改一行也要记录。
 - **禁止把旧决策改写成相反结论**：推翻旧决策时新建一篇笔记并互相链接，旧笔记按需要归档或合并。
 
 ## 强制文件格式（门禁校验）
 
-### 1. 头部固定三行
+### 1. 头部固定三行，随后空一行
 
 ```markdown
 # Agent Note: <简明标题>
@@ -43,14 +43,21 @@ Status: <状态值>
 
 ### 2. 正文必备骨架
 
+首节必须是 `## Problem`，必备章节须有正文。
+
 - **`proposed/` 必备章节**：`## Problem`、`## Proposal`、`## Alternatives considered`、`## Acceptance criteria`、`## Risks`
 - **`implemented/` 必备章节**：`## Problem`、`## Decision`、`## Alternatives considered`、`## Consequences`
   - 严禁出现提案期标题：`## Proposal`、`## Plan`、`## Migration plan`、`## Acceptance criteria`。
 - **`rejected/` 必备章节**：`## Problem`、`## Proposal`、`## Alternatives considered`
 
-### 3. `## Alternatives considered` 为强制必填项
+### 3. 落地记录的写法
 
-每篇笔记都必须如实列出当时认真考虑过的备选方案及淘汰理由（不可事后编造）。不记录淘汰方案的决策，极易被后续 AI 在不了解背景时“好心推翻并重踩一遍坑”。
+- `Problem` 单独说明原有行为、触发条件、影响和需求。根因未确认时区分现象与推测。
+- `Decision` 用现在时说明采用的方法、选择理由及生效边界，链接实际实现。
+- `Alternatives considered` 写明认真考虑过的其他方案和各自的淘汰理由，不补造备选项。
+- `Consequences` 对照原问题写明现在能观察到的效果、代价与限制。把验收依据、实际结果和未验证范围写在这里，或单列 `Testing` / `Verification`。预期不能充当实测。
+
+所有阶段都必须记录真实的备选方案。交付前对照需求、实现和验证结果复核正文，格式检查无法判断内容是否属实。
 
 ### 4. 生命周期流转操作
 

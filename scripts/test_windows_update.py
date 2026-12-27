@@ -24,19 +24,25 @@ $global:probes = 0
 $zip = Join-Path $base 'package.zip'
 $hash = (Get-FileHash -LiteralPath $zip).Hash
 function Invoke-RestMethod($Uri) {
-  if ($Uri -like 'https://api.github.com/*') {
-    $tag = if ($case -eq 'older') { 'v0.1.98' } else { 'v0.1.115' }
-    $name = 'AgentBridge-windows-hub.zip'
-    $digest = if ($case -eq 'corrupt') { '0'*64 } else { $hash }
-    return @{tag_name=$tag;assets=@(@{name=$name;digest="sha256:$digest";browser_download_url="https://github.com/aik4o/RoamAgent/releases/download/$tag/$name"})}
-  }
+  if ($Uri -notlike 'http://127.0.0.1:19527/*') { throw "unexpected request: $Uri" }
   if ($Uri -like '*/update-status') {
     $global:probes++
     return @{version='0.1.108';pid=424242;idle=($case -ne 'busy' -or $global:probes -eq 1)}
   }
   return @{ok=($case -ne 'rollback');hubVersion='0.1.115'}
 }
-function Invoke-WebRequest($OutFile) { Copy-Item -LiteralPath (Join-Path $env:TEST_ROOT 'package.zip') -Destination $OutFile }
+function Invoke-WebRequest($Uri, $OutFile) {
+  $releases = 'https://github.com/aik4o/RoamAgent/releases'
+  if ($Uri -ceq "$releases/latest/download/update.json") {
+    $tag = switch ($case) { older { 'v0.1.98' } invalid { 'v0.1.115/../other' } default { 'v0.1.115' } }
+    $digest = switch ($case) { corrupt { '0'*64 } missing { '' } default { $hash.ToLowerInvariant() } }
+    $asset = @{sha256=$digest;size=(Get-Item -LiteralPath $zip).Length;url='https://example.invalid/archive'}
+    $json = @{tag=$tag;assets=@{'AgentBridge-windows-hub.zip'=$asset}} | ConvertTo-Json -Depth 4
+    return @{RawContentStream=[IO.MemoryStream]::new([Text.Encoding]::UTF8.GetBytes($json))}
+  }
+  if ($Uri -cne "$releases/download/v0.1.115/AgentBridge-windows-hub.zip") { throw "unexpected URL: $Uri" }
+  Copy-Item -LiteralPath (Join-Path $env:TEST_ROOT 'package.zip') -Destination $OutFile
+}
 function Get-ItemProperty { return @{AgentBridgeHub=$global:configured} }
 function Set-ItemProperty($Value) { $global:configured=$Value }
 function Get-CimInstance {
@@ -57,12 +63,16 @@ function New-ScheduledTaskSettingsSet { return 'options' }
 function Register-ScheduledTask { $global:registered=$true }
 $failure=$null
 try { & (Join-Path $old 'scripts\update-windows.ps1') } catch { $failure=$_.Exception.Message }
-if ($case -eq 'corrupt') {
+if ($case -eq 'invalid') {
+  if ($failure -ne 'Not a stable release') {throw "bad tag test: $failure"}
+} elseif ($case -eq 'missing') {
+  if ($failure -ne 'Missing verified Windows asset') {throw "missing digest test: $failure"}
+} elseif ($case -eq 'corrupt') {
   if ($failure -notlike '*checksum mismatch*') {throw "bad checksum test: $failure"}
 } elseif ($case -eq 'rollback') {
   if ($failure -notlike '*health check*') {throw "bad rollback test: $failure"}
 } elseif ($failure) { throw $failure }
-$expected = @{older=0;busy=0;corrupt=0;rollback=2;upgrade=1}
+$expected = @{older=0;invalid=0;missing=0;busy=0;corrupt=0;rollback=2;upgrade=1}
 if ($global:starts -ne $expected[$case]) {throw "wrong starts $global:starts ($case)"}
 if (($case -eq 'upgrade') -ne $global:registered) {throw 'wrong task registration'}
 if (($case -eq 'upgrade') -eq ($global:running -eq $old)) {throw 'wrong running version'}
@@ -98,5 +108,5 @@ def run(case):
 
 
 if __name__ == '__main__':
-    for scenario in ['older', 'corrupt', 'busy', 'rollback', 'upgrade']:
+    for scenario in ['older', 'invalid', 'missing', 'corrupt', 'busy', 'rollback', 'upgrade']:
         run(scenario)
