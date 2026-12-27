@@ -9,6 +9,7 @@
 - **Host（主机）**：已配对的一台电脑端实例（如 `office-pc`、`home-pc`），手机端可持久化保存多台 Host 并一键切换。<a id="host"></a>
 - **Workspace（项目）**：绑定到某个 Agent 的电脑本地目录工作区，作为会话分组与上下文边界。UI 与中文文档统一称“项目”，代码中对应 `Workspace`。<a id="workspace"></a>
 - **Session（会话 / 对话）**：Agent 的单条持续交互记录。界面称“对话”或“会话”，禁用“线程”或“窗口”。<a id="session"></a>
+- **思考强度（Reasoning Effort）**：当前模型可选的推理档位，取值由 Agent 的模型目录决定。<a id="reasoning-effort"></a>
 - **权限预设（Permission Preset）**：限定单条对话文件访问、命令执行和审批策略的一组选项。工具审批只裁决单次请求。<a id="permission-preset"></a>
 - **连接方式**：一台主机上某个 Agent 启用的桌面端或 CLI（命令行）入口。<a id="connection-mode"></a>
 - **附件引用**：Hub 分配的临时下载标识，限原 Agent 和对话。<a id="attachment-reference"></a>

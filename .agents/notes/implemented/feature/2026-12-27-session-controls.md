@@ -10,11 +10,14 @@ Status: implemented
 
 [手机设置面板](../../../../apps/android/lib/screens/session_options_sheet.dart)以主机、Agent 和对话为边界，读取[主机选项](../../../../docs/architecture.md)，改权限前展示目标和范围。新对话先取得真实 ID，再应用选项。任一步失败均中止首次发送，用户可核对并重试。
 
-- [Codex](../../../../crates/bridge-hub/src/codex_adapter/options.rs) 暂存下一轮覆盖值，交由 app-server 延续；受限预设拒绝沙箱外操作。
+- [Codex](../../../../crates/bridge-hub/src/codex_adapter/options.rs) 从 `model/list` 读取每个模型的强度和默认档，按最新目录核验请求。从 `thread/read` 读取已有对话的强度，暂存的模型和强度同时交给 `turn/start`。仅消费已确认的组合，保留并发选择的新档位。受限预设拒绝沙箱外操作。
+- [模型分组](../../../../apps/android/lib/models/model_groups.dart)把反重力等服务同一路由下同名模型的不同强度合为一行。选择档位后才提交对应的原始 ID。取消不改动先前选择。孤立的 Max、其他括号内容及含歧义的同名选项保留原名。
 - [DeepSeek Harness](../../../../packages/dsh-bridge-plugin/src/dsh-adapter.ts) 通过 Cordis 的 `ctx.get` 查询可选服务，直接访问未注入的属性会抛错。按能力使用 `modelController.catalog` 或 `sessionController.modelCatalog`，对目标 Agent 选模。权限切换使用 `setPreset` 或旧版 `set`，回读原对话核验。
 - [反重力](../../../../crates/bridge-hub/src/antigravity_adapter/options.rs) 沿用[原对话发送](../architecture/2026-12-26-antigravity-local-connect.md)的模型目录和发送接口。模型失效时拒绝发送。通过 `GetAllCascadeTrajectories` 只提取目标 ID 的状态和权限。仅对空闲对话调用 `UpdateConversationAnnotations`，指定单个 `cascadeIds`、`mergeAnnotations: true` 和 `permissionPreset`。恢复默认时清除覆盖值。回读不符或连接变化时报告未核验，不重试。
 
 ## Alternatives considered
+
+- 每档强度平铺一行会淹没其他模型。仅删除名称后缀则无法正确路由。不同模型支持的档位不同，手机不生成目录之外的选项。
 
 - DeepSeek Harness 的 `sessionController.selectModel` 同时更新主机默认值，会影响新对话。
 - 将 CLI 的权限标志用于桌面对话不能保证命中同一对话。项目维护者在[项目规则](../../../../AGENTS.md)中允许使用未公开接口，不再逐项限制用途。对话设置仍需通过身份验证和权限确认。

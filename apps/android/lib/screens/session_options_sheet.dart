@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import '../models/model_groups.dart';
 import '../models/session_options.dart';
 import '../services/bridge_client.dart';
 
@@ -24,6 +25,7 @@ class SessionOptionsSheet extends StatefulWidget {
 
 class _SessionOptionsSheetState extends State<SessionOptionsSheet> {
   SessionOptions? _data;
+  List<ModelGroup> _models = const [];
   late OptionKind _tab = widget.initialTab;
   final _selected = <OptionKind, SessionChoice>{};
   bool _busy = false;
@@ -46,6 +48,7 @@ class _SessionOptionsSheetState extends State<SessionOptionsSheet> {
       final data = await widget.load();
       if (!mounted) return;
       _data = data;
+      _models = ModelGroup.group(data.models);
       _selected
         ..clear()
         ..addAll({
@@ -60,6 +63,7 @@ class _SessionOptionsSheetState extends State<SessionOptionsSheet> {
       }
     } catch (e) {
       _data = null;
+      _models = const [];
       _selected.clear();
       _error = e is BridgeApiException && e.statusCode == 404
           ? '主机尚不支持对话设置，请更新 Hub 和对应插件。'
@@ -67,6 +71,41 @@ class _SessionOptionsSheetState extends State<SessionOptionsSheet> {
     } finally {
       if (mounted) setState(() => _busy = false);
     }
+  }
+
+  Future<void> _chooseModel(ModelGroup group) async {
+    if (_busy) return;
+    if (group.levels.isEmpty) return _pick(group.model);
+    final level = group.selectedLevel(_selected[OptionKind.model]);
+    final choice = await showModalBottomSheet<SessionChoice>(
+      context: context,
+      showDragHandle: true,
+      isScrollControlled: true,
+      useSafeArea: true,
+      builder: (ctx) => SafeArea(
+        child: ListView(
+          shrinkWrap: true,
+          children: [
+            ListTile(
+              title: const Text('思考强度'),
+              subtitle: Text(group.label),
+            ),
+            for (final entry in group.levels.entries)
+              ListTile(
+                title: Text(effortLabel(entry.key)),
+                selected: entry.key == level,
+                trailing: entry.key == level
+                    ? const Icon(Icons.check_circle_outline)
+                    : entry.key == group.model.defaultEffort
+                    ? const Text('默认')
+                    : null,
+                onTap: () => Navigator.pop(ctx, entry.value),
+              ),
+          ],
+        ),
+      ),
+    );
+    if (choice != null && mounted) await _pick(choice);
   }
 
   Future<void> _pick(SessionChoice item) async {
@@ -121,12 +160,14 @@ class _SessionOptionsSheetState extends State<SessionOptionsSheet> {
     final scheme = Theme.of(context).colorScheme;
     final data = _data;
     final isModel = _tab == OptionKind.model;
-    final entries = isModel
-        ? data?.models ?? const <SessionChoice>[]
-        : data?.permissions ?? const <SessionChoice>[];
+    final permissions = data?.permissions ?? const <SessionChoice>[];
+    final count = isModel ? _models.length : permissions.length;
     final current = _selected[_tab];
-    final unavailable =
-        current != null && !entries.any((e) => e.matches(current));
+    final active = isModel
+        ? _models.where((group) => group.contains(current)).firstOrNull
+        : null;
+    final level = active?.selectedLevel(current);
+    final unavailable = isModel && current != null && active == null;
     final warning =
         _error ??
         (isModel ? data?.modelError : data?.permissionError) ??
@@ -171,6 +212,19 @@ class _SessionOptionsSheetState extends State<SessionOptionsSheet> {
                     }),
             ),
             const SizedBox(height: 10),
+            if (active != null && active.levels.isNotEmpty)
+              ListTile(
+                dense: true,
+                title: const Text('思考强度'),
+                trailing: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(level == null ? '选择强度' : effortLabel(level)),
+                    const Icon(Icons.expand_more),
+                  ],
+                ),
+                onTap: _busy ? null : () => _chooseModel(active),
+              ),
             if (_busy) const LinearProgressIndicator(),
             if (warning != null || _notice != null)
               Flexible(
@@ -187,7 +241,7 @@ class _SessionOptionsSheetState extends State<SessionOptionsSheet> {
               ),
             Expanded(
               flex: 6,
-              child: entries.isEmpty
+              child: count == 0
                   ? Center(
                       child: Padding(
                         padding: const EdgeInsets.all(20),
@@ -202,24 +256,31 @@ class _SessionOptionsSheetState extends State<SessionOptionsSheet> {
                     )
                   : ListView.builder(
                       key: ValueKey(_tab),
-                      itemCount: entries.length,
+                      itemCount: count,
                       itemBuilder: (context, i) {
-                        final option = entries[i];
-                        final checked = option.matches(current);
-                        final detail =
-                            option.description ??
-                            (option.recommended ? '服务推荐' : null);
+                        final group = isModel ? _models[i] : null;
+                        final option = group?.model ?? permissions[i];
+                        final checked = group?.contains(current) ?? option.matches(current);
+                        final detail = group != null && group.levels.isNotEmpty
+                            ? '${group.levels.length} 档思考强度${option.recommended ? " · 服务推荐" : ""}'
+                            : option.description ?? (option.recommended ? '服务推荐' : null);
                         return ListTile(
                           selected: checked,
                           selectedTileColor: scheme.primaryContainer.withValues(
                             alpha: 0.3,
                           ),
-                          title: Text(option.label),
+                          title: Text(group?.label ?? option.label),
                           subtitle: detail == null ? null : Text(detail),
                           trailing: checked
                               ? const Icon(Icons.check_circle_outline)
+                              : group != null && group.levels.isNotEmpty
+                              ? const Icon(Icons.chevron_right)
                               : null,
-                          onTap: _busy ? null : () => _pick(option),
+                          onTap: _busy
+                              ? null
+                              : () => group == null
+                                  ? _pick(option)
+                                  : _chooseModel(group),
                         );
                       },
                     ),

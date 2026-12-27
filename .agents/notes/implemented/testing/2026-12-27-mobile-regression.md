@@ -21,6 +21,7 @@ Status: implemented
 | 接入 Claude Code、OpenCode、Cursor CLI、Pi，借 DSH 验证模型切换 | 四个 CLI 均已安装检查。Claude Code、OpenCode、Pi 使用临时适配服务转接 DSH 验证两轮模型切换，原生 DSH 另用隔离会话验证。临时适配服务不随软件安装。Cursor 的真实回复仍需账号登录。测试约束见[历史清理复盘](../../../../docs/postmortem/0007-cli-retention.md)与[后台同步复盘](../../../../docs/postmortem/0008-opencode-background-sync.md)。 |
 | 输入后扩展编辑区、按钮下移、移除下方项目与软件、保留新建 | [交互测试](../../../../apps/android/test/conversation_controls_test.dart)检查默认单排、输入后换排、选区与键盘。顶部标题展开完整名称、主机、软件和项目。 |
 | 原对话模型与权限报 HTTP 500、缺少 GPT-6.3、侧栏切换后发错 Agent | [写入冲突复盘](../../../../docs/postmortem/0006-session-options-writer.md)记录只读查询。使用桌面运行时提供的 GPT-6.3-Astra 目录。侧栏改选后按 Agent 恢复草稿，已有对话不迁移，见[测试](../../../../apps/android/test/drawer_agent_test.dart)。 |
+| 模型和思考强度独立选择，同一个模型的 XHigh、Max 等档位不再分别占行 | v0.1.109 按[对话设置](../feature/2026-12-27-session-controls.md)分组。[手机测试](../../../../apps/android/test/model_groups_test.dart)覆盖原始 ID、取消、草稿、切换强度及回执。Codex 测试核对下一轮请求参数和并发更新，不据此推断实际推理消耗。 |
 | 推送后自动发版、Windows 跟进，跨多版仍可用 | v0.1.108 起使用[GitHub 联合发布](../process/2026-12-27-coordinated-release.md)。旧设备仍可用已有功能，缺少的接口按功能提示。模拟升级与真实安装分开验收。 |
 
 ## Alternatives considered

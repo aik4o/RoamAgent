@@ -62,7 +62,7 @@ flowchart LR
 ## 核心数据流
 
 1. **聊天与同步**：手机 → E2EE RPC → Hub → Adapter → 桌面端或 CLI。`adapter_bus` 经加密 WebSocket 向订阅者分发回复。
-   - `session-options` 按对话查询、选模或确认切换权限。
+   - `session-options` 按对话查询、选模或确认切换权限。目录可附带 `efforts` 和 `defaultEffort`。原生支持[思考强度](glossary.md#reasoning-effort)的模型在选择请求、回执和当前值中使用 `effort`，独立 ID 的档位由[手机端](../apps/android/lib/models/model_groups.dart)分组。
    - [附件](../crates/bridge-hub/src/files.rs)仅走 E2EE v2。`POST …/attachments` 发送，`GET …/attachments/{id}` 凭对话内引用下载。
    - 反重力的 `POST …/messages` 互斥接收 `text` 或 `questionAnswer`（`callId` 与逐题选择、自填答案）。同一提问的完成回执或工具结果确认已答。
 2. **多服务商语音识别流**：手机按下麦克风开始本地 16kHz 录音（仅显示时长与音量，不覆盖输入框）→ 停录打包完整 WAV 经 E2EE RPC 发送至 `/api/v1/voice/transcribe` → Hub 按配置直接调用硅基流动 / Groq / 自定义 OpenAI 兼容 `/audio/transcriptions` 接口，或送入本地离线 `SenseVoiceSmall` Worker → 返回带标点结果追加到当前输入框。

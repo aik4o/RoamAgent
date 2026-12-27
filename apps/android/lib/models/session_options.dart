@@ -7,6 +7,9 @@ class SessionChoice {
   final String? provider;
   final String? description;
   final bool recommended;
+  final String? effort;
+  final List<String> supportedEfforts;
+  final String? defaultEffort;
 
   const SessionChoice(
     this.kind,
@@ -15,24 +18,29 @@ class SessionChoice {
     this.provider,
     this.description,
     this.recommended = false,
+    this.effort,
+    this.supportedEfforts = const [],
+    this.defaultEffort,
   });
 
   bool matches(SessionChoice? other) =>
       other != null &&
       kind == other.kind &&
       value == other.value &&
-      provider == other.provider;
+      provider == other.provider &&
+      effort == other.effort;
 
   Map<String, dynamic> get request => kind == OptionKind.permission
       ? {'preset': value, 'confirmed': true}
-      : {'model': value, 'provider': provider};
+      : {'model': value, 'provider': provider, if (effort != null) 'effort': effort};
 
   bool matchesReceipt(Map<String, dynamic> data) {
     if (kind == OptionKind.permission) return data['preset'] == value;
     final selected = data['selected'];
     return selected is Map &&
         selected['model'] == value &&
-        selected['provider'] == provider;
+        selected['provider'] == provider &&
+        (effort == null || selected['effort'] == effort);
   }
 }
 
@@ -76,6 +84,11 @@ class SessionOptions {
           row['label'] as String? ?? id,
           provider: provider,
           recommended: row['recommended'] == true,
+          supportedEfforts: (row['efforts'] as List? ?? const [])
+              .whereType<String>()
+              .where((s) => s.isNotEmpty)
+              .toList(),
+          defaultEffort: row['defaultEffort'] as String?,
         ),
       );
     }
@@ -103,6 +116,7 @@ class SessionOptions {
               id,
               id,
               provider: current['provider'] as String?,
+              effort: current['effort'] as String?,
             )
           : null,
       permission: permissions
