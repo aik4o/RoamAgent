@@ -16,12 +16,11 @@ def pack(exe: Path, version: str, output: Path):
     seen = {}
     with zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED, compresslevel=7) as z:
         z.write(exe, "dist/agent-bridge-hub.exe")
-        z.write(exe.with_name("roam-codex-link.exe"), "dist/roam-codex-link.exe")
         z.writestr("release.json", json.dumps({"version": version, "protocolVersion": 2}))
         for file in ["LICENSE", "THIRD_PARTY_NOTICES.md", "start-hub-silent.vbs",
                      "一键安装并打开配对码.bat", "scripts/voice_asr_worker.py",
                      "install-agent-bridge.ps1", "uninstall-agent-bridge.ps1",
-                     "scripts/update-windows.ps1", "scripts/start-codex-linked.ps1", "Codex 联动启动.bat"]:
+                     "scripts/update-windows.ps1"]:
             data = Path(file).read_bytes()
             if file.endswith(".ps1"):
                 data = data.decode("utf-8-sig").encode("utf-8-sig")

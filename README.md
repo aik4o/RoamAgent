@@ -15,7 +15,7 @@ Most existing remote coding tools only wrap CLI/SSH terminals. **RoamAgent** is 
   - **OpenAI Codex Desktop (GPT)** — Built-in Rust adapter over official `codex app-server --stdio` + shared `~/.codex` projects & threads.
   - **Antigravity（反重力）** — Built-in Rust adapter with paginated transcripts and in-place user messages via local Connect RPC.
 - **Invisible Rust Background Hub（无感 Rust 后台服务 + 远程唤醒）**
-  - Rust Hub with an optional Codex relay (`crates/bridge-hub`) running silently on Windows startup (<20 MB RAM, no extra desktop window).
+  - Single lightweight Rust binary (`crates/bridge-hub`) running silently on Windows startup (<20 MB RAM, no extra desktop window).
   - **Remote Launch**: Even when a desktop Agent isn't open yet, tap **Launch（启动）** on your phone to wake up the native desktop app on your PC.
 - **Zero-Lag Long Conversations（长会话零卡顿）**
   - Paginated message window (15 / 25 / 50 messages per page, on-demand expansion for large tool outputs) + ultra-compact collapsible thinking & tool bars so main Markdown responses stay front and center.
@@ -79,9 +79,7 @@ flowchart LR
 
 发版由 [GitHub Actions](.github/workflows/android-auto-release.yml) 完成。Windows 在登录时和每 30 分钟检查稳定版本，空闲时更新。要停用检查，可在安装目录运行 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\update-windows.ps1 -Unregister`。手机可独立升级，旧主机缺少的功能需要更新该主机。
 
-**可选的 Codex 联动启动**。先在手机的连接设置中启用 Codex 桌面端。等当前任务完成，自行退出桌面应用，然后在 Windows 安装目录双击 `Codex 联动启动.bat`。打开 Codex，等启动器确认联动。自动更新后的目录位于 `%LOCALAPPDATA%\Programs\RoamAgent` 下对应版本中。普通入口仍可独立使用。
-
-手机打开 Codex 主对话后，点左上角菜单，再选“侧边聊天”，可以打开已有侧聊或新建。点“返回主对话”即可切回。若当前对话仍由独立进程管理，可先在电脑里新建，再回手机刷新。
+**Codex 侧边聊天**。Codex 照常启动。手机打开一条 Codex 对话，向左滑动聊天内容或点顶部“侧聊”。在项目列表里也可以左滑某条对话。点“返回主对话”即可切回。若电脑上的 Codex 正在管理主对话且拒绝新建，请在电脑里新建侧边聊天，再回手机点刷新。
 
 自行从源码编译时使用以下步骤。
 
@@ -93,10 +91,7 @@ pnpm install
 pnpm build
 
 # 2) Build Rust Hub
-cargo build --release --bin agent-bridge-hub --bin roam-codex-link
-$target = (cargo metadata --format-version 1 --no-deps | ConvertFrom-Json).target_directory
-New-Item -ItemType Directory -Force -Path dist | Out-Null
-Copy-Item "$target/release/agent-bridge-hub.exe", "$target/release/roam-codex-link.exe" -Destination dist
+cargo build --release --bin agent-bridge-hub
 
 # 3) One-click setup: registers DeepSeek plugin + Windows silent autostart
 .\install-agent-bridge.ps1

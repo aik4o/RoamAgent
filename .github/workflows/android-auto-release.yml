@@ -106,7 +106,7 @@ jobs:
       - run: pnpm build
       - run: pnpm test
       - run: cargo test --locked --workspace
-      - run: cargo build --locked --release --bin agent-bridge-hub --bin roam-codex-link
+      - run: cargo build --locked --release --bin agent-bridge-hub
       - run: python scripts/package_windows.py target/release/agent-bridge-hub.exe $env:ROAM_RELEASE_VERSION AgentBridge-windows-hub.zip
       - uses: actions/upload-artifact@v4
         with:

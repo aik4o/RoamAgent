@@ -39,6 +39,11 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
   late final AnimationController _drawerController;
   bool _drawerOpenState = false;
   bool _dragStartedOpen = false;
+  final _chatScaffold = GlobalKey<ScaffoldState>();
+  BridgeSessionSummary? _pressedRow;
+  BridgeSessionSummary? _dragSession;
+  double _dragDistance = 0;
+  String? _sideParentId;
   String? _lastHostId;
 
   String? _activeSessionId;
@@ -191,6 +196,14 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
 
   bool get _isDrawerOpen => _drawerController.value > 0.5;
 
+  void _openSideChats(BridgeSessionSummary? session) {
+    if (session != null && session.agentId != 'codex') return;
+    FocusManager.instance.primaryFocus?.unfocus();
+    if (_drawerController.value > 0) _closeDrawer();
+    setState(() => _sideParentId = session?.attachedToThreadId ?? session?.id);
+    _chatScaffold.currentState?.openEndDrawer();
+  }
+
   void _openDrawer() {
     FocusManager.instance.primaryFocus?.unfocus();
     _drawerController.animateTo(
@@ -218,6 +231,9 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
         widget.settings.flushInputDrafts();
       }
       _lastHostId = currentHostId;
+      _chatScaffold.currentState?.closeEndDrawer();
+      _sideParentId = null;
+      _pressedRow = _dragSession = null;
       _fileDrafts.clear();
       _draftOptions.clear();
       _lastWorkspaceByAgent.clear();
@@ -369,6 +385,7 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
   }
 
   Future<void> _selectExistingSession(BridgeSessionSummary session) async {
+    _chatScaffold.currentState?.closeEndDrawer();
     if (_recording) {
       unawaited(_cancelVoiceRecording());
     }
@@ -1502,6 +1519,12 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
     final hasUnread = c.unreadSessionCount > 0;
 
     final mainScaffold = Scaffold(
+      key: _chatScaffold,
+      endDrawerEnableOpenDragGesture: false,
+      endDrawer: Drawer(
+        width: drawerWidth,
+        child: SafeArea(child: _sideChatPanel(context)),
+      ),
       appBar: AppBar(
         leading: IconButton(
           tooltip: '项目与对话列表',
@@ -1580,6 +1603,15 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
           ),
         ),
         actions: [
+          if (_effectiveAgentId == 'codex')
+            Tooltip(
+              message: '侧边聊天',
+              child: TextButton(
+                style: TextButton.styleFrom(minimumSize: const Size(44, 44), padding: EdgeInsets.zero),
+                onPressed: () => _openSideChats(active),
+                child: const Text('侧聊'),
+              ),
+            ),
           IconButton(
             tooltip: '模型与对话权限',
             icon: Badge(
@@ -1672,8 +1704,12 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
         behavior: HitTestBehavior.translucent,
         onHorizontalDragStart: (_) {
           _dragStartedOpen = _drawerController.value > 0.5;
+          _dragSession = _dragStartedOpen ? _pressedRow : active;
+          _dragDistance = 0;
         },
         onHorizontalDragUpdate: (details) {
+          if (_chatScaffold.currentState?.isEndDrawerOpen == true) return;
+          _dragDistance += details.primaryDelta ?? 0;
           final delta = (details.primaryDelta ?? 0) / drawerWidth;
           final next = (_drawerController.value + delta).clamp(0.0, 1.0);
           if (next != _drawerController.value) {
@@ -1684,8 +1720,14 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
           }
         },
         onHorizontalDragEnd: (details) {
+          if (_chatScaffold.currentState?.isEndDrawerOpen == true) return;
           final velocity = details.primaryVelocity ?? 0;
-          if (velocity > 160) {
+          final target = _dragSession;
+          final codexChat = target?.agentId == 'codex' ||
+              (!_dragStartedOpen && target == null && _effectiveAgentId == 'codex');
+          if (codexChat && (_dragDistance <= -48 || velocity < -300)) {
+            _openSideChats(target);
+          } else if (velocity > 160) {
             _openDrawer();
           } else if (velocity < -160) {
             _closeDrawer();
@@ -2339,6 +2381,47 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
     );
   }
 
+  Widget _sideChatPanel(BuildContext context) {
+    final c = widget.controller;
+    final parent = c.sessions.where((s) => s.agentId == 'codex' &&
+        s.id == _sideParentId && s.attachedToThreadId == null).firstOrNull;
+    final hint = parent == null
+        ? '请先打开一条 Codex 对话，再向左滑动。'
+        : c.client.supports('codex-side-chats') != true
+            ? '这台电脑还未提供侧边聊天，请检查连接或更新 RoamAgent。'
+            : !c.client.hasE2ee ? '请先与这台电脑完成加密配对。' : null;
+    return Column(
+      children: [
+        ListTile(
+          title: Text('侧边聊天', style: Theme.of(context).textTheme.titleMedium),
+          trailing: IconButton(
+            tooltip: '关闭侧边聊天',
+            icon: const Icon(Icons.close_rounded),
+            onPressed: () => _chatScaffold.currentState?.closeEndDrawer(),
+          ),
+        ),
+        const Divider(height: 1),
+        Expanded(
+          child: hint != null
+              ? Padding(padding: const EdgeInsets.all(18), child: Text(hint))
+              : CodexSideChats(
+                  key: ValueKey((c.hostConfig?.id, parent!.id)),
+                  controller: c,
+                  parent: parent,
+                  activeId: _activeSession?.attachedToThreadId == parent.id ? _activeSessionId! : parent.id,
+                  query: '',
+                  onOpen: (session) {
+                    if (_chatScaffold.currentState?.isEndDrawerOpen == true) {
+                      _selectExistingSession(session);
+                    }
+                  },
+                  tile: (s) => _buildSidebarSessionTile(context, session: s),
+                ),
+        ),
+      ],
+    );
+  }
+
   Widget _buildSidebarContent(BuildContext context, Color statusColor, String hostName) {
     final c = widget.controller;
     final scheme = Theme.of(context).colorScheme;
@@ -2797,7 +2880,7 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
     final isUnread = !isRunning && c.isSessionUnread(session.id);
     final selected = session.id == _activeSessionId;
 
-    return Padding(
+    final tile = Padding(
       padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1),
       child: Material(
         color: selected
@@ -2920,6 +3003,13 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
           ),
         ),
       ),
+    );
+    if (session.agentId != 'codex' || session.attachedToThreadId != null) return tile;
+    return Listener(
+      onPointerDown: (_) => _pressedRow = session,
+      onPointerUp: (_) => _pressedRow = null,
+      onPointerCancel: (_) => _pressedRow = null,
+      child: tile,
     );
   }
 }

@@ -23,7 +23,7 @@ class _Choices extends BridgeClient {
     return [
       for (final id in create ? ['created'] : ['existing'])
         BridgeSessionSummary.fromJson({
-          'id': id,
+          'id': '$parent/$id',
           'title': '$id side',
           'agentId': 'codex',
           'workspaceId': 'work',
@@ -49,7 +49,8 @@ class _Choices extends BridgeClient {
 }
 
 class _Host extends BridgeController {
-  _Host(_Choices api) : super(client: api);
+  _Host(_Choices api, {this.second = false}) : super(client: api);
+  final bool second;
 
   @override
   ConnectionStatus get status => ConnectionStatus.connected;
@@ -78,6 +79,13 @@ class _Host extends BridgeController {
   @override
   List<BridgeSessionSummary> get sessions => [
     ...super.sessions,
+    if (second)
+      BridgeSessionSummary.fromJson({
+        'id': 'other',
+        'title': 'Other conversation',
+        'agentId': 'codex',
+        'workspaceId': 'work',
+      }),
     BridgeSessionSummary.fromJson({
       'id': 'original',
       'title': 'Original conversation',
@@ -93,6 +101,76 @@ class _Host extends BridgeController {
 }
 
 void main() {
+  testWidgets('left swipe or button opens the right side panel without changing the chat', (tester) async {
+    tester.view.physicalSize = const Size(360, 780);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    SharedPreferences.setMockInitialValues({});
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+      const MethodChannel('agent_bridge/device'), (call) async => null,
+    );
+    final settings = AppSettings();
+    await settings.load();
+    final client = _Choices()..available = true;
+    final controller = _Host(client, second: true);
+    await tester.pumpWidget(MaterialApp(
+      home: WorkspaceHomeScreen(controller: controller, settings: settings),
+    ));
+    await tester.pumpAndSettle();
+    Future<void> tap(Finder target) async {
+      await tester.tap(target.first);
+      await tester.pumpAndSettle();
+    }
+    Future<void> swipe(Offset start, Offset distance) async {
+      await tester.dragFrom(start, distance);
+      await tester.pumpAndSettle();
+    }
+
+    final close = find.byTooltip('关闭侧边聊天');
+    final menu = find.byTooltip('项目与对话列表');
+    final input = find.byType(EditableText);
+    const center = Offset(215, 360);
+    await tap(menu);
+    await tap(find.text('Original conversation'));
+    await tap(find.text('侧聊'));
+    expect(find.textContaining('更新 RoamAgent'), findsOneWidget);
+    expect(client.sideCalls, isEmpty);
+    await tap(close);
+    client.acceptSnapshot({'features': ['codex-side-chats']});
+    await tester.enterText(input, 'unsent');
+    await swipe(center, const Offset(-130, 0));
+    expect(close, findsOneWidget);
+    expect(tester.getTopLeft(find.byType(Drawer)).dx, greaterThan(0));
+    expect(find.text('existing side'), findsOneWidget);
+    expect(client.sideCalls, ['original/false']);
+    await tap(find.text('existing side'));
+    expect(close, findsNothing);
+    expect(find.text('侧聊 · existing side'), findsOneWidget);
+    await tap(find.text('侧聊'));
+    await tap(find.text('返回主对话'));
+    expect(tester.widget<EditableText>(input).controller.text, 'unsent');
+    await swipe(center, const Offset(-25, 0));
+    expect(close, findsNothing);
+    await swipe(center, const Offset(130, 0));
+    expect(find.text('最近对话'), findsOneWidget);
+    await swipe(tester.getCenter(find.text('Other conversation')), const Offset(-105, 0));
+    expect(close, findsOneWidget);
+    expect(find.text('主对话'), findsOneWidget);
+    expect(client.sideCalls.last, 'other/false');
+    await swipe(const Offset(105, 360), const Offset(230, 0));
+    expect(close, findsNothing);
+    expect(find.text('最近对话'), findsNothing);
+    await tap(find.text('侧聊'));
+    await tap(find.text('新建侧边聊天'));
+    expect(client.sideCalls.last, 'original/true');
+    expect(find.text('侧聊 · created side'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pumpAndSettle();
+    controller.dispose();
+    settings.dispose();
+  });
+
   testWidgets('Codex side chats stay under the active parent and preserve drafts', (tester) async {
     tester.view.physicalSize = const Size(360, 780);
     tester.view.devicePixelRatio = 1;
