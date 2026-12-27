@@ -149,6 +149,10 @@ pub struct PendingApproval {
 #[serde(rename_all = "camelCase")]
 pub struct HubSnapshot {
     pub host_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hub_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub features: Option<Vec<String>>,
     pub agents: Vec<AgentDescriptor>,
     pub workspaces: Vec<BridgeWorkspace>,
     pub sessions: Vec<BridgeSessionSummary>,

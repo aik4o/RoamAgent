@@ -28,12 +28,53 @@ class BridgeClient {
 
   final http.Client _http;
   PairedHostConfig? _config;
+  String? _hubVersion;
+  String? get hubVersion => _hubVersion;
+  Set<String>? _features;
+  Object _generation = Object();
+  bool _legacyAttachments = false;
+
+  // Absence means a pre-capability Hub. Never infer support from version equality.
+  void acceptSnapshot(Map<String, dynamic> snapshot) {
+    _legacyAttachments = false;
+    final raw = snapshot['features'];
+    _features = raw is List ? raw.whereType<String>().toSet() : null;
+    _hubVersion = snapshot['hubVersion'] is String ? snapshot['hubVersion'] as String : null;
+  }
+
+  bool? supports(String feature) => _features?.contains(feature);
+
+  Future<void> requireAttachments(String agentId) async {
+    if (!hasE2ee) throw const BridgeApiException(403, '附件需要 E2EE v2 配对');
+    final advertised = supports('attachments');
+    if (advertised == true) return;
+    if (advertised == null) {
+      if (_legacyAttachments) return;
+      // 0.1.107 knows this read-only route. Older Hubs return Unknown RPC route.
+      final generation = _generation;
+      try {
+        await _requestJson('GET', '/api/v1/agents/${Uri.encodeComponent(agentId)}/sessions/_probe/attachments/_probe');
+      } on BridgeApiException catch (e) {
+        if (!identical(_generation, generation)) throw StateError('主机已切换，请重新选择附件');
+        if (e.statusCode != 404) rethrow;
+        if (e.message.contains('文件引用已过期')) {
+          _legacyAttachments = true;
+          return;
+        }
+      }
+    }
+    throw const BridgeApiException(404, '这台电脑暂不支持附件，请更新 Windows Hub。仍可发送文字。');
+  }
 
   BridgeClient({http.Client? httpClient}) : _http = httpClient ?? http.Client();
 
   PairedHostConfig? get config => _config;
 
   void setConfig(PairedHostConfig? config) {
+    if (_config?.id != config?.id || _config?.token != config?.token) {
+      _generation = Object();
+      acceptSnapshot(const {});
+    }
     _config = config;
   }
 
@@ -123,7 +164,7 @@ class BridgeClient {
             relaySecret: (data['relaySecret'] ?? '').toString(),
             lastConnectedAt: DateTime.now().millisecondsSinceEpoch,
           );
-          _config = cfg;
+          setConfig(cfg);
           return cfg;
         }
         if (res.statusCode == 401) {
@@ -513,6 +554,9 @@ class BridgeClient {
   }
 
   void _requireEncryptedOptions() {
+    if (supports('session-options') == false) {
+      throw const BridgeApiException(404, '这台电脑暂不支持对话设置，请更新 Windows Hub。');
+    }
     if (_currentE2eeKeyId == null || _currentMasterKey == null) {
       throw const BridgeApiException(403, '对话设置需要 E2EE v2，请更新主机并重新配对');
     }
@@ -521,9 +565,21 @@ class BridgeClient {
   Future<SessionOptions> sessionOptions(String agentId, String? sessionId) async {
     _requireEncryptedOptions();
     final query = sessionId == null ? '' : '?sessionId=${Uri.encodeQueryComponent(sessionId)}';
-    final data = await _requestJson('GET',
-        '/api/v1/agents/${Uri.encodeComponent(agentId)}/session-options$query');
-    return SessionOptions.fromJson(data);
+    final path = '/api/v1/agents/${Uri.encodeComponent(agentId)}/session-options';
+    final generation = _generation;
+    try {
+      return SessionOptions.fromJson(await _requestJson('GET', '$path$query'));
+    } on BridgeApiException catch (e) {
+      // 106/107 can hit a writer lock while reading an existing Codex thread.
+      // The directory-only request never resumes the thread or changes its owner.
+      if (!identical(_generation, generation) || agentId != 'codex' || sessionId == null ||
+          supports('session-options') != null || e.statusCode != 500 ||
+          !e.message.contains('already has an active writer')) {
+        rethrow;
+      }
+      final directory = await _requestJson('GET', path);
+      return SessionOptions.fromJson({...directory, 'current': null, 'permission': null});
+    }
   }
 
   Future<void> selectOption(String agentId, String sessionId, SessionChoice choice) async {
@@ -604,7 +660,7 @@ class BridgeClient {
     List<PickedChatFile> files = const [],
   }) async {
     if (files.isNotEmpty) {
-      if (!hasE2ee) throw const BridgeApiException(403, '附件需要 E2EE v2 配对');
+      await requireAttachments(agentId);
       final receipt = await _requestJson(
         'POST',
         '/api/v1/agents/${Uri.encodeComponent(agentId)}/sessions/${Uri.encodeComponent(sessionId)}/attachments',

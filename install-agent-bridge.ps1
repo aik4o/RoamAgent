@@ -63,7 +63,14 @@ if ((Test-Path $dshProfileDir) -and (Test-Path $pluginEntry)) {
     Set-Content -Path $dshPatchFile -Value $updated -Encoding UTF8
     Write-Host "[2/4] 已自动注册 DeepSeek Harness 桌面端插件" -ForegroundColor Green
   } else {
-    Write-Host "[2/4] DeepSeek Harness 插件已配置，跳过重复写入" -ForegroundColor Green
+    # Upgrade only the existing RoamAgent plugin path, leaving unrelated entries alone.
+    $pattern = '(?m)^([ \t]*name:[ \t]*[''"]?)[a-zA-Z]:[\\/][^''"\r\n]*[\\/]packages[\\/]dsh-bridge-plugin[\\/]dist[\\/]index\.js([''"]?[ \t]*\r?)$'
+    $updated = [regex]::Replace($existing, $pattern, { param($m) $m.Groups[1].Value + $pluginEntry.Replace('\','/') + $m.Groups[2].Value })
+    if ($updated -cne $existing) {
+      Copy-Item -LiteralPath $dshPatchFile -Destination "$dshPatchFile.agent-bridge.bak" -Force
+      [IO.File]::WriteAllText($dshPatchFile, $updated, [Text.UTF8Encoding]::new($false))
+    }
+    Write-Host "[2/4] 已保留 DeepSeek Harness 插件配置" -ForegroundColor Green
   }
 } else {
   Write-Host "[2/4] 未检测到 DeepSeek Harness 配置目录（Codex / Antigravity 无需插件，已原生支持）" -ForegroundColor DarkGray
@@ -74,6 +81,15 @@ $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 $cmdVal = "wscript.exe `"$silentVbs`""
 Set-ItemProperty -Path $runKey -Name 'AgentBridgeHub' -Value $cmdVal
 Write-Host "[3/4] 已配置 Windows 开机静默自启 (HKCU\...\Run\AgentBridgeHub)" -ForegroundColor Green
+
+if (Test-Path -LiteralPath (Join-Path $root 'release.json')) {
+  try {
+    & (Join-Path $root 'scripts\update-windows.ps1') -Register
+    Write-Host '已启用登录时和每 30 分钟自动检查 Windows 更新。'
+  } catch {
+    Write-Warning "无法配置自动更新，仍可手动安装新版：$($_.Exception.Message)"
+  }
+}
 
 # Create clickable shortcut to open pairing QR page
 $urlShortcut = Join-Path $root '打开扫码配对页.url'

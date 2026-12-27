@@ -1,6 +1,9 @@
 ﻿$ErrorActionPreference = 'Stop'
 Write-Host "=== 卸载 AgentBridge 开机自启与后台服务 ===" -ForegroundColor Yellow
 
+$update = Join-Path $PSScriptRoot 'scripts\update-windows.ps1'
+if (Test-Path -LiteralPath $update) { & $update -Unregister }
+
 $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 if (Get-ItemProperty -Path $runKey -Name 'AgentBridgeHub' -ErrorAction SilentlyContinue) {
   Remove-ItemProperty -Path $runKey -Name 'AgentBridgeHub'

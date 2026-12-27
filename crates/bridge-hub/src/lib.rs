@@ -1,3 +1,8 @@
+pub const HUB_VERSION: &str = match option_env!("ROAM_RELEASE_VERSION") {
+    Some(tag) => tag,
+    None => "dev",
+};
+
 pub mod adapter_bus;
 pub mod antigravity_adapter;
 pub mod auth;

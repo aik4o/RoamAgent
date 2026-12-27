@@ -628,7 +628,8 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
     final key = _currentDraftKey();
     if (key == null || _sending) return;
     try {
-      if (!widget.controller.client.hasE2ee) throw StateError('附件需要 E2EE v2 配对');
+      await widget.controller.client.requireAttachments(_effectiveAgentId);
+      if (!mounted || key != _currentDraftKey()) return;
       final picked = await pickChatFiles(context, images: images);
       if (!mounted || key != _currentDraftKey() || picked.isEmpty) return;
       final files = [..._pendingFiles(), ...picked];
@@ -723,6 +724,15 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
     }
 
     final sendDraftKey = _activeDraftKey ?? _currentDraftKey();
+    if (files.isNotEmpty) {
+      try {
+        await widget.controller.client.requireAttachments(_effectiveAgentId);
+      } catch (error) {
+        if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(error.toString())));
+        return;
+      }
+      if (!mounted || _sending || sendDraftKey != _currentDraftKey() || text != _input.text.trim()) return;
+    }
     var restoreKey = sendDraftKey;
     final hostId = widget.controller.hostConfig?.id;
     final choices = _activeSession == null

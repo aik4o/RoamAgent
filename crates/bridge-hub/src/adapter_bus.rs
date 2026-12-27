@@ -242,6 +242,24 @@ impl HubBus {
             .await
     }
 
+    // A partial mobile snapshot is useful. A partial idle check must defer the update.
+    pub async fn idle_for_update(&self) -> bool {
+        if !self.pending_rpcs.read().await.is_empty() {
+            return false;
+        }
+        let ids = self.agent_ids().await;
+        let results = join_all(ids.iter().map(|id| async move {
+            let timeout = Duration::from_secs(5);
+            let (sessions, approvals) = tokio::join!(
+                self.call_rpc_with_timeout(id, "listSessions", json!({}), timeout),
+                self.call_rpc_with_timeout(id, "listPendingApprovals", json!({}), timeout)
+            );
+            matches!((sessions, approvals), (Ok(Value::Array(rows)), Ok(Value::Array(pending)))
+                if pending.is_empty() && rows.iter().all(|row| row["running"] == false))
+        })).await;
+        results.into_iter().all(|idle| idle) && self.pending_rpcs.read().await.is_empty()
+    }
+
     pub async fn build_snapshot(&self) -> Result<HubSnapshot, (u16, String)> {
         let descriptors: Vec<AgentDescriptor> = self
             .adapters
@@ -292,6 +310,8 @@ impl HubBus {
 
         Ok(HubSnapshot {
             host_name: self.host_name.clone(),
+            hub_version: Some(crate::HUB_VERSION.to_owned()),
+            features: Some(vec!["session-options".into(), "attachments".into(), "agent-connections".into()]),
             agents: descriptors,
             workspaces,
             sessions,

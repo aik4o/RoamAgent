@@ -156,6 +156,7 @@ class BridgeController extends ChangeNotifier {
   }
 
   void _clearRuntimeHostState() {
+    client.acceptSnapshot(const {});
     _agents = const [];
     _hostAgentRequest++;
     _hostAgents = const [];
@@ -748,6 +749,7 @@ class BridgeController extends ChangeNotifier {
   }
 
   void _applySnapshot(Map<String, dynamic> snap) {
+    client.acceptSnapshot(snap);
     final prevById = {for (final s in _sessions) s.id: s};
     _agents = (snap['agents'] as List? ?? const [])
         .whereType<Map<String, dynamic>>()

@@ -1,6 +1,9 @@
 # Agent Note: 本地签名与多端联合发布
 
 Status: implemented
+Archived: 2026-12-27
+
+现行发布流程见[联合发布决策](../../implemented/process/2026-12-27-coordinated-release.md)。
 
 ## Problem
 

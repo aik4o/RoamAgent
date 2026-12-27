@@ -449,6 +449,16 @@ class SettingsScreen extends StatelessWidget {
               if (controller.hostAgents.isNotEmpty) ...[
                 const Divider(height: 24),
                 _SectionHeader(title: 'Agent 连接 · ${currentHost?.hostName ?? ""}'),
+                if (controller.client.hubVersion case final String version)
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+                    child: Text('Windows Hub · $version'),
+                  )
+                else if (controller.hostAgents.every((a) => a.connectionMode == null))
+                  const Padding(
+                    padding: EdgeInsets.fromLTRB(16, 0, 16, 8),
+                    child: Text('电脑使用旧版 Hub，仍可聊天。更新电脑后可按软件选择连接方式。'),
+                  ),
                 if (controller.hostAgents.any((a) => a.connectionMode != null))
                   const Padding(
                     padding: EdgeInsets.fromLTRB(16, 0, 16, 8),

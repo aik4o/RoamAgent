@@ -1,95 +1,179 @@
-name: Release Android APK
+name: Release RoamAgent
 
 on:
   push:
-    branches:
-      - main
-    paths:
-      - "apps/android/**"
-      - "crates/bridge-protocol/**"
-      - ".github/workflows/android-auto-release.yml"
+    branches: [main]
+  schedule:
+    - cron: '17 * * * *'
   workflow_dispatch:
 
+concurrency:
+  group: roamagent-production
+  cancel-in-progress: false
+
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  build-and-release:
+  plan:
+    if: github.ref == 'refs/heads/main' && github.repository == 'aik4o/RoamAgent'
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+      build: ${{ steps.plan.outputs.build }}
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v5
+      - id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          api="repos/$GITHUB_REPOSITORY"
+          head=$(gh api "$api/commits/main" --jq .sha)
+          [[ "$head" == "$GITHUB_SHA" ]] || exit 0
+          last=$(gh api "$api/releases/latest" --jq .tag_name)
+          [[ "$last" =~ ^v0\.1\.([0-9]+)$ ]] || exit 1
+          build=$(( BASH_REMATCH[1] + 1 ))
+          [[ "$(gh api "$api/commits/$last" --jq .sha)" != "$head" ]] || exit 0
+          echo "build=$build" >> "$GITHUB_OUTPUT"
+          echo "version=0.1.$build" >> "$GITHUB_OUTPUT"
 
-      - name: Setup Java 21
-        uses: actions/setup-java@v5
+  android:
+    needs: plan
+    if: needs.plan.outputs.version != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
-          java-version: "21"
-
-      - name: Setup Flutter
-        uses: subosito/flutter-action@v2
+          java-version: 21
+      - uses: subosito/flutter-action@v2
         with:
-          flutter-version: "3.38.5"
+          flutter-version: '3.38.5'
           channel: stable
           cache: true
-
-      - name: Configure optional release keystore
-        working-directory: apps/android/android
-        env:
-          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
-          ANDROID_STORE_PASS: ${{ secrets.ANDROID_STORE_PASS }}
-          ANDROID_KEY_PASS: ${{ secrets.ANDROID_KEY_PASS }}
-          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-        run: |
-          if [ -f gradlew ]; then chmod +x gradlew; fi
-          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
-            echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > app/release-keystore.jks
-            printf 'storePassword=%s\nkeyPassword=%s\nkeyAlias=%s\nstoreFile=release-keystore.jks\n' \
-              "$ANDROID_STORE_PASS" "$ANDROID_KEY_PASS" "$ANDROID_KEY_ALIAS" > key.properties
-          fi
-
-      - name: Compute build metadata
-        id: meta
-        run: |
-          BUILD_NUM=$((100 + GITHUB_RUN_NUMBER))
-          VERSION_NAME="0.1.${BUILD_NUM}"
-          SHORT_SHA="${GITHUB_SHA::7}"
-          echo "build_num=${BUILD_NUM}" >> "$GITHUB_OUTPUT"
-          echo "version_name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
-          echo "short_sha=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
-
-      - name: Install Flutter dependencies and run checks
+      - name: Check Android and build staging APK
         working-directory: apps/android
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+          BUILD: ${{ needs.plan.outputs.build }}
         run: |
+          if [ -f android/gradlew ]; then chmod +x android/gradlew; fi
           flutter pub get
           flutter analyze --no-pub --no-fatal-infos
-          flutter test
+          flutter test --no-pub
+          flutter build apk --release --no-pub --build-name="$VERSION" --build-number="$BUILD" \
+            --dart-define=APP_BUILD_NUMBER="$BUILD" --dart-define=APP_VERSION_NAME="$VERSION" \
+            --dart-define=APP_COMMIT_SHA="${GITHUB_SHA::7}" --dart-define=GITHUB_REPO="$GITHUB_REPOSITORY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: staging-android
+          path: apps/android/build/app/outputs/flutter-apk/app-release.apk
+          if-no-files-found: error
+          retention-days: 3
 
-      - name: Build Android Release APK
-        working-directory: apps/android
-        run: |
-          flutter build apk --release \
-            --build-name="${{ steps.meta.outputs.version_name }}" \
-            --build-number="${{ steps.meta.outputs.build_num }}" \
-            --dart-define=APP_BUILD_NUMBER="${{ steps.meta.outputs.build_num }}" \
-            --dart-define=APP_VERSION_NAME="${{ steps.meta.outputs.version_name }}" \
-            --dart-define=APP_COMMIT_SHA="${{ steps.meta.outputs.short_sha }}" \
-            --dart-define=GITHUB_REPO="${{ github.repository }}"
-          cp build/app/outputs/flutter-apk/app-release.apk AgentBridge-android.apk
+  windows:
+    needs: plan
+    if: needs.plan.outputs.version != ''
+    runs-on: windows-latest
+    timeout-minutes: 40
+    env:
+      RUSTUP_TOOLCHAIN: stable-x86_64-pc-windows-msvc
+      ROAM_RELEASE_VERSION: ${{ needs.plan.outputs.version }}
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: win-msvc-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
+          restore-keys: win-msvc-${{ hashFiles('Cargo.lock') }}-
+      - run: python scripts/verify_docs.py
+      - run: python scripts/test_windows_update.py
+      - run: npm install --global pnpm@8.15.4
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+      - run: pnpm test
+      - run: cargo test --locked --workspace
+      - run: cargo build --locked --release --bin agent-bridge-hub
+      - run: python scripts/package_windows.py target/release/agent-bridge-hub.exe $env:ROAM_RELEASE_VERSION AgentBridge-windows-hub.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: AgentBridge-windows-hub.zip
+          if-no-files-found: error
+          retention-days: 3
 
-      - name: Publish GitHub Release
-        if: ${{ !contains(github.event.head_commit.message, '[manual-release]') }}
+  release:
+    needs: [plan, android, windows]
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+      BUILD: ${{ needs.plan.outputs.build }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: staging-android
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows
+      - name: Sign and verify the update certificate
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          KEYSTORE: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          STORE_PASS: ${{ secrets.ANDROID_STORE_PASS }}
         run: |
-          TAG="v${{ steps.meta.outputs.version_name }}"
-          TITLE="RoamAgent Android ${TAG} (${{ steps.meta.outputs.short_sha }})"
-          COMMIT_MSG="$(git log -1 --pretty=%B | head -n 10)"
-          NOTES=$(printf "自动构建发布（Build #%s · Commit %s）\n\n最近更新：\n%s" \
-            "${{ steps.meta.outputs.build_num }}" \
-            "${{ steps.meta.outputs.short_sha }}" \
-            "${COMMIT_MSG}")
-          gh release create "$TAG" "apps/android/AgentBridge-android.apk#AgentBridge-android.apk" \
-            --title "$TITLE" \
-            --notes "$NOTES" \
-            --latest
+          set -euo pipefail
+          umask 077
+          tools=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)
+          key="$RUNNER_TEMP/roam.p12"
+          trap 'rm -f "$key"' EXIT
+          printf '%s' "$KEYSTORE" | base64 -d > "$key"
+          apk=AgentBridge-android.apk
+          "$tools/apksigner" sign --ks "$key" --ks-type PKCS12 --ks-key-alias roamagent \
+            --ks-pass env:STORE_PASS --key-pass env:STORE_PASS --out "$apk" app-release.apk
+          signers=$("$tools/apksigner" verify --print-certs "$apk")
+          test "$(echo "$signers" | awk '/certificate SHA-256 digest:/{print $NF}')" = 6d466534a1cb87e0e2e64aa514c322ba675b449e1c2a14c8b02eb0b1471deee5
+          "$tools/aapt" dump badging "$apk" > "$RUNNER_TEMP/badging"
+          grep -F "package: name='com.agentbridge.agent_bridge_android' versionCode='$BUILD' versionName='$VERSION'" "$RUNNER_TEMP/badging"
+          unzip -p AgentBridge-windows-hub.zip release.json | jq -e --arg v "$VERSION" '.version==$v and .protocolVersion==2'
+          sha256sum "$apk" AgentBridge-windows-hub.zip > SHA256SUMS.txt
+      - name: Publish only a complete pair for the current main commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="v$VERSION"
+          api="repos/$GH_REPO"
+          [[ "$(gh api "$api/commits/main" --jq .sha)" == "$GITHUB_SHA" ]] || exit 0
+          previous=$(gh api "$api/releases/latest" --jq .tag_name)
+          [[ "$previous" == "v0.1.$((BUILD-1))" ]] || exit 0
+          printf 'Build #%s · %s\n\nAndroid 和 Windows 使用同一提交构建。Windows 解压后运行一键安装，保留原配对。\n\n' "$BUILD" "${GITHUB_SHA::7}" > notes.md
+          gh api "$api/compare/$previous...$GITHUB_SHA" --jq '.commits[] | "- " + (.commit.message | split("\n")[0])' >> notes.md
+          draft=$(gh api "$api/releases" --jq ".[] | select(.tag_name==\"$tag\" and .draft==true) | .author.login")
+          if [[ -n "$draft" ]]; then
+            test "$draft" = 'github-actions[bot]'
+            gh release edit "$tag" --draft --target "$GITHUB_SHA" --notes-file notes.md
+          else
+            gh release create "$tag" --draft --target "$GITHUB_SHA" --title "RoamAgent $tag" --notes-file notes.md
+          fi
+          gh release upload "$tag" AgentBridge-android.apk AgentBridge-windows-hub.zip SHA256SUMS.txt --clobber
+          gh release view "$tag" --json assets --jq '.assets[].name' | sort > uploaded
+          diff -u <(printf '%s\n' AgentBridge-android.apk AgentBridge-windows-hub.zip SHA256SUMS.txt) uploaded
+          [[ "$(gh api "$api/commits/main" --jq .sha)" == "$GITHUB_SHA" ]] || exit 0
+          test "$(gh release view "$tag" --json targetCommitish --jq .targetCommitish)" = "$GITHUB_SHA"
+          gh release edit "$tag" --draft=false --latest

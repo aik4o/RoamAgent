@@ -75,12 +75,18 @@ flowchart LR
 
 ### 1. Build & Install on Windows Host / 电脑端编译与一键安装
 
+从 [GitHub Releases](https://github.com/aik4o/RoamAgent/releases/latest) 下载 `AgentBridge-windows-hub.zip`，解压到固定目录，运行 `一键安装并打开配对码.bat`。首次安装或从 v0.1.107 及更早版本升级，每台 Windows 电脑各运行一次。原配对保留，运行中的 DeepSeek Harness 桌面端下次重启时加载新插件。
+
+发版由 [GitHub Actions](.github/workflows/android-auto-release.yml) 完成。Windows 在登录时和每 30 分钟检查稳定版本，空闲时更新。要停用检查，可在安装目录运行 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\update-windows.ps1 -Unregister`。手机可独立升级，旧主机缺少的功能需要更新该主机。
+
+自行从源码编译时使用以下步骤。
+
 Prerequisites: Rust (`stable`), Node.js + `pnpm` (for DeepSeek Harness plugin), optional Python 3.10+ (for local voice ASR).
 
 ```powershell
 # 1) Build DeepSeek Harness plugin
 pnpm install
-pnpm --filter @agent-bridge/dsh-plugin build
+pnpm build
 
 # 2) Build Rust Hub
 cargo build --release --bin agent-bridge-hub

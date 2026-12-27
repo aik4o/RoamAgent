@@ -15,6 +15,8 @@
 
 ## 传输、安全与穿透
 
+- **主机能力清单**（`features`）为 Hub 快照中可选的接口标识列表。缺失时表示能力未知，空列表表示未声明可选能力。具体 Agent 与账号仍可限制操作。<a id="features"></a>
+
 - **E2EE v2**：本项目第二代端到端加密协议（`crates/bridge-hub/src/e2ee.rs` 与 `apps/android/lib/services/e2ee_v2.dart`），采用 X25519 临时密钥协商 + HKDF + AEAD，保护 `/api/v1/e2ee/rpc` 与 `/ws/v1/stream`，并具备防重放与防明文降级保护。<a id="e2ee-v2"></a>
 - **Named Tunnel（命名持久隧道）**：由用户自有域名与 `cloudflared` CLI 管理的持久化 Cloudflare 隧道（如 `host-a.example.com`），区别于每次重启变地址的临时隧道（Quick Tunnel / Serveo / Pinggy）。<a id="named-tunnel"></a>
 - **Rendezvous（寻址通道）**：当公网地址变化时，Host 与手机通过加密 `ntfy.sh` 主题自动同步最新可达端点的机制（`crates/bridge-hub/src/rendezvous.rs`）。<a id="rendezvous"></a>

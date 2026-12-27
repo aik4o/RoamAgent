@@ -227,6 +227,7 @@ fn build_router(state: AppState) -> Router {
         .route("/", get(get_pair_page))
         .route("/pair", get(get_pair_page))
         .route("/api/v1/local/pair-uri", get(get_local_pair_uri))
+        .route("/api/v1/local/update-status", get(get_local_update_status))
         .route("/api/v1/local/rotate-pair", post(post_rotate_pair))
         .route("/api/v1/local/devices/{device_id}", delete(delete_device))
         .route("/api/v1/health", get(get_health))
@@ -420,6 +421,21 @@ async fn get_pair_page(
     .into_response()
 }
 
+async fn get_local_update_status(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(e) = require_loopback_direct(addr, &headers) {
+        return e;
+    }
+    Json(json!({
+        "version": crate::HUB_VERSION,
+        "pid": std::process::id(),
+        "idle": state.bus.idle_for_update().await,
+    })).into_response()
+}
+
 async fn get_local_pair_uri(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     State(state): State<AppState>,
@@ -500,6 +516,7 @@ async fn get_health(State(state): State<AppState>, headers: HeaderMap) -> Respon
         "ok": true,
         "runtime": "rust",
         "hostName": state.bus.host_name(),
+        "hubVersion": crate::HUB_VERSION,
         "protocolVersion": 2,
         "e2ee": "v2",
         "agents": agents,

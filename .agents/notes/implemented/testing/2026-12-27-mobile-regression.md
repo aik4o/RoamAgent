@@ -1,0 +1,32 @@
+# Agent Note: 手机远程控制的需求与验收记录
+
+Status: implemented
+
+## Problem
+
+同一类请求经过多次补充。仅记录最后一版功能容易遗漏保留项、实际测试环境和仍未验证的操作，尤其容易混淆列出模型、成功切换与模型真正回复。
+
+## Decision
+
+以用户最后确认的行为为准。实现和试验使用独立工作树、临时项目或专用测试对话。存档保留可重现的结论，不复制聊天记录、配对信息或主机路径。
+
+## Verification
+
+| 需求与更正 | 实现与验证范围 |
+| --- | --- |
+| 同一手机切换多台电脑，新增主机不覆盖原配对 | 主机各自保存线路、能力和草稿。回归覆盖切换后清空旧能力。本次部署范围限已授权的当前主机和手机，其他电脑的在线状态单独核验。 |
+| Codex、DSH、Antigravity 创建、续聊、删除，原对话切换模型与权限 | v0.1.106 加入[对话设置](../feature/2026-12-27-session-controls.md)。允许本机未公开接口，保留对话归属、加密和权限确认。读回设置和真实发送分别验收，删除只对测试会话执行。不同适配器的可用动作以实际接口为准。 |
+| 图片预览和保存、文件下载、附件发送、输入斜杠弹出命令 | v0.1.107 加入[附件与命令](../feature/2026-12-27-chat-files.md)。系统选取、下载保存与消息传输分别检查。选择器打开不能证明文件已写入。 |
+| 按电脑关闭 DSH 等连接，并加入桌面软件对应的 CLI | [连接策略](../feature/2026-12-27-agent-connections.md)区分 Codex 共库去重、DSH 共库单端写入、Antigravity 分库。禁用保留原对话。 |
+| 接入 Claude Code、OpenCode、Cursor CLI、Pi，借 DSH 验证模型切换 | 四个 CLI 均已安装检查。Claude Code、OpenCode、Pi 使用临时适配服务转接 DSH 验证两轮模型切换，原生 DSH 另用隔离会话验证。临时适配服务不随软件安装。Cursor 的真实回复仍需账号登录。测试约束见[历史清理复盘](../../../../docs/postmortem/0007-cli-retention.md)与[后台同步复盘](../../../../docs/postmortem/0008-opencode-background-sync.md)。 |
+| 输入后扩展编辑区、按钮下移、移除下方项目与软件、保留新建 | [交互测试](../../../../apps/android/test/conversation_controls_test.dart)检查默认单排、输入后换排、选区与键盘。顶部标题展开完整名称、主机、软件和项目。 |
+| 原对话模型与权限报 HTTP 500、缺少 GPT-6.3、侧栏切换后发错 Agent | [写入冲突复盘](../../../../docs/postmortem/0006-session-options-writer.md)记录只读查询。使用桌面运行时提供的 GPT-6.3-Astra 目录。侧栏改选后按 Agent 恢复草稿，已有对话不迁移，见[测试](../../../../apps/android/test/drawer_agent_test.dart)。 |
+| 推送后自动发版、Windows 跟进，跨多版仍可用 | v0.1.108 起使用[GitHub 联合发布](../process/2026-12-27-coordinated-release.md)。旧设备仍可用已有功能，缺少的接口按功能提示。模拟升级与真实安装分开验收。 |
+
+## Alternatives considered
+
+只在更新日志列出功能，无法说明保留新建按钮、临时转接服务、登录要求和未验证边界。保存原始聊天又会暴露私人内容。
+
+## Consequences
+
+后续更正与回归结果按主题更新。没有真实回执的操作不计为端到端通过。版本摘要保留在[更新记录](../../../../CHANGELOG.md)。

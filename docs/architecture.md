@@ -54,6 +54,11 @@ flowchart LR
 - [聊天与侧边栏](../apps/android/lib/screens/workspace_home_screen.dart)提供顶部详情、可展开输入框、分页、工具折叠、提问、草稿、附件和 `/` 命令。
 - [设置](../apps/android/lib/screens/settings_screen.dart)管理主机、Agent 连接、线路和 ASR 服务商。[更新器](../apps/android/lib/services/app_updater.dart)检查 GitHub Release。
 
+### 6. 版本发布与兼容
+
+- [GitHub Actions](../.github/workflows/android-auto-release.yml) 从同一份 main 提交构建 APK 和 Windows ZIP，验签并生成校验文件后联合发布。[Windows 更新器](../scripts/update-windows.ps1) 用本机回环接口 `GET /api/v1/local/update-status` 核对版本、进程和空闲状态，切换后检查健康状态。发布与回退约束见[联合发布决策](../.agents/notes/implemented/process/2026-12-27-coordinated-release.md)。
+- 快照可附带 `hubVersion` 与[主机能力清单](glossary.md#features)。手机按连接刷新能力，分别处理对话设置、附件和 Agent 连接。双方版本号不参与配对判定。旧 Hub 缺少清单时沿用已有接口，附件发送前先通过加密只读请求验证支持情况。
+
 ## 核心数据流
 
 1. **聊天与同步**：手机 → E2EE RPC → Hub → Adapter → 桌面端或 CLI。`adapter_bus` 经加密 WebSocket 向订阅者分发回复。

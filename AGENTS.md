@@ -52,4 +52,5 @@ python scripts/verify_docs.py
 - **引入新领域概念或重命名核心术语**：先登记到 [docs/glossary.md](docs/glossary.md)，全仓统一用词。
 - **做出有取舍的设计决策或否决某技术路线**：同一次提交新增或更新 `.agents/notes/`（纯样式微调或机械改动免写）。
 - **修完隐蔽、高代价或系统性 Bug**：补充一篇 `docs/postmortem/` 复盘，并把新护栏沉淀到 [docs/defensive-patterns.md](docs/defensive-patterns.md) 或自动化测试。
+- **用户提出的优化与后续更正**：按主题在 Agent Notes 记录最终要求、处理结果、验收证据和未验证项，沿用[移动端验收记录](.agents/notes/implemented/testing/2026-12-27-mobile-regression.md)的写法。不得收录私聊原文、设备标识或密钥。
 - **用户可感知的功能新增、修复或破坏性变更**：当次同步追加到 [CHANGELOG.md](CHANGELOG.md) 的 `Unreleased` 段落。
