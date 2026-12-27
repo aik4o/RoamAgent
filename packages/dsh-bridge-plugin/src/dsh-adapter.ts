@@ -10,6 +10,7 @@ import type {
   MessagesPage,
   ModelCatalogResponse,
   SessionOptions,
+  PromptAttachment,
   PendingApproval,
 } from '@agent-bridge/protocol'
 import {
@@ -105,7 +106,18 @@ interface LiveAgent {
   }
 }
 
+type PromptPart = { type: 'text'; text: string }
+  | { type: 'image'; name: string; mediaType: string; data: string }
+  | { type: 'file'; receiptId: string }
+
 interface DshOptionServices {
+  readonly attachments?: {
+    readImage(ref: unknown): Promise<{ data: Uint8Array }>
+    readFileStream(ref: unknown): AsyncIterable<Uint8Array>
+  }
+  readonly fileUploads?: {
+    upload(agent: LiveAgent, file: { data: string; name: string }, signal: AbortSignal): Promise<{ receiptId: string }>
+  }
   readonly modelController?: { catalog(): Promise<DshCatalog> }
   readonly llm?: { resolveCallConfig(selection: Selection): Promise<unknown> }
   readonly permissionPresets?: {
@@ -129,7 +141,7 @@ export interface DshHostContextLike {
         readonly requestId: string
         readonly sessionId: string
         readonly mode: 'queue' | 'steer'
-        readonly content: readonly { readonly type: 'text'; readonly text: string }[]
+        readonly content: readonly PromptPart[]
       },
       signal: AbortSignal,
     ): Promise<{ readonly accepted: true }>
@@ -388,20 +400,64 @@ export class DeepSeekHarnessAdapter implements AgentAdapter {
     return normalizeDshEvent(hit.event, true)
   }
 
+  async readAttachment(sessionId: string, seq: number, index: number): Promise<{ data: string }> {
+    const store = this.ctx.get?.('attachments')
+    if (!store || !Number.isSafeInteger(seq) || !Number.isSafeInteger(index)) throw new Error('无法读取附件')
+    const page = await this.ctx.sessionController.events({
+      address: { kind: 'session', sessionId }, beforeSeq: seq + 1, maxMessages: 2,
+    }, new AbortController().signal)
+    const event = page.records.find(r => r.event.seq === seq)?.event
+    if (!event || !normalizeDshEvent(event)?.blocks.some(b => b.type === 'text' && b.text.includes(`(roam-dsh:${index}/`))) {
+      throw new Error('对话里找不到该附件')
+    }
+    const data = event.data as Record<string, unknown>
+    const message = (event.type === 'assistant/message' ? data.message ?? data : data) as Record<string, unknown>
+    const part = Array.isArray(message.content) ? message.content[index] : undefined
+    if (!part?.attachment || !['file', 'image'].includes(part.type)) throw new Error('附件已不可用')
+    const limit = 16 * 1024 * 1024
+    if (part.attachment.bytes > limit) throw new Error('文件超过 16 MB')
+    const chunks: Uint8Array[] = []
+    let size = 0
+    const stream = part.type === 'image'
+      ? [(await store.readImage(part.attachment)).data]
+      : store.readFileStream(part.attachment)
+    for await (const bytes of stream) {
+      size += bytes.length
+      if (size > limit) throw new Error('文件超过 16 MB')
+      chunks.push(bytes)
+    }
+    return { data: Buffer.concat(chunks).toString('base64') }
+  }
+
   async sendMessage(
     sessionId: string,
     text: string,
-    options?: { readonly requestId?: string; readonly mode?: 'queue' | 'steer' },
+    options?: { readonly requestId?: string; readonly mode?: 'queue' | 'steer'; readonly files?: readonly PromptAttachment[] },
     signal?: AbortSignal,
   ): Promise<{ readonly accepted: true }> {
+    const content: PromptPart[] = [{ type: 'text', text }]
+    const abort = signal ?? new AbortController().signal
+    if (options?.files?.length) {
+      const agent = await this.liveAgent(sessionId)
+      for (const { name, data, mediaType } of options.files) {
+        if (mediaType?.startsWith('image/')) {
+          content.push({ type: 'image', name, data, mediaType })
+        } else {
+          const uploads = this.ctx.get?.('fileUploads')
+          if (!uploads) throw new Error('当前 DeepSeek Harness 不支持上传文件')
+          const { receiptId } = await uploads.upload(agent, { name, data }, abort)
+          content.push({ type: 'file', receiptId })
+        }
+      }
+    }
     return await this.ctx.sessionController.prompt(
       {
         requestId: options?.requestId ?? randomUUID(),
         sessionId,
         mode: options?.mode ?? 'queue',
-        content: [{ type: 'text', text }],
+        content,
       },
-      signal ?? new AbortController().signal,
+      abort,
     )
   }
 

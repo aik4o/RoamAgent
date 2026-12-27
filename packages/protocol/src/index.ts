@@ -121,6 +121,12 @@ export interface ModelOption {
   readonly label: string
 }
 
+export interface PromptAttachment {
+  readonly name: string
+  readonly data: string
+  readonly mediaType?: string | null
+}
+
 export interface SessionOptions extends ModelCatalogResponse {
   readonly permissions: readonly { value: string; name: string; description?: string }[]
   readonly permission?: string
@@ -240,13 +246,14 @@ export interface AgentAdapter {
   sendMessage(
     sessionId: string,
     text: string,
-    options?: { readonly requestId?: string; readonly mode?: 'queue' | 'steer' },
+    options?: { readonly requestId?: string; readonly mode?: 'queue' | 'steer'; readonly files?: readonly PromptAttachment[] },
     signal?: AbortSignal,
   ): Promise<{ readonly accepted: true }>
 
   cancelSession(sessionId: string, signal?: AbortSignal): Promise<void>
   respondApproval(requestId: string, decision: ApprovalDecision): Promise<boolean>
 
+  readAttachment?(sessionId: string, seq: number, index: number): Promise<{ data: string }>
   getSessionOptions?(sessionId?: string): Promise<SessionOptions>
   selectPermission?(sessionId: string, preset: string): Promise<void>
   getModelCatalog?(signal?: AbortSignal): Promise<ModelCatalogResponse>

@@ -4,6 +4,7 @@ import '../services/bridge_client.dart';
 
 class SessionOptionsSheet extends StatefulWidget {
   final String title;
+  final OptionKind initialTab;
   final Future<SessionOptions> Function() load;
   final Future<void> Function(SessionChoice) select;
   final Map<OptionKind, SessionChoice> draft;
@@ -11,6 +12,7 @@ class SessionOptionsSheet extends StatefulWidget {
   const SessionOptionsSheet({
     super.key,
     required this.title,
+    this.initialTab = OptionKind.model,
     required this.load,
     required this.select,
     this.draft = const {},
@@ -22,7 +24,7 @@ class SessionOptionsSheet extends StatefulWidget {
 
 class _SessionOptionsSheetState extends State<SessionOptionsSheet> {
   SessionOptions? _data;
-  OptionKind _tab = OptionKind.model;
+  late OptionKind _tab = widget.initialTab;
   final _selected = <OptionKind, SessionChoice>{};
   bool _busy = false;
   String? _error;

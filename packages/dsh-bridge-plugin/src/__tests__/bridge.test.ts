@@ -201,9 +201,9 @@ function createMockDshContext() {
         return { title, seq: 99 }
       },
       async prompt({ sessionId, content }) {
-        desktopOps.push(`session.prompt:${sessionId}:${content[0]?.text ?? ''}`)
+        const text = content[0]?.type === 'text' ? content[0].text : ''
+        desktopOps.push(`session.prompt:${sessionId}:${text}`)
         const q = sessionQueues.get(sessionId)
-        const text = content[0]?.text ?? ''
         const list = historyEvents.get(sessionId) ?? []
         const userSeq = list.length
         const userEvt = {
@@ -400,11 +400,55 @@ describe('AgentBridgeHub + DeepSeekHarnessAdapter end-to-end sync', () => {
   })
 })
 
+describe('DSH session files', () => {
+  it('stages a file for the target agent and sends images as native image parts', async () => {
+    const { ctx } = createMockDshContext()
+    let content: unknown
+    const services = {
+      llm: undefined, modelController: undefined, permissionPresets: undefined,
+      attachments: {
+        async readImage() { return { data: Uint8Array.of(1, 2) } },
+        async *readFileStream() { yield Uint8Array.of(3, 4) },
+      },
+      fileUploads: {
+        async upload(agent: { id: string }, file: { name: string }) {
+          assert.equal(agent.id, 'target')
+          assert.equal(file.name, 'a.txt')
+          return { receiptId: 'ticket' }
+        },
+      },
+    }
+    const adapter = new DeepSeekHarnessAdapter({
+      ...ctx, get: key => services[key],
+      sessionController: {
+        ...ctx.sessionController,
+        async resolveAgent(id) { return { agent: { id, session: id, model: { current: () => undefined, select() {} } } } },
+        async prompt(request) { content = request.content; return { accepted: true } },
+        async events() {
+          return { records: [{ type: 'event', event: { seq: 10, time: 1, type: 'user/message', data: { content: [
+            { type: 'image', attachment: { mediaType: 'image/png', bytes: 2 } },
+            { type: 'file', attachment: { name: 'a.txt', bytes: 2 } },
+          ] } } }], cursor: 10, hasMore: false }
+        },
+      },
+    })
+    const image = { name: 'test.png', mediaType: 'image/png', data: 'AQI=' }
+    await adapter.sendMessage('target', 'hi', { files: [image, { name: 'a.txt', data: 'AwQ=' }] })
+    assert.deepEqual(content, [{ type: 'text', text: 'hi' }, { type: 'image', ...image }, { type: 'file', receiptId: 'ticket' }])
+    assert.deepEqual(await adapter.readAttachment('target', 10, 0), { data: 'AQI=' })
+    assert.deepEqual(await adapter.readAttachment('target', 10, 1), { data: 'AwQ=' })
+    await assert.rejects(adapter.readAttachment('target', 10, 2))
+    await assert.rejects(adapter.readAttachment('target', 11, 0))
+  })
+})
+
 describe('DSH conversation settings', () => {
   it('uses the 0.2 session catalog and confirms the live Session permission', async () => {
     const { ctx } = createMockDshContext()
     const session = { preset: 'read' }
     const services = {
+      attachments: undefined,
+      fileUploads: undefined,
       modelController: undefined,
       llm: undefined,
       permissionPresets: {
@@ -437,6 +481,8 @@ describe('DSH conversation settings', () => {
     const b = { provider: 'p', model: 'b' }
     const state = new Map(['first', 'other'].map(id => [id, { model: a, permission: 'read' }]))
     const services = {
+      attachments: undefined,
+      fileUploads: undefined,
       llm: { async resolveCallConfig() {} },
       modelController: {
         async catalog() {

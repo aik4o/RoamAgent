@@ -594,6 +594,11 @@ fn codex_item_to_message(
             let mut texts = Vec::new();
             if let Some(arr) = item.get("content").and_then(|v| v.as_array()) {
                 for part in arr {
+                    if part["type"] == "localImage" {
+                        if let Some(link) = part["path"].as_str().and_then(|p| crate::files::markdown(std::path::Path::new(p))) {
+                            if !texts.iter().any(|t: &String| t.contains(&link)) { texts.push(link); }
+                        }
+                    }
                     if let Some(t) = part.get("text").and_then(|v| v.as_str()) {
                         if !t.trim().is_empty() {
                             texts.push(t.trim().to_string());
@@ -727,16 +732,28 @@ fn codex_item_to_message(
                 })
                 .unwrap_or_else(|| "文件修改".into());
             let (arg_preview, arg_trunc, _) = truncate_preview(&summary, limit);
+            let mut blocks = vec![MessageBlock::ToolCall {
+                call_id,
+                name: "file_change".into(),
+                arguments_preview: arg_preview,
+                arguments_truncated: arg_trunc,
+            }];
+            let links: Vec<_> = item["changes"].as_array().into_iter().flatten()
+                .filter(|c| c["kind"]["type"] != "delete")
+                .filter_map(|c| c["path"].as_str())
+                .filter(|p| !p.contains(['<', '>', '\r', '\n']))
+                .filter_map(|p| {
+                    let name = std::path::Path::new(p).file_name()?.to_str()?.replace(['[', ']'], "_");
+                    Some(format!("[{name}](<{p}>)"))
+                }).take(12).collect();
+            if !links.is_empty() {
+                blocks.push(MessageBlock::Text { text: links.join("\n") });
+            }
             Some(BridgeMessage {
                 seq,
                 time: time_ms,
                 role: "assistant".into(),
-                blocks: vec![MessageBlock::ToolCall {
-                    call_id,
-                    name: "file_change".into(),
-                    arguments_preview: arg_preview,
-                    arguments_truncated: arg_trunc,
-                }],
+                blocks,
                 interrupted: None,
                 streaming: None,
             })
@@ -1137,7 +1154,7 @@ impl CodexAdapterState {
                 }
 
                 if let Some(prompt) = initial_prompt {
-                    let _ = self.send_message_internal(&tid, &prompt).await;
+                    let _ = self.send_message_internal(&tid, &prompt, &[]).await;
                 }
 
                 let overrides = self.workspace_overrides.read().await.clone();
@@ -1267,7 +1284,7 @@ impl CodexAdapterState {
                     None => Ok(Value::Null),
                 }
             }
-            "sendMessage" => {
+            "sendMessage" | "sendAttachments" => {
                 let sid = params
                     .get("sessionId")
                     .and_then(|v| v.as_str())
@@ -1276,7 +1293,8 @@ impl CodexAdapterState {
                     .get("text")
                     .and_then(|v| v.as_str())
                     .ok_or_else(|| "Missing text".to_string())?;
-                self.send_message_internal(sid, text).await?;
+                let files = if method == "sendAttachments" { params["files"].as_array().map(Vec::as_slice) } else { None };
+                self.send_message_internal(sid, text, files.unwrap_or_default()).await?;
                 Ok(json!({ "accepted": true }))
             }
             "cancelSession" => {
@@ -1298,7 +1316,7 @@ impl CodexAdapterState {
         }
     }
 
-    async fn send_message_internal(&self, thread_id: &str, text: &str) -> Result<(), String> {
+    async fn send_message_internal(&self, thread_id: &str, text: &str, files: &[Value]) -> Result<(), String> {
         let already_loaded = self.loaded_threads.lock().await.contains(thread_id);
         if !already_loaded {
             let _ = self
@@ -1343,10 +1361,11 @@ impl CodexAdapterState {
             )
             .await;
 
-        let mut turn = json!({
-            "threadId": thread_id,
-            "input": [{ "type": "text", "text": text }]
-        });
+        let mut input = vec![json!({"type":"text","text":text})];
+        for f in files.iter().filter(|f| f["mediaType"].is_string()) {
+            input.push(json!({"type":"localImage","path":f["path"]}));
+        }
+        let mut turn = json!({"threadId": thread_id, "input": input});
         let selection = self.selections.read().await.get(thread_id).cloned();
         if let Some(s) = &selection {
             s.apply(&mut turn)?;

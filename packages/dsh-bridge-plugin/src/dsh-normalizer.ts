@@ -19,17 +19,25 @@ function truncateText(text: string, limit: number): { preview: string; truncated
   return { preview: text.slice(0, limit), truncated: true, total }
 }
 
-function extractTextParts(content: unknown): string {
+function extractTextParts(content: unknown, includeFiles = false): string {
   if (typeof content === 'string') return content
   if (!Array.isArray(content)) return ''
   const parts: string[] = []
-  for (const part of content) {
+  const linked = content.some(p => typeof p?.text === 'string' && p.text.includes('/.agent-bridge/attachments/'))
+  for (const [index, part] of content.entries()) {
     if (typeof part === 'string') {
       parts.push(part)
     } else if (part && typeof part === 'object') {
       const obj = part as Record<string, unknown>
       if (obj.type === 'text' && typeof obj.text === 'string') {
         parts.push(obj.text)
+      } else if (includeFiles && (obj.type === 'image' || obj.type === 'file') && obj.attachment) {
+        if (linked) continue
+        const ref = obj.attachment as Record<string, unknown>
+        const suffix = String(ref.mediaType ?? 'image/png').split('/').pop()
+        const name = String(ref.name ?? (obj.type === 'image' ? 'image.' + suffix : 'file.bin'))
+          .replace(/[\\/\[\]\r\n]/g, '_')
+        parts.push(`[${name}](roam-dsh:${index}/${encodeURIComponent(name)})`)
       } else if (obj.type === 'image') {
         parts.push('[图片附件]')
       } else if (obj.type === 'file') {
@@ -128,7 +136,7 @@ export function normalizeDshEvent(event: DshWireEventLike, fullDetail = false): 
     if (kind !== undefined && kind !== 'user' && kind !== 'retry') {
       return null
     }
-    const text = extractTextParts(data.content)
+    const text = extractTextParts(data.content, true)
     if (!text.trim()) return null
     return {
       seq: event.seq,
@@ -153,7 +161,7 @@ export function normalizeDshEvent(event: DshWireEventLike, fullDetail = false): 
       blocks.push({ type: 'reasoning', text: reasoning })
     }
 
-    const text = extractTextParts(msg.content)
+    const text = extractTextParts(msg.content, true)
     if (text.trim().length > 0) {
       blocks.push({ type: 'text', text })
     }

@@ -10,3 +10,4 @@
 | [0002](0002-proxy-not-propagated-breaks-rendezvous.md) | 系统代理未透传导致 `ntfy.sh` 无线寻址通道失效 | `start-hub-silent.vbs` 代理注入 + [防御模式 #2](../defensive-patterns.md) |
 | [0003](0003-voice-worker-startup-timeout-loop.md) | 语音模型冷加载 29.8 秒撞上 20 秒启动超时引发反复重启死循环 | 启动即回报 `ready` + 后台预热 + [防御模式 #6](../defensive-patterns.md) |
 | [0004](0004-antigravity-question-ack.md) | 手机显示已回答，反重力仍在等待 | 绑定提问步骤并核对工具完成记录 |
+| [0005](0005-antigravity-first-attachment.md) | 反重力新对话首条附件下载报错 | 保留尚未出现在桌面列表中的新对话，限制等待时间 |

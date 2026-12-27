@@ -3,6 +3,7 @@ pub mod antigravity_adapter;
 pub mod auth;
 pub mod codex_adapter;
 pub mod e2ee;
+mod files;
 pub mod launcher;
 pub mod network;
 pub mod pairing;

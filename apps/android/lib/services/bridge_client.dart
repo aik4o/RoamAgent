@@ -5,6 +5,7 @@ import 'package:http/http.dart' as http;
 import 'package:web_socket_channel/io.dart';
 import 'package:web_socket_channel/web_socket_channel.dart';
 import '../models/bridge_models.dart';
+import '../models/chat_file.dart';
 import '../models/session_options.dart';
 import 'e2ee_v2.dart';
 
@@ -573,12 +574,34 @@ class BridgeClient {
     return BridgeMessage.fromJson(data['message'] as Map<String, dynamic>);
   }
 
+  Future<Uint8List> downloadAttachment(BridgeSessionSummary session, ChatFile file) async {
+    if (!hasE2ee) throw const BridgeApiException(403, '附件需要 E2EE v2 配对');
+    final data = await _requestJson('GET',
+        '/api/v1/agents/${Uri.encodeComponent(session.agentId)}/sessions/${Uri.encodeComponent(session.id)}/attachments/${Uri.encodeComponent(file.id)}',
+        timeout: const Duration(seconds: 90));
+    return base64Decode(data['data'] as String);
+  }
+
   Future<BridgeSessionSummary?> sendMessage(
     String agentId,
     String sessionId,
     String text, {
     String mode = 'queue',
+    List<PickedChatFile> files = const [],
   }) async {
+    if (files.isNotEmpty) {
+      if (!hasE2ee) throw const BridgeApiException(403, '附件需要 E2EE v2 配对');
+      final receipt = await _requestJson(
+        'POST',
+        '/api/v1/agents/${Uri.encodeComponent(agentId)}/sessions/${Uri.encodeComponent(sessionId)}/attachments',
+        body: {'text': text, 'files': files.map((file) => file.encode()).toList()},
+        timeout: const Duration(seconds: 90),
+      );
+      if (receipt['ok'] != true && receipt['accepted'] != true) {
+        throw const BridgeApiException(502, '附件发送结果不明，请先查看原对话');
+      }
+      return null;
+    }
     final res = await _requestJson(
       'POST',
       '/api/v1/agents/${Uri.encodeComponent(agentId)}/sessions/${Uri.encodeComponent(sessionId)}/messages',

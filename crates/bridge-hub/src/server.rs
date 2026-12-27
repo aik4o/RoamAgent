@@ -832,6 +832,18 @@ async fn dispatch_e2ee_inner(
             }
             (200, Value::Object(out))
         }
+        ("POST", ["api", "v1", "agents", agent_id, "sessions", session_id, "attachments"]) => {
+            match crate::files::send(&state.bus, agent_id, session_id, body.unwrap_or_default()).await {
+                Ok(ack) => (200, ack),
+                Err((c, m)) => (c, json!({ "error": m })),
+            }
+        }
+        ("GET", ["api", "v1", "agents", agent_id, "sessions", session_id, "attachments", id]) => {
+            match crate::files::download(&state.bus, agent_id, session_id, id).await {
+                Ok(file) => (200, file),
+                Err((c, m)) => (c, json!({ "error": m })),
+            }
+        }
         ("GET", ["api", "v1", "agents", agent_id, "sessions", session_id, "messages"]) => {
             let limit = query
                 .get("limit")
@@ -852,7 +864,14 @@ async fn dispatch_e2ee_inner(
                 )
                 .await
             {
-                Ok(page) => (200, page),
+                Ok(mut page) => {
+                    if let Some(messages) = page["messages"].as_array_mut() {
+                        for msg in messages {
+                            state.bus.files.decorate(agent_id, session_id, msg);
+                        }
+                    }
+                    (200, page)
+                }
                 Err((c, m)) => (c, json!({ "error": m })),
             }
         }
@@ -880,7 +899,10 @@ async fn dispatch_e2ee_inner(
                 .await
             {
                 Ok(Value::Null) => (404, json!({ "error": "Message not found" })),
-                Ok(msg) => (200, json!({ "message": msg })),
+                Ok(mut msg) => {
+                    state.bus.files.decorate(agent_id, session_id, &mut msg);
+                    (200, json!({ "message": msg }))
+                }
                 Err((c, m)) => (c, json!({ "error": m })),
             }
         }

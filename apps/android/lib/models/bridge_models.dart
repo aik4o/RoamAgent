@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'chat_file.dart';
 
 class QrPairingPayload {
   final int version;
@@ -271,6 +272,8 @@ class UserQuestionItem {
 }
 
 class MessageBlock {
+  final List<ChatFile> files;
+  String get displayText => files.fold(text, (value, file) => file.displayText(value));
   final String type; // text | reasoning | tool_call | tool_result | user_question
   final String text;
   final String callId;
@@ -283,6 +286,7 @@ class MessageBlock {
   final String? answerSummary;
 
   const MessageBlock({
+    this.files = const [],
     required this.type,
     this.text = '',
     this.callId = '',
@@ -367,6 +371,7 @@ class MessageBlock {
     }
     return MessageBlock(
       type: type,
+      files: ChatFile.parse(json['files']),
       text: (json['text'] ?? '').toString(),
     );
   }

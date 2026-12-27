@@ -141,8 +141,10 @@ dependencies = [
  "hkdf",
  "hostname",
  "if-addrs",
+ "percent-encoding",
  "qrcode",
  "rand 0.8.8",
+ "regex",
  "reqwest",
  "rusqlite",
  "serde",
@@ -1152,6 +1154,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "eb95882a1e14462c69aea9984bb261293ccfe6022ef8de0eda18bd5afb0052df"
 dependencies = [
  "rand_core 0.10.1",
+]
+
+[[package]]
+name = "regex"
+version = "1.12.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "843bc0191f75f3e22651ae5f1e72939ab2f72a4bc30fa80a066bd66edefc24d4"
+dependencies = [
+ "aho-corasick",
+ "memchr",
+ "regex-automata",
+ "regex-syntax",
 ]
 
 [[package]]

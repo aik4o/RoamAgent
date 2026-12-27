@@ -24,6 +24,7 @@ pub struct MobileClientHandle {
 }
 
 pub struct HubBus {
+    pub(crate) files: crate::files::FileIndex,
     host_name: String,
     adapters: RwLock<HashMap<String, AdapterConnection>>,
     pending_rpcs: RwLock<HashMap<String, oneshot::Sender<Result<Value, String>>>>,
@@ -35,6 +36,7 @@ impl HubBus {
     pub fn new(host_name: String) -> Arc<Self> {
         Arc::new(Self {
             host_name,
+            files: Default::default(),
             adapters: RwLock::new(HashMap::new()),
             pending_rpcs: RwLock::new(HashMap::new()),
             clients: RwLock::new(HashMap::new()),
@@ -136,7 +138,10 @@ impl HubBus {
             AdapterToHubFrame::GlobalEvent { event } => {
                 self.broadcast_global(&event).await;
             }
-            AdapterToHubFrame::SessionEvent { session_id, event } => {
+            AdapterToHubFrame::SessionEvent { session_id, mut event } => {
+                if let Some(message) = event.get_mut("message") {
+                    self.files.decorate(agent_id, &session_id, message);
+                }
                 self.broadcast_session(agent_id, &session_id, &event).await;
             }
         }

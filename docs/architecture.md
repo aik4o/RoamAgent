@@ -38,8 +38,7 @@ flowchart LR
 - **语音识别服务**：[`voice.rs`](../crates/bridge-hub/src/voice.rs) 管理 `GET/POST /api/v1/host/voice-asr` 多服务商配置（持久化至 `~/.agent-bridge/voice_asr.json`，支持硅基流动 / Groq 免费云端、自定义 OpenAI 兼容 `/audio/transcriptions` 接口及本地离线 `SenseVoiceSmall`），不记录语音文本日志；仅在选中本地离线模式时按需预热 Python Worker。
 
 ### 3. DeepSeek Harness 插件（`packages/dsh-bridge-plugin`）
-- 以 Cordis 插件形式运行在 DeepSeek Harness 桌面端进程内，通过本机回环 WebSocket 接入 Rust Hub。
-- 实时双向同步项目、会话、流式输出（文本与思考通道）以及工具审批卡片。
+- 桌面进程内的 Cordis 插件经回环 WebSocket 同步项目、会话、文本与思考流、原生附件和工具审批。
 
 ### 4. 本地离线语音 Worker（[`scripts/voice_asr_worker.py`](../scripts/voice_asr_worker.py)）
 - 仅在用户选择「本地离线 · SenseVoiceSmall」时启用，通过 `stdin/stdout` JSONL 与 Rust Hub 通信，后台异步加载 `SenseVoiceSmall` INT8（自带标点与 ITN）。
@@ -47,12 +46,13 @@ flowchart LR
 
 ### 5. Android 移动端（`apps/android`）
 - **通信与加密**：[`bridge_client.dart`](../apps/android/lib/services/bridge_client.dart)、[`e2ee_v2.dart`](../apps/android/lib/services/e2ee_v2.dart) 与 [`bridge_controller.dart`](../apps/android/lib/services/bridge_controller.dart) 负责多主机持久化、自动寻址重连、E2EE v2 握手及实时状态管理。
-- **聊天与侧边栏**：[`workspace_home_screen.dart`](../apps/android/lib/screens/workspace_home_screen.dart) 采用反向分页列表，折叠思考/工具卡片，渲染 `user_question` 与 A/B/C/D 互动卡片，维护按会话持久化草稿与一键清空；语音经原生通道录 16kHz WAV 后整段提交 E2EE 识别并追加至输入框。
+- [聊天与侧边栏](../apps/android/lib/screens/workspace_home_screen.dart)支持反向分页、折叠思考与工具、`user_question` 及选项卡片、对话草稿、附件预览和本地 `/` 命令。
 - **偏好与更新**：[`settings_screen.dart`](../apps/android/lib/screens/settings_screen.dart)、[`tunnel_settings_screen.dart`](../apps/android/lib/screens/tunnel_settings_screen.dart)、[`voice_asr_settings_screen.dart`](../apps/android/lib/screens/voice_asr_settings_screen.dart) 与 [`app_updater.dart`](../apps/android/lib/services/app_updater.dart) 管理主机、线路、ASR 服务商及 GitHub Release 自动更新。
 
 ## 核心数据流
 
 1. **聊天与同步**：手机 → E2EE RPC → Hub → Adapter → 桌面 Agent。`adapter_bus` 经加密 WebSocket 向订阅者分发回复。
-   - `session-options` 列出选项，按对话提交 `model` 或确认后的 `permission`。
+   - `session-options` 按对话查询、选模或确认切换权限。
+   - [附件](../crates/bridge-hub/src/files.rs)仅走 E2EE v2。`POST …/attachments` 发送，`GET …/attachments/{id}` 凭对话内引用下载。
    - 反重力的 `POST …/messages` 互斥接收 `text` 或 `questionAnswer`（`callId` 与逐题选择、自填答案）。同一提问的完成回执或工具结果确认已答。
 2. **多服务商语音识别流**：手机按下麦克风开始本地 16kHz 录音（仅显示时长与音量，不覆盖输入框）→ 停录打包完整 WAV 经 E2EE RPC 发送至 `/api/v1/voice/transcribe` → Hub 按配置直接调用硅基流动 / Groq / 自定义 OpenAI 兼容 `/audio/transcriptions` 接口，或送入本地离线 `SenseVoiceSmall` Worker → 返回带标点结果追加到当前输入框。

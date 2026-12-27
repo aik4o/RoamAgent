@@ -29,6 +29,7 @@ class MainActivity : FlutterActivity() {
         private const val SAMPLE_RATE = 16000
     }
 
+    private val documents = ChatDocuments(this)
     private val isRecording = AtomicBoolean(false)
     private var audioRecord: AudioRecord? = null
     private var recordThread: Thread? = null
@@ -121,6 +122,7 @@ class MainActivity : FlutterActivity() {
                         }
                         result.success(true)
                     }
+                    "pickChatFiles", "saveChatFile" -> documents.launch(call, result)
                     "startRecording" -> handleStartRecording(result)
                     "peekRecording" -> handlePeekRecording(result)
                     "peekPcmDelta" -> {
@@ -142,6 +144,12 @@ class MainActivity : FlutterActivity() {
                     else -> result.notImplemented()
                 }
             }
+    }
+
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (!documents.complete(requestCode, resultCode, data)) {
+            super.onActivityResult(requestCode, resultCode, data)
+        }
     }
 
     private fun handleStartRecording(result: MethodChannel.Result) {

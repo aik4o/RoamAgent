@@ -183,6 +183,10 @@ export class RustHubAdapterConnector {
           String(params.sessionId ?? ''),
           Number(params.seq ?? 0),
         )
+      case 'readAttachment':
+        if (!this.adapter.readAttachment) throw new Error('请更新 DSH 插件')
+        return this.adapter.readAttachment(String(params.sessionId ?? ''), Number(params.seq), Number(params.index))
+      case 'sendAttachments':
       case 'sendMessage':
         return await this.adapter.sendMessage(
           String(params.sessionId ?? ''),
@@ -190,6 +194,7 @@ export class RustHubAdapterConnector {
           {
             requestId: typeof params.requestId === 'string' ? params.requestId : undefined,
             mode: params.mode === 'steer' ? 'steer' : 'queue',
+            files: method === 'sendAttachments' && Array.isArray(params.files) ? params.files : undefined,
           },
         )
       case 'cancelSession':

@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::env;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bridge_protocol::{
     AdapterToHubFrame, AgentCapabilities, AgentDescriptor, BridgeMessage, BridgeSessionSummary,
@@ -114,6 +114,7 @@ struct AntigravityAdapterState {
     selected_models: RwLock<HashMap<String, String>>,
     last_workspaces: RwLock<HashMap<String, BridgeWorkspace>>,
     last_sessions: RwLock<HashMap<String, BridgeSessionSummary>>,
+    awaiting_listing: RwLock<HashMap<String, Instant>>,
 }
 
 fn now_ms() -> i64 {
@@ -860,7 +861,7 @@ impl AntigravityAdapterState {
             .await
     }
 
-    async fn send_user_message(&self, sid: &str, text: &str) -> Result<(), String> {
+    async fn send_user_message(&self, sid: &str, text: &str, files: &[Value]) -> Result<(), String> {
         let conn = self.require_connection().await?;
         // Both requests must finish within the Hub's 20-second RPC deadline.
         let models = self
@@ -871,16 +872,23 @@ impl AntigravityAdapterState {
         if self.require_connection().await? != conn {
             return Err("Antigravity 服务已切换，消息未发送，请重试".into());
         }
+        let mut payload = json!({
+            "cascadeId": sid,
+            "items": [{ "text": text }],
+            "cascadeConfig": { "plannerConfig": { "planModel": model } },
+        });
+        let media: Vec<_> = files.iter().filter(|f| f["mediaType"].is_string()).map(|f| json!({
+            "mimeType": f["mediaType"], "inlineData": f["data"], "description": f["name"]
+        })).collect();
+        if !media.is_empty() {
+            payload["media"] = Value::Array(media);
+        }
         let receipt = self
             .call_connect(
                 &conn,
                 LANGUAGE_SERVICE,
                 "SendUserCascadeMessage",
-                json!({
-                    "cascadeId": sid,
-                    "items": [{ "text": text }],
-                    "cascadeConfig": { "plannerConfig": { "planModel": model } },
-                }),
+                payload,
                 Duration::from_secs(12),
             )
             .await
@@ -1089,6 +1097,7 @@ impl AntigravityAdapterState {
                 let summary = conversation_json_to_summary(conv)
                     .ok_or_else(|| "Invalid conversation payload".to_string())?;
 
+                self.awaiting_listing.write().await.insert(summary.id.clone(), Instant::now());
                 self.last_sessions
                     .write()
                     .await
@@ -1122,6 +1131,7 @@ impl AntigravityAdapterState {
                     )
                     .await?;
                 self.last_sessions.write().await.remove(sid);
+                self.awaiting_listing.write().await.remove(sid);
                 self.selected_models.write().await.remove(sid);
                 self.bus
                     .handle_adapter_frame(
@@ -1274,7 +1284,7 @@ impl AntigravityAdapterState {
                     None => Ok(Value::Null),
                 }
             }
-            "sendMessage" => {
+            "sendMessage" | "sendAttachments" => {
                 let sid = params
                     .get("sessionId")
                     .and_then(|v| v.as_str())
@@ -1293,7 +1303,8 @@ impl AntigravityAdapterState {
                     .filter(|s| !s.trim().is_empty())
                     .ok_or_else(|| "消息内容不能为空".to_string())?;
 
-                self.send_user_message(sid, text).await?;
+                let files = if method == "sendAttachments" { params["files"].as_array().map(Vec::as_slice) } else { None };
+                self.send_user_message(sid, text, files.unwrap_or_default()).await?;
                 // Android switches conversations if the acknowledgement contains a session.
                 Ok(json!({ "ok": true }))
             }
@@ -1369,11 +1380,15 @@ impl AntigravityAdapterState {
                         .await;
                 }
             }
-            let removed: Vec<String> = prev
-                .keys()
-                .filter(|k| !seen.contains(*k))
-                .cloned()
-                .collect();
+            // CreateConversation can return before the first ListConversations snapshot includes it.
+            let removed: Vec<String> = {
+                let mut pending = self.awaiting_listing.write().await;
+                pending.retain(|id, created| !seen.contains(id) && created.elapsed() < Duration::from_secs(60));
+                prev.keys()
+                    .filter(|k| !seen.contains(*k) && !pending.contains_key(*k))
+                    .cloned()
+                    .collect()
+            };
             for rid in removed {
                 prev.remove(&rid);
                 self.bus
@@ -1454,6 +1469,7 @@ pub fn spawn_antigravity_adapter(bus: Arc<HubBus>, cfg: AntigravityConfig) {
             followed_sessions: RwLock::new(HashMap::new()),
             last_workspaces: RwLock::new(HashMap::new()),
             last_sessions: RwLock::new(HashMap::new()),
+            awaiting_listing: RwLock::default(),
         });
 
         // Pre-populate initial workspace & session maps so poller only broadcasts real diffs
@@ -1616,8 +1632,27 @@ mod tests {
             followed_sessions: RwLock::default(),
             last_workspaces: RwLock::default(),
             last_sessions: RwLock::default(),
+            awaiting_listing: RwLock::default(),
         };
         (state, rx)
+    }
+
+    #[tokio::test]
+    async fn new_session_survives_a_stale_list_until_first_seen_or_expired() {
+        let (state, _) = mock_service(|path| {
+            let value = if path.ends_with("/CreateConversation") {
+                json!({"conversation":{"id":SID}})
+            } else {
+                json!({"conversations":[]})
+            };
+            (StatusCode::OK, value)
+        }).await;
+        state.handle_rpc("createSession",json!({})).await.unwrap();
+        state.poll_once().await;
+        assert!(state.last_sessions.read().await.contains_key(SID));
+        state.awaiting_listing.write().await.insert(SID.into(), Instant::now() - Duration::from_secs(61));
+        state.poll_once().await;
+        assert!(!state.last_sessions.read().await.contains_key(SID));
     }
 
     #[tokio::test]
@@ -1641,13 +1676,19 @@ mod tests {
         let changed = json!({"response":{"defaultAgentModelId":"a"}});
         assert!(state.plan_model(SID,&changed).await.is_err());
         assert_eq!(state.plan_model("other",&changed).await.unwrap(),"a");
-        state.send_user_message(SID,"hi").await.unwrap();
+        state.send_user_message(SID, "hi", &[
+            json!({"mediaType":"image/png","name":"pic.png","data":"AQI="}),
+            json!({"name":"notes.txt","data":"AwQ="}),
+        ]).await.unwrap();
         for _ in 0..3 { assert_eq!(calls.try_recv().unwrap().0, MODELS); }
         assert!(calls.try_recv().unwrap().0.ends_with("/GetAllCascadeTrajectories"));
         assert_eq!(calls.try_recv().unwrap().0, MODELS);
         let (path,_,body) = calls.try_recv().unwrap();
         assert_eq!(path, SEND);
         assert_eq!(body["cascadeConfig"]["plannerConfig"]["planModel"],"b");
+        assert_eq!(body["media"], json!([{
+            "mimeType":"image/png","inlineData":"AQI=","description":"pic.png"
+        }]));
     }
 
     #[tokio::test]

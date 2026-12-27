@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:web_socket_channel/web_socket_channel.dart';
 import '../models/bridge_models.dart';
+import '../models/chat_file.dart';
 import '../models/session_options.dart';
 import 'bridge_client.dart';
 import 'e2ee_v2.dart';
@@ -1093,8 +1094,9 @@ class BridgeController extends ChangeNotifier {
     _appendCommittedMessage(session.id, detail);
   }
 
-  Future<BridgeSessionSummary?> sendMessage(BridgeSessionSummary session, String text) async {
-    final continued = await client.sendMessage(session.agentId, session.id, text);
+  Future<BridgeSessionSummary?> sendMessage(BridgeSessionSummary session, String text,
+      {List<PickedChatFile> files = const []}) async {
+    final continued = await client.sendMessage(session.agentId, session.id, text, files: files);
     if (continued != null) {
       _upsertSession(continued);
     }

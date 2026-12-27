@@ -5,6 +5,9 @@ import 'package:flutter/services.dart';
 import 'package:flutter_markdown_plus/flutter_markdown_plus.dart';
 import '../models/bridge_models.dart';
 import '../models/session_options.dart';
+import '../models/chat_file.dart';
+import 'chat_files.dart';
+import 'slash_commands.dart';
 import '../services/app_settings.dart';
 import '../services/bridge_controller.dart';
 import 'connect_screen.dart';
@@ -49,6 +52,7 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
   bool _loadingSession = false;
   bool _sending = false;
   String? _optionsKey;
+  final _fileDrafts = <String, List<PickedChatFile>>{};
   final _draftOptions = <OptionKind, SessionChoice>{};
   bool _hasInputText = false;
   bool _recording = false;
@@ -209,6 +213,7 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
         widget.settings.flushInputDrafts();
       }
       _lastHostId = currentHostId;
+      _fileDrafts.clear();
       _draftOptions.clear();
       _optionsKey = null;
       setState(() {
@@ -593,7 +598,52 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
     }
   }
 
-  Future<void> _showSessionOptions() async {
+  List<PickedChatFile> _pendingFiles() =>
+      _fileDrafts[_currentDraftKey()] ?? const [];
+
+  Future<void> _pickFiles({bool? images}) async {
+    final key = _currentDraftKey();
+    if (key == null || _sending) return;
+    try {
+      if (!widget.controller.client.hasE2ee) throw StateError('附件需要 E2EE v2 配对');
+      final picked = await pickChatFiles(context, images: images);
+      if (!mounted || key != _currentDraftKey() || picked.isEmpty) return;
+      final files = [..._pendingFiles(), ...picked];
+      if (files.length > 6 || files.fold<int>(0, (n, f) => n + f.bytes.length) > 8 * 1024 * 1024) {
+        throw StateError('每条消息最多 6 个附件，合计不超过 8 MB');
+      }
+      setState(() => _fileDrafts[key] = files);
+    } catch (e) {
+      if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(e is PlatformException ? e.message ?? '无法读取文件' : e.toString())));
+    }
+  }
+
+  Future<void> _runCommand(ChatCommand command) async {
+    if (_sending) return;
+    _input.clear();
+    FocusScope.of(context).unfocus();
+    switch (command) {
+      case ChatCommand.model:
+        await _showSessionOptions();
+      case ChatCommand.permissions:
+        await _showSessionOptions(initial: OptionKind.permission);
+      case ChatCommand.file:
+        await _pickFiles(images: false);
+      case ChatCommand.image:
+        await _pickFiles(images: true);
+      case ChatCommand.project:
+        await _showProjectPicker();
+      case ChatCommand.agent:
+        await _showAgentPicker();
+      case ChatCommand.newChat:
+        _startNewChat();
+      case ChatCommand.stop:
+        final active = _activeSession;
+        if (active != null) await widget.controller.cancelSession(active);
+    }
+  }
+
+  Future<void> _showSessionOptions({OptionKind initial = OptionKind.model}) async {
     final controller = widget.controller;
     final host = controller.hostConfig;
     final key = _currentDraftKey();
@@ -616,6 +666,7 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
       showDragHandle: true,
       useSafeArea: true,
       builder: (_) => SessionOptionsSheet(
+        initialTab: initial,
         title: '${host.hostName} · ${session?.title ?? "新对话"}',
         draft: session == null ? _draftOptions : const {},
         load: () async {
@@ -638,7 +689,16 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
 
   Future<void> _send() async {
     final text = _input.text.trim();
-    if (text.isEmpty || _sending) return;
+    if (_sending) return;
+    final files = _pendingFiles();
+    if (text.isEmpty && files.isEmpty) return;
+    if (text.startsWith('/')) {
+      final current = _activeSession;
+      final commands = ChatCommand.matches(text, running: current != null && widget.controller.isSessionRunning(current));
+      for (final command in commands) {
+        if ('/${command.key}' == text.toLowerCase()) return _runCommand(command);
+      }
+    }
 
     final sendDraftKey = _activeDraftKey ?? _currentDraftKey();
     var restoreKey = sendDraftKey;
@@ -658,7 +718,7 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
       if (session == null) {
         // Direct typing on the main page automatically creates a brand-new session
         // in the currently selected project (immediately synced to Desktop) and sends the prompt.
-        final sendWithCreate = _effectiveAgentId == 'antigravity' && choices.isEmpty;
+        final sendWithCreate = _effectiveAgentId == 'antigravity' && choices.isEmpty && files.isEmpty;
         session = await widget.controller.createSession(
           agentId: _effectiveAgentId,
           workspaceId: _selectedWorkspaceId,
@@ -675,6 +735,10 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
         });
         _activeDraftKey = _currentDraftKey();
         restoreKey = _activeDraftKey;
+        if (files.isNotEmpty && restoreKey != null) {
+          _fileDrafts.remove(sendDraftKey);
+          _fileDrafts[restoreKey] = files;
+        }
         _draftOptions.clear();
         _optionsKey = null;
         await widget.controller.openSession(session, limit: widget.settings.messagePageSize);
@@ -688,7 +752,8 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
         if (widget.controller.hostConfig?.id != hostId || _activeSessionId != session.id) {
           throw StateError('目标对话已变化，未发送');
         }
-        final continued = await widget.controller.sendMessage(session, text);
+        final continued = await widget.controller.sendMessage(session, text, files: files);
+        if (identical(_fileDrafts[restoreKey], files)) _fileDrafts.remove(restoreKey);
         if (continued != null && mounted) {
           setState(() {
             _activeSessionId = continued.id;
@@ -1735,7 +1800,12 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
               );
             }
             final msg = item.message!;
+            final host = c.hostConfig?.id;
             return _MessageBubble(
+              loadFile: (file) {
+                if (host == null || c.client.config?.id != host) throw StateError('主机已切换');
+                return c.client.downloadAttachment(active, file);
+              },
               key: ValueKey('msg_${item.keyId}'),
               message: msg,
               blocksOverride: item.textBlocks,
@@ -2052,9 +2122,42 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
                   ],
                 ),
               ),
+            if (!_recording && !_transcribing && !_sending)
+              SlashCommands(
+                controller: _input,
+                running: active != null && c.isSessionRunning(active),
+                onChoose: _runCommand,
+              ),
+            if (_pendingFiles().isNotEmpty)
+              SizedBox(
+                height: 50,
+                child: ListView(
+                  scrollDirection: Axis.horizontal,
+                  children: [
+                    for (final file in _pendingFiles())
+                      Padding(
+                        padding: const EdgeInsets.only(right: 6),
+                        child: InputChip(
+                          avatar: const Icon(Icons.attachment_rounded, size: 18),
+                          label: ConstrainedBox(
+                            constraints: const BoxConstraints(maxWidth: 154),
+                            child: Text(file.name, overflow: TextOverflow.ellipsis),
+                          ),
+                          onDeleted: _sending ? null : () => setState(() => _pendingFiles().remove(file)),
+                        ),
+                      ),
+                  ],
+                ),
+              ),
             Row(
               crossAxisAlignment: CrossAxisAlignment.end,
               children: [
+                IconButton(
+                  tooltip: '发送图片或文件',
+                  visualDensity: VisualDensity.compact,
+                  onPressed: _sending || _recording || _transcribing ? null : _pickFiles,
+                  icon: const Icon(Icons.add_circle_outline_rounded),
+                ),
                 Expanded(
                   child: Container(
                     decoration: BoxDecoration(
@@ -2071,7 +2174,7 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
                             maxLines: 5,
                             textInputAction: TextInputAction.newline,
                             decoration: InputDecoration(
-                              hintText: active == null ? '开始新对话' : '输入消息',
+                              hintText: active == null ? '新对话，/ 命令' : '输入消息或 /',
                               hintMaxLines: 1,
                               filled: false,
                               isDense: true,
@@ -3371,6 +3474,7 @@ class _ProcessDropdownCardState extends State<_ProcessDropdownCard> {
 }
 
 class _MessageBubble extends StatelessWidget {
+  final ChatFileLoader loadFile;
   final BridgeMessage message;
   final List<MessageBlock>? blocksOverride;
   final bool autoExpandReasoning;
@@ -3378,6 +3482,7 @@ class _MessageBubble extends StatelessWidget {
 
   const _MessageBubble({
     super.key,
+    required this.loadFile,
     required this.message,
     this.blocksOverride,
     this.autoExpandReasoning = false,
@@ -3392,7 +3497,7 @@ class _MessageBubble extends StatelessWidget {
     final blocks = blocksOverride ?? message.blocks;
 
     if (isUser) {
-      final text = blocks.map((b) => b.text).join('\n');
+      final text = blocks.map((b) => b.displayText).join('\n');
       return Align(
         alignment: Alignment.centerRight,
         child: Container(
@@ -3402,9 +3507,15 @@ class _MessageBubble extends StatelessWidget {
             color: scheme.primary,
             borderRadius: BorderRadius.circular(16),
           ),
-          child: SelectableText(
-            text,
-            style: TextStyle(color: scheme.onPrimary, fontSize: 15, height: 1.45),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              if (text.isNotEmpty) SelectableText(
+                text,
+                style: TextStyle(color: scheme.onPrimary, fontSize: 15, height: 1.45),
+              ),
+              for (final block in blocks) ..._cards(block),
+            ],
           ),
         ),
       );
@@ -3428,7 +3539,10 @@ class _MessageBubble extends StatelessWidget {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            for (final block in blocks) _buildBlock(context, block),
+            for (final block in blocks) ...[
+              if (block.files.isEmpty || block.displayText.isNotEmpty) _buildBlock(context, block),
+              ..._cards(block),
+            ],
             if (message.interrupted)
               Padding(
                 padding: const EdgeInsets.only(top: 4),
@@ -3442,6 +3556,9 @@ class _MessageBubble extends StatelessWidget {
       ),
     );
   }
+
+  Iterable<Widget> _cards(MessageBlock block) => block.files.map((file) =>
+      ChatFileCard(key: ObjectKey(file), file: file, load: loadFile));
 
   Widget _buildBlock(BuildContext context, MessageBlock block) {
     final scheme = Theme.of(context).colorScheme;
@@ -3542,7 +3659,7 @@ class _MessageBubble extends StatelessWidget {
         return Padding(
           padding: const EdgeInsets.symmetric(vertical: 2),
           child: MarkdownBody(
-            data: block.text,
+            data: block.displayText,
             selectable: true,
             styleSheet: MarkdownStyleSheet.fromTheme(Theme.of(context)).copyWith(
               p: const TextStyle(fontSize: 15, height: 1.5),
