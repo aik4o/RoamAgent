@@ -313,7 +313,7 @@ impl HubBus {
         Ok(HubSnapshot {
             host_name: self.host_name.clone(),
             hub_version: Some(crate::HUB_VERSION.to_owned()),
-            features: Some(vec!["session-options".into(), "attachments".into(), "agent-connections".into(), "codex-side-chats".into()]),
+            features: Some(vec!["session-options".into(), "attachments".into(), "agent-connections".into(), "codex-side-chats".into(), "antigravity-side-chats".into()]),
             agents: descriptors,
             workspaces,
             sessions,

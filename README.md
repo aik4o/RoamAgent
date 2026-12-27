@@ -79,7 +79,9 @@ flowchart LR
 
 发版由 [GitHub Actions](.github/workflows/android-auto-release.yml) 完成。Windows 在登录时和每 30 分钟检查稳定版本，空闲时更新。要停用检查，可在安装目录运行 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\update-windows.ps1 -Unregister`。手机可独立升级，旧主机缺少的功能需要更新该主机。
 
-**Codex 侧边聊天**。Codex 照常启动。手机打开一条 Codex 对话，向左滑动聊天内容或点顶部“侧聊”。在项目列表里也可以左滑某条对话。点“返回主对话”即可切回。若电脑上的 Codex 正在管理主对话且拒绝新建，请在电脑里新建侧边聊天，再回手机点刷新。
+**选择 Agent**。打开手机“设置 → Agent 选择”，设置默认 Agent 和当前电脑连接的软件。连接方式会同步到这台电脑的其他配对手机。
+
+**侧边聊天**。打开 Codex 或 Antigravity 桌面端的主对话，向左滑动聊天内容或点顶部“侧聊”，即可新建、刷新或打开已有侧聊。点“返回主对话”切回。左侧栏只列出项目和普通对话。若电脑上的 Codex 正在管理主对话且拒绝新建，请在电脑里新建侧边聊天，再回手机点刷新。
 
 自行从源码编译时使用以下步骤。
 

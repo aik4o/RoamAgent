@@ -5,6 +5,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:agent_bridge_android/models/bridge_models.dart';
 import 'package:agent_bridge_android/models/session_options.dart';
 import 'package:agent_bridge_android/screens/workspace_home_screen.dart';
+import 'package:agent_bridge_android/screens/settings_screen.dart';
 import 'package:agent_bridge_android/services/app_settings.dart';
 import 'package:agent_bridge_android/services/bridge_client.dart';
 import 'package:agent_bridge_android/services/bridge_controller.dart';
@@ -18,14 +19,14 @@ class _Choices extends BridgeClient {
   bool get hasE2ee => available;
 
   @override
-  Future<List<BridgeSessionSummary>> codexSideChats(String parent, {bool create = false}) async {
-    sideCalls.add('$parent/$create');
+  Future<List<BridgeSessionSummary>> sideChats(String agentId, String parent, {bool create = false}) async {
+    sideCalls.add('$agentId/$parent/$create');
     return [
       for (final id in create ? ['created'] : ['existing'])
         BridgeSessionSummary.fromJson({
           'id': '$parent/$id',
           'title': '$id side',
-          'agentId': 'codex',
+          'agentId': agentId,
           'workspaceId': 'work',
           'attachedToThreadId': parent,
         }).copyWith(running: false),
@@ -49,7 +50,8 @@ class _Choices extends BridgeClient {
 }
 
 class _Host extends BridgeController {
-  _Host(_Choices api, {this.second = false}) : super(client: api);
+  _Host(_Choices api, {this.second = false, this.primary = 'codex'}) : super(client: api);
+  final String primary;
   final bool second;
 
   @override
@@ -64,8 +66,15 @@ class _Host extends BridgeController {
   );
   @override
   List<AgentDescriptor> get agents => [
-    for (final id in ['codex', 'deepseek-harness'])
+    for (final id in [primary, 'deepseek-harness'])
       AgentDescriptor(id: id, kind: id, displayName: id, available: true),
+  ];
+  @override
+  List<HostAgentInfo> get hostAgents => [
+    HostAgentInfo.fromJson({
+      'id': primary, 'displayName': 'Desktop agent', 'installed': true,
+      'connectionMode': 'desktop', 'connectionModes': ['desktop','off'],
+    }),
   ];
   @override
   List<BridgeWorkspace> get workspaces => [
@@ -89,7 +98,7 @@ class _Host extends BridgeController {
     BridgeSessionSummary.fromJson({
       'id': 'original',
       'title': 'Original conversation',
-      'agentId': 'codex',
+      'agentId': primary,
       'workspaceId': 'work',
     }),
   ];
@@ -101,6 +110,36 @@ class _Host extends BridgeController {
 }
 
 void main() {
+  testWidgets('Agent connection and default are on a separate settings page', (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+      const MethodChannel('agent_bridge/device'), (call) async => null,
+    );
+    final settings = AppSettings();
+    await settings.load();
+    final controller = _Host(_Choices());
+    await tester.pumpWidget(MaterialApp(home: SettingsScreen(controller: controller, settings: settings)));
+    await tester.pumpAndSettle();
+    expect(find.text('默认 Agent'), findsNothing);
+    expect(find.text('Desktop agent'), findsNothing);
+    await tester.tap(find.text('Agent 选择'));
+    await tester.pumpAndSettle();
+    expect(find.text('Agent 连接 · Laptop'), findsOneWidget);
+    expect(find.text('Desktop agent'), findsOneWidget);
+    await tester.tap(find.text('默认 Agent'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('codex'));
+    await tester.pumpAndSettle();
+    expect(settings.defaultAgentId, 'codex');
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+    expect(find.text('默认 · codex'), findsOneWidget);
+    expect(find.text('Desktop agent'), findsNothing);
+    await tester.pumpWidget(const SizedBox.shrink());
+    controller.dispose();
+    settings.dispose();
+  });
+
   testWidgets('left swipe or button opens the right side panel without changing the chat', (tester) async {
     tester.view.physicalSize = const Size(360, 780);
     tester.view.devicePixelRatio = 1;
@@ -143,7 +182,7 @@ void main() {
     expect(close, findsOneWidget);
     expect(tester.getTopLeft(find.byType(Drawer)).dx, greaterThan(0));
     expect(find.text('existing side'), findsOneWidget);
-    expect(client.sideCalls, ['original/false']);
+    expect(client.sideCalls, ['codex/original/false']);
     await tap(find.text('existing side'));
     expect(close, findsNothing);
     expect(find.text('侧聊 · existing side'), findsOneWidget);
@@ -155,15 +194,12 @@ void main() {
     await swipe(center, const Offset(130, 0));
     expect(find.text('最近对话'), findsOneWidget);
     await swipe(tester.getCenter(find.text('Other conversation')), const Offset(-105, 0));
-    expect(close, findsOneWidget);
-    expect(find.text('主对话'), findsOneWidget);
-    expect(client.sideCalls.last, 'other/false');
-    await swipe(const Offset(105, 360), const Offset(230, 0));
+    expect(client.sideCalls.last, 'codex/original/false');
     expect(close, findsNothing);
     expect(find.text('最近对话'), findsNothing);
     await tap(find.text('侧聊'));
     await tap(find.text('新建侧边聊天'));
-    expect(client.sideCalls.last, 'original/true');
+    expect(client.sideCalls.last, 'codex/original/true');
     expect(find.text('侧聊 · created side'), findsOneWidget);
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pumpAndSettle();
@@ -171,7 +207,7 @@ void main() {
     settings.dispose();
   });
 
-  testWidgets('Codex side chats stay under the active parent and preserve drafts', (tester) async {
+  testWidgets('Antigravity keeps side chats out of the sidebar and preserves drafts', (tester) async {
     tester.view.physicalSize = const Size(360, 780);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.resetPhysicalSize);
@@ -183,7 +219,7 @@ void main() {
     final settings = AppSettings();
     await settings.load();
     final client = _Choices()..available = true;
-    final controller = _Host(client);
+    final controller = _Host(client, primary: 'antigravity');
     await tester.pumpWidget(MaterialApp(
       home: WorkspaceHomeScreen(controller: controller, settings: settings),
     ));
@@ -204,25 +240,33 @@ void main() {
     await tester.tapAt(const Offset(345, 380));
     await tester.pumpAndSettle();
     client.acceptSnapshot({'features': ['codex-side-chats']});
+    final button = find.text('侧聊');
+    await tap(button);
+    expect(find.textContaining('更新 RoamAgent'), findsOneWidget);
+    await tap(find.byTooltip('关闭侧边聊天'));
+    client.acceptSnapshot({'features': ['antigravity-side-chats']});
     await tester.enterText(input, 'main draft');
-    await tap(menu);
-    await tap(tab);
-    expect(client.sideCalls, ['original/false']);
+    await tester.dragFrom(const Offset(215, 360), const Offset(-130, 0));
+    await tester.pumpAndSettle();
+    expect(client.sideCalls, ['antigravity/original/false']);
     await tap(find.text('existing side'));
     expect(find.text('侧聊 · existing side'), findsOneWidget);
     expect(tester.widget<EditableText>(input).controller.text, isEmpty);
     await tester.enterText(input, 'side draft');
-    await tap(menu);
+    await tap(button);
     await tap(find.text('返回主对话'));
     expect(tester.widget<EditableText>(input).controller.text, 'main draft');
     await tap(menu);
     expect(find.text('existing side'), findsNothing);
-    await tap(tab);
+    expect(tab, findsNothing);
+    await tester.tapAt(const Offset(345, 380));
+    await tester.pumpAndSettle();
+    await tap(button);
     await tap(find.text('existing side'));
     expect(tester.widget<EditableText>(input).controller.text, 'side draft');
-    await tap(menu);
+    await tap(button);
     await tap(find.text('新建侧边聊天'));
-    expect(client.sideCalls.last, 'original/true');
+    expect(client.sideCalls.last, 'antigravity/original/true');
     expect(find.text('侧聊 · created side'), findsOneWidget);
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pumpAndSettle();

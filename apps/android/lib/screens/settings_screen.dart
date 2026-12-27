@@ -330,6 +330,107 @@ class SettingsScreen extends StatelessWidget {
     );
   }
 
+  Widget _agentSettingsPage(BuildContext context) {
+    return AnimatedBuilder(
+      animation: Listenable.merge([controller, settings]),
+      builder: (context, _) {
+        final currentHost = controller.hostConfig;
+        final connected = controller.status == ConnectionStatus.connected;
+        return Scaffold(
+          appBar: AppBar(title: const Text('Agent 选择')),
+          body: ListView(
+            padding: const EdgeInsets.symmetric(vertical: 8),
+            children: [
+              ListTile(
+                leading: const Icon(Icons.smart_toy_outlined),
+                title: const Text('默认 Agent'),
+                subtitle: Text(_agentLabel(settings.defaultAgentId)),
+                trailing: const Icon(Icons.chevron_right_rounded),
+                onTap: () => _pickDefaultAgent(context),
+              ),
+              if (currentHost != null && controller.hostAgents.isNotEmpty) ...[
+                const Divider(height: 24),
+                _SectionHeader(title: 'Agent 连接 · ${currentHost.hostName}'),
+                if (controller.client.hubVersion case final String version)
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+                    child: Text('Windows Hub · $version'),
+                  )
+                else if (controller.hostAgents.every((a) => a.connectionMode == null))
+                  const Padding(
+                    padding: EdgeInsets.fromLTRB(16, 0, 16, 8),
+                    child: Text('电脑使用旧版 Hub，仍可聊天。更新电脑后可按软件选择连接方式。'),
+                  ),
+                if (controller.hostAgents.any((a) => a.connectionMode != null))
+                  const Padding(
+                    padding: EdgeInsets.fromLTRB(16, 0, 16, 8),
+                    child: Text('只影响当前电脑，所有配对手机同步生效。关闭连接会保留原有对话。'),
+                  ),
+                for (final ha in controller.hostAgents.where((a) => a.connectionMode != null))
+                  AgentConnectionTile(
+                    key: ValueKey('${currentHost.id}:${ha.id}'),
+                    agent: ha,
+                    enabled: connected,
+                    onChange: (mode) => controller.setAgentConnection(currentHost.id, ha, mode),
+                    onLaunch: () => controller.launchHostAgent(ha.id),
+                  ),
+                for (final ha in controller.hostAgents.where((a) => a.installed && a.connectionMode == null))
+                  ListTile(
+                    leading: Icon(
+                      Icons.circle,
+                      size: 12,
+                      color: ha.connected ? Colors.green : Colors.orange,
+                    ),
+                    title: Text(ha.displayName),
+                    subtitle: Text(
+                      ha.connected
+                          ? (ha.processRunning ? '桌面端运行中 · 已在线' : '后台协议已在线')
+                          : (ha.processRunning ? '桌面端启动中...' : '未启动 · 点击右侧远程启动'),
+                      style: const TextStyle(fontSize: 12),
+                    ),
+                    trailing: controller.isLaunchingAgent(ha.id)
+                        ? const SizedBox(
+                            width: 22,
+                            height: 22,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          )
+                        : (!ha.connected && ha.launchable)
+                            ? FilledButton.tonal(
+                                onPressed: () async {
+                                  try {
+                                    final msg = await controller.launchHostAgent(ha.id);
+                                    if (context.mounted) {
+                                      ScaffoldMessenger.of(context).showSnackBar(
+                                        SnackBar(content: Text(msg)),
+                                      );
+                                    }
+                                  } catch (e) {
+                                    if (context.mounted) {
+                                      ScaffoldMessenger.of(context).showSnackBar(
+                                        SnackBar(content: Text('启动失败: $e')),
+                                      );
+                                    }
+                                  }
+                                },
+                                child: const Text('启动'),
+                              )
+                            : Text(
+                                '在线',
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.w600,
+                                  color: Colors.green.shade400,
+                                ),
+                              ),
+                  ),
+              ],
+            ],
+          ),
+        );
+      },
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
@@ -446,82 +547,16 @@ class SettingsScreen extends StatelessWidget {
                   }
                 },
               ),
-              if (controller.hostAgents.isNotEmpty) ...[
-                const Divider(height: 24),
-                _SectionHeader(title: 'Agent 连接 · ${currentHost?.hostName ?? ""}'),
-                if (controller.client.hubVersion case final String version)
-                  Padding(
-                    padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
-                    child: Text('Windows Hub · $version'),
-                  )
-                else if (controller.hostAgents.every((a) => a.connectionMode == null))
-                  const Padding(
-                    padding: EdgeInsets.fromLTRB(16, 0, 16, 8),
-                    child: Text('电脑使用旧版 Hub，仍可聊天。更新电脑后可按软件选择连接方式。'),
-                  ),
-                if (controller.hostAgents.any((a) => a.connectionMode != null))
-                  const Padding(
-                    padding: EdgeInsets.fromLTRB(16, 0, 16, 8),
-                    child: Text('只影响当前电脑，所有配对手机同步生效。关闭连接会保留原有对话。'),
-                  ),
-                for (final ha in controller.hostAgents.where((a) => a.connectionMode != null))
-                  AgentConnectionTile(
-                    key: ValueKey('${currentHost?.id}:${ha.id}'),
-                    agent: ha,
-                    enabled: connected,
-                    onChange: (mode) => controller.setAgentConnection(currentHost!.id, ha, mode),
-                    onLaunch: () => controller.launchHostAgent(ha.id),
-                  ),
-                for (final ha in controller.hostAgents.where((a) => a.installed && a.connectionMode == null))
-                  ListTile(
-                    leading: Icon(
-                      Icons.circle,
-                      size: 12,
-                      color: ha.connected ? Colors.green : Colors.orange,
-                    ),
-                    title: Text(ha.displayName),
-                    subtitle: Text(
-                      ha.connected
-                          ? (ha.processRunning ? '桌面端运行中 · 已在线' : '后台协议已在线')
-                          : (ha.processRunning ? '桌面端启动中...' : '未启动 · 点击右侧远程启动'),
-                      style: const TextStyle(fontSize: 12),
-                    ),
-                    trailing: controller.isLaunchingAgent(ha.id)
-                        ? const SizedBox(
-                            width: 22,
-                            height: 22,
-                            child: CircularProgressIndicator(strokeWidth: 2),
-                          )
-                        : (!ha.connected && ha.launchable)
-                            ? FilledButton.tonal(
-                                onPressed: () async {
-                                  try {
-                                    final msg = await controller.launchHostAgent(ha.id);
-                                    if (context.mounted) {
-                                      ScaffoldMessenger.of(context).showSnackBar(
-                                        SnackBar(content: Text(msg)),
-                                      );
-                                    }
-                                  } catch (e) {
-                                    if (context.mounted) {
-                                      ScaffoldMessenger.of(context).showSnackBar(
-                                        SnackBar(content: Text('启动失败: $e')),
-                                      );
-                                    }
-                                  }
-                                },
-                                child: const Text('启动'),
-                              )
-                            : Text(
-                                '在线',
-                                style: TextStyle(
-                                  fontSize: 12,
-                                  fontWeight: FontWeight.w600,
-                                  color: Colors.green.shade400,
-                                ),
-                              ),
-                  ),
-              ],
+              const Divider(height: 24),
+              ListTile(
+                leading: const Icon(Icons.smart_toy_outlined),
+                title: const Text('Agent 选择'),
+                subtitle: Text('默认 · ${_agentLabel(settings.defaultAgentId)}'),
+                trailing: const Icon(Icons.chevron_right_rounded),
+                onTap: () => Navigator.of(context).push(
+                  MaterialPageRoute<void>(builder: _agentSettingsPage),
+                ),
+              ),
               const Divider(height: 24),
               _SectionHeader(title: '外观与偏好'),
               ListTile(
@@ -530,13 +565,6 @@ class SettingsScreen extends StatelessWidget {
                 subtitle: Text(_themeLabel(settings.themeMode)),
                 trailing: const Icon(Icons.chevron_right_rounded),
                 onTap: () => _pickTheme(context),
-              ),
-              ListTile(
-                leading: const Icon(Icons.smart_toy_outlined),
-                title: const Text('默认 Agent'),
-                subtitle: Text(_agentLabel(settings.defaultAgentId)),
-                trailing: const Icon(Icons.chevron_right_rounded),
-                onTap: () => _pickDefaultAgent(context),
               ),
               ListTile(
                 leading: const Icon(Icons.format_list_numbered_rounded),

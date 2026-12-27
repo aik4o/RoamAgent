@@ -4,6 +4,13 @@
 
 ## [Unreleased]
 
+### Added
+- 反重力桌面端支持在手机查看、新建和继续当前主对话的[侧边聊天](.agents/notes/implemented/feature/2026-12-28-antigravity-side-chats.md)。
+
+### Changed
+- 左侧栏移除侧边聊天标签和列表左滑入口。聊天页仍可左滑或点顶部“侧聊”。
+- “设置 → Agent 选择”集中管理默认 Agent 和当前电脑的连接方式。
+
 ## [0.1.114] - 2026-12-27
 
 ### Fixed

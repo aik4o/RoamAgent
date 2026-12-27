@@ -3,13 +3,12 @@ import '../models/bridge_models.dart';
 import '../services/bridge_client.dart';
 import '../services/bridge_controller.dart';
 
-class CodexSideChats extends StatefulWidget {
-  const CodexSideChats({
+class SideChats extends StatefulWidget {
+  const SideChats({
     super.key,
     required this.controller,
     required this.parent,
     required this.activeId,
-    required this.query,
     required this.onOpen,
     required this.tile,
   });
@@ -17,15 +16,14 @@ class CodexSideChats extends StatefulWidget {
   final BridgeController controller;
   final BridgeSessionSummary parent;
   final String activeId;
-  final String query;
   final ValueChanged<BridgeSessionSummary> onOpen;
   final Widget Function(BridgeSessionSummary) tile;
 
   @override
-  State<CodexSideChats> createState() => _CodexSideChatsState();
+  State<SideChats> createState() => _SideChatsState();
 }
 
-class _CodexSideChatsState extends State<CodexSideChats> {
+class _SideChatsState extends State<SideChats> {
   bool _busy = false;
   String? _error;
 
@@ -42,7 +40,7 @@ class _CodexSideChatsState extends State<CodexSideChats> {
       _error = null;
     });
     try {
-      final rows = await widget.controller.codexSideChats(widget.parent.id, create: create);
+      final rows = await widget.controller.sideChats(widget.parent, create: create);
       if (mounted && create) widget.onOpen(rows.single);
     } catch (e) {
       if (mounted) {
@@ -58,8 +56,7 @@ class _CodexSideChatsState extends State<CodexSideChats> {
     final parent = widget.parent;
     final inSide = widget.activeId != parent.id;
     final rows = widget.controller.sessions.where((s) =>
-        s.agentId == 'codex' && s.attachedToThreadId == parent.id &&
-        s.title.toLowerCase().contains(widget.query.toLowerCase())).toList()
+        s.agentId == parent.agentId && s.attachedToThreadId == parent.id).toList()
       ..sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
     return ListView(
       padding: const EdgeInsets.fromLTRB(6, 0, 6, 16),
@@ -90,7 +87,7 @@ class _CodexSideChatsState extends State<CodexSideChats> {
           Padding(
             padding: const EdgeInsets.all(14),
             child: Text(
-              _error ?? (widget.query.isEmpty ? '还没有侧边聊天。新建后会沿用主对话的上下文。' : '没有匹配的侧边聊天'),
+              _error ?? '还没有侧边聊天。新建后会沿用主对话的上下文。',
               style: Theme.of(context).textTheme.bodySmall,
             ),
           ),

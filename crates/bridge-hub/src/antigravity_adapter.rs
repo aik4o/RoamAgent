@@ -19,6 +19,7 @@ use crate::adapter_bus::HubBus;
 mod discovery;
 mod questions;
 mod options;
+mod side_chats;
 
 const AGENT_ID: &str = "antigravity";
 const LANGUAGE_SERVICE: &str = "exa.language_server_pb.LanguageServerService";
@@ -114,6 +115,7 @@ struct AntigravityAdapterState {
     selected_models: RwLock<HashMap<String, String>>,
     last_workspaces: RwLock<HashMap<String, BridgeWorkspace>>,
     last_sessions: RwLock<HashMap<String, BridgeSessionSummary>>,
+    side_parents: RwLock<HashMap<String, String>>,
     awaiting_listing: RwLock<HashMap<String, Instant>>,
 }
 
@@ -1019,6 +1021,7 @@ impl AntigravityAdapterState {
                 };
                 serde_json::to_value(ss).map_err(|e| e.to_string())
             }
+            "listSideChats" | "createSideChat" => self.side_chats(&params, method == "createSideChat").await,
             "listPendingApprovals" => Ok(json!([])),
             "getModelCatalog" | "getSessionOptions" | "selectModel" | "selectPermission" => self.options(method, params).await,
             "createWorkspace" => {
@@ -1131,6 +1134,7 @@ impl AntigravityAdapterState {
                     )
                     .await?;
                 self.last_sessions.write().await.remove(sid);
+                self.side_parents.write().await.retain(|id, parent| id != sid && parent != sid);
                 self.awaiting_listing.write().await.remove(sid);
                 self.selected_models.write().await.remove(sid);
                 self.bus
@@ -1391,6 +1395,7 @@ impl AntigravityAdapterState {
             };
             for rid in removed {
                 prev.remove(&rid);
+                self.side_parents.write().await.retain(|_, parent| *parent != rid);
                 self.bus
                     .handle_adapter_frame(
                         AGENT_ID,
@@ -1469,6 +1474,7 @@ pub fn spawn_antigravity_adapter(bus: Arc<HubBus>, cfg: AntigravityConfig) -> to
             followed_sessions: RwLock::new(HashMap::new()),
             last_workspaces: RwLock::new(HashMap::new()),
             last_sessions: RwLock::new(HashMap::new()),
+            side_parents: RwLock::default(),
             awaiting_listing: RwLock::default(),
         });
 
@@ -1588,6 +1594,128 @@ mod tests {
     const MODELS: &str = "/exa.language_server_pb.LanguageServerService/GetAvailableModels";
     const SEND: &str = "/exa.language_server_pb.LanguageServerService/SendUserCascadeMessage";
 
+    #[tokio::test]
+    async fn native_side_questions_are_scoped_and_resume_on_the_child() {
+        let child = "7f282458-79c0-4e1f-aa53-bef613861675";
+        let branch = "d7114546-bbb2-49c5-901c-601a4013404c";
+        let archived = "39ddbd79-9a40-4d06-9c6c-889a550c5108";
+        let stale = "45029e8e-2166-49bd-9ed6-e4f80109c9b9";
+        let (state, mut calls) = mock_service(move |path| {
+            let result = match path {
+                MODELS => json!({"response":{"defaultAgentModelId":"a"}}),
+                SEND => json!({}),
+                _ => json!({"trajectorySummaries":{
+                    (SID):{"annotations":{
+                        "sideQuestionCascadeIds":[SID,child,branch,archived,stale,child],
+                        "sideQuestionTitles":{(child):"only this side"}
+                    }},
+                    (branch):{"trajectoryType":"CORTEX_TRAJECTORY_TYPE_CASCADE"},
+                    (archived):{"trajectoryType":"CORTEX_TRAJECTORY_TYPE_SIDE_QUESTION","annotations":{"archived":true}},
+                    (child):{"trajectoryType":"CORTEX_TRAJECTORY_TYPE_SIDE_QUESTION","status":"CASCADE_RUN_STATUS_IDLE"}
+                }}),
+            };
+            (StatusCode::OK, result)
+        }).await;
+        let root = conversation_json_to_summary(&json!({"id":SID,"metadata":{"projectId":"project"}})).unwrap();
+        state.last_sessions.write().await.insert(SID.into(), root);
+        let reply = state.handle_rpc("listSideChats", json!({"sessionId":SID})).await.unwrap();
+        assert_eq!(reply["attachedToThreadId"], SID);
+        assert_eq!(reply["sessions"].as_array().unwrap().len(), 1);
+        let row = &reply["sessions"][0];
+        assert_eq!(row["id"], child);
+        assert_eq!(row["title"], "only this side");
+        assert_eq!(row["agentId"], AGENT_ID);
+        assert_eq!(row["workspaceId"], "project");
+        assert!(state.handle_rpc("createSideChat", json!({"sessionId":child})).await.is_err());
+        state.handle_rpc("selectModel", json!({"sessionId":child,"provider":AGENT_ID,"model":"a"})).await.unwrap();
+        state.handle_rpc("sendMessage", json!({"sessionId":child,"text":"continue"})).await.unwrap();
+        let mut sent = 0;
+        while let Ok((path, _, body)) = calls.try_recv() {
+            assert!(!path.ends_with("/StartCascade"));
+            if path == SEND {
+                assert_eq!(body["cascadeId"], child);
+                sent += 1;
+            }
+        }
+        assert_eq!(sent, 1);
+        assert_eq!(state.last_sessions.read().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn creating_a_side_question_requires_native_link_and_never_replays_a_write() {
+        for linked in [true, false] {
+            let child = Arc::new(std::sync::Mutex::new(String::new()));
+            let (state, mut calls) = mock_service_with_body(move |path, body| {
+                let mut id = child.lock().unwrap();
+                if path.ends_with("/StartCascade") {
+                    *id = body["cascadeId"].as_str().unwrap().to_string();
+                    return (StatusCode::OK, json!({"cascadeId":*id}));
+                }
+                let ids = if linked && !id.is_empty() { vec![id.clone()] } else { vec![] };
+                (StatusCode::OK, json!({"trajectorySummaries":{
+                    (SID):{"annotations":{"sideQuestionCascadeIds":ids}},
+                    (id.clone()):{"trajectoryType":"CORTEX_TRAJECTORY_TYPE_SIDE_QUESTION"}
+                }}))
+            }).await;
+            let root = conversation_json_to_summary(&json!({"id":SID})).unwrap();
+            state.last_sessions.write().await.insert(SID.into(), root);
+            let result = state.handle_rpc("createSideChat", json!({"sessionId":SID})).await;
+            assert_eq!(result.is_ok(), linked);
+            let mut starts = 0;
+            while let Ok((path, _, body)) = calls.try_recv() {
+                if path.ends_with("/StartCascade") {
+                    starts += 1;
+                    assert_eq!(body["baseTrajectoryIdentifier"]["cascadeId"], SID);
+                    assert_eq!(body["trajectoryType"], "CORTEX_TRAJECTORY_TYPE_SIDE_QUESTION");
+                    if let Ok(reply) = &result {
+                        assert_eq!(reply["sessions"][0]["id"], body["cascadeId"]);
+                    }
+                } else {
+                    assert!(path.ends_with("/GetAllCascadeTrajectories"));
+                }
+            }
+            assert_eq!(starts, 1);
+            assert_eq!(state.side_parents.read().await.len(), usize::from(linked));
+        }
+    }
+
+    #[tokio::test]
+    async fn unloaded_side_history_reads_only_the_linked_metadata() {
+        let child = "071761dc-434f-481f-92e0-1bd76e8b4d45";
+        let loaded = Arc::new(std::sync::Mutex::new(HashSet::<String>::new()));
+        let (state, mut calls) = mock_service_with_body(move |path, body| {
+            let mut ids = loaded.lock().unwrap();
+            if path.ends_with("/GetConversationMetadata") {
+                ids.insert(body["conversationId"].as_str().unwrap().into());
+                return (StatusCode::OK, json!({}));
+            }
+            let mut rows = json!({});
+            if ids.contains(SID) {
+                rows[SID] = json!({"annotations":{"sideQuestionCascadeIds":[child, child, "invalid"]}});
+            }
+            if ids.contains(child) {
+                rows[child] = json!({"trajectoryType":"CORTEX_TRAJECTORY_TYPE_SIDE_QUESTION"});
+            }
+            (StatusCode::OK, json!({"trajectorySummaries":rows}))
+        }).await;
+        let root = conversation_json_to_summary(&json!({"id":SID})).unwrap();
+        state.last_sessions.write().await.insert(SID.into(), root);
+        for _ in 0..2 {
+            let reply = state.handle_rpc("listSideChats", json!({"sessionId":SID})).await.unwrap();
+            assert_eq!(reply["sessions"].as_array().unwrap().len(), 1);
+            assert_eq!(reply["sessions"][0]["id"], child);
+        }
+        let mut requested = Vec::new();
+        while let Ok((path, _, body)) = calls.try_recv() {
+            if path.ends_with("/GetConversationMetadata") {
+                requested.push(body["conversationId"].clone());
+            } else {
+                assert!(path.ends_with("/GetAllCascadeTrajectories"));
+            }
+        }
+        assert_eq!(requested, vec![json!(SID), json!(child)]);
+    }
+
     #[test]
     fn only_loopback_endpoints_accept_credentials() {
         assert_eq!(local_endpoint("localhost:1234"), local_endpoint("127.0.0.1:1234"));
@@ -1613,10 +1741,16 @@ mod tests {
     async fn mock_service(
         respond: impl Fn(&str) -> (StatusCode, Value) + Clone + Send + Sync + 'static,
     ) -> (AntigravityAdapterState, mpsc::UnboundedReceiver<(String, HeaderMap, Value)>) {
+        mock_service_with_body(move |path, _| respond(path)).await
+    }
+
+    async fn mock_service_with_body(
+        respond: impl Fn(&str, &Value) -> (StatusCode, Value) + Clone + Send + Sync + 'static,
+    ) -> (AntigravityAdapterState, mpsc::UnboundedReceiver<(String, HeaderMap, Value)>) {
         let (tx, rx) = mpsc::unbounded_channel();
         let app = Router::new().fallback(move |uri: Uri, headers: HeaderMap, Json(body): Json<Value>| {
+            let (status, result) = respond(uri.path(), &body);
             let _ = tx.send((uri.path().to_string(), headers, body));
-            let (status, result) = respond(uri.path());
             async move { (status, Json(result)) }
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1634,6 +1768,7 @@ mod tests {
             followed_sessions: RwLock::default(),
             last_workspaces: RwLock::default(),
             last_sessions: RwLock::default(),
+            side_parents: RwLock::default(),
             awaiting_listing: RwLock::default(),
         };
         (state, rx)

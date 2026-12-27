@@ -62,16 +62,8 @@ const PRESETS: &[(&str, &str, &str, &str)] = &[
 
 impl AntigravityAdapterState {
     async fn read_preset(&self, conn: &LocalConnection, id: &str) -> Result<&'static str, String> {
-        let summaries = self
-            .call_connect(
-                conn,
-                LANGUAGE_SERVICE,
-                "GetAllCascadeTrajectories",
-                json!({}),
-                Duration::from_secs(4),
-            )
-            .await?;
-        let entry = &summaries["trajectorySummaries"][id];
+        let summaries = self.trajectories(conn).await?;
+        let entry = &summaries[id];
         if !entry.is_object() || entry["annotations"]["archived"] == true {
             return Err("未找到反重力原对话，请刷新".into());
         }
@@ -99,16 +91,7 @@ impl AntigravityAdapterState {
             .iter()
             .find(|p| params["preset"] == p.0)
             .ok_or("未知的反重力权限预设")?;
-        {
-            let sessions = self.last_sessions.read().await;
-            let session = sessions
-                .get(id)
-                .filter(|s| !s.archived)
-                .ok_or("对话不存在，请刷新")?;
-            if session.running {
-                return Err("请等当前回复结束后再切换".into());
-            }
-        }
+        self.ensure_idle_session(conn, id).await?;
         self.read_preset(conn, id).await?;
         if &self.require_connection().await? != conn {
             return Err("反重力服务已切换，权限未修改，请刷新".into());
@@ -153,11 +136,7 @@ impl AntigravityAdapterState {
         let models = catalog(&res);
         if method == "selectModel" {
             let model = params["model"].as_str().ok_or("缺少模型")?;
-            let sessions = self.last_sessions.read().await;
-            let session = sessions.get(id).ok_or("对话不存在，请刷新")?;
-            if session.running {
-                return Err("请等当前回复结束后再切换".into());
-            }
+            self.ensure_idle_session(&conn, id).await?;
             if params["provider"] != "antigravity" || !models.iter().any(|m| m["model"] == model) {
                 return Err("反重力模型不可用，请刷新".into());
             }

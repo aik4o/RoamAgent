@@ -632,10 +632,12 @@ class BridgeController extends ChangeNotifier {
           }
         case 'snapshot':
           _applySnapshot(map['snapshot'] as Map<String, dynamic>);
-          final parent = _sessions.where((s) => s.id == _activeSessionId).firstOrNull?.attachedToThreadId;
+          final active = _sessions.where((s) => s.id == _activeSessionId).firstOrNull;
+          final parent = _sessions.where((s) => s.agentId == active?.agentId &&
+              s.id == active?.attachedToThreadId).firstOrNull;
           if (parent != null) {
             // A restarted Hub needs to rediscover the active side chat.
-            unawaited(codexSideChats(parent).then<void>((_) => _refreshActiveSessionMessages(),
+            unawaited(sideChats(parent).then<void>((_) => _refreshActiveSessionMessages(),
                 onError: (Object _) {}));
           }
         case 'workspace.upsert':
@@ -770,10 +772,10 @@ class BridgeController extends ChangeNotifier {
         .map(BridgeSessionSummary.fromJson)
         .toList();
     // Side chats are intentionally absent from the Hub's ordinary session list.
-    final roots = _sessions.where((s) => s.agentId == 'codex').map((s) => s.id).toSet();
-    if (client.supports('codex-side-chats') == true) {
-      _sessions.addAll(prevById.values.where((s) => roots.contains(s.attachedToThreadId)));
-    }
+    final roots = {for (final s in _sessions) (s.agentId, s.id)};
+    _sessions.addAll(prevById.values.where((s) => s.attachedToThreadId != null &&
+        client.supports('${s.agentId}-side-chats') == true &&
+        roots.contains((s.agentId, s.attachedToThreadId)) && !roots.contains((s.agentId, s.id))));
     _pendingApprovals = (snap['pendingApprovals'] as List? ?? const [])
         .whereType<Map<String, dynamic>>()
         .map(PendingApproval.fromJson)
@@ -1021,17 +1023,22 @@ class BridgeController extends ChangeNotifier {
     return created;
   }
 
-  Future<List<BridgeSessionSummary>> codexSideChats(String parent, {bool create = false}) async {
+  Future<List<BridgeSessionSummary>> sideChats(BridgeSessionSummary parent, {bool create = false}) async {
     final host = hostConfig?.id;
     final gen = _connectGen;
-    final rows = await client.codexSideChats(parent, create: create);
-    if (host == null || host != hostConfig?.id || gen != _connectGen ||
-        !sessions.any((s) => s.agentId == 'codex' && s.id == parent && s.attachedToThreadId == null)) {
-      throw StateError('主机或主对话已变化，请重新打开侧边聊天');
+    void checkParent() {
+      if (host == null || host != hostConfig?.id || gen != _connectGen ||
+          !sessions.any((s) => s.agentId == parent.agentId && s.id == parent.id && s.attachedToThreadId == null)) {
+        throw StateError('主机或主对话已变化，请重新打开侧边聊天');
+      }
     }
+    checkParent();
+    final rows = await client.sideChats(parent.agentId, parent.id, create: create);
+    checkParent();
     _sessions = [
       for (final s in _sessions)
-        if (create ? s.id != rows.single.id : s.attachedToThreadId != parent) s,
+        if (s.agentId != parent.agentId ||
+            (create ? s.id != rows.single.id : s.attachedToThreadId != parent.id)) s,
       ...rows,
     ];
     notifyListeners();

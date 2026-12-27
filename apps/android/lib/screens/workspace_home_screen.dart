@@ -9,7 +9,7 @@ import '../models/chat_file.dart';
 import 'chat_files.dart';
 import 'conversation_controls.dart';
 import 'codex_queue.dart';
-import 'codex_side_chats.dart';
+import 'side_chats.dart';
 import 'slash_commands.dart';
 import '../services/app_settings.dart';
 import '../services/bridge_controller.dart';
@@ -40,10 +40,7 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
   bool _drawerOpenState = false;
   bool _dragStartedOpen = false;
   final _chatScaffold = GlobalKey<ScaffoldState>();
-  BridgeSessionSummary? _pressedRow;
-  BridgeSessionSummary? _dragSession;
   double _dragDistance = 0;
-  String? _sideParentId;
   String? _lastHostId;
 
   String? _activeSessionId;
@@ -52,7 +49,6 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
   String? _drawerAgentFilter;
   final _lastWorkspaceByAgent = <String, String>{};
   String _drawerQuery = '';
-  bool _showSideChats = false;
   String? _activeDraftKey;
   bool _restoringDraft = false;
   bool _pendingInitialDraftRestore = false;
@@ -196,11 +192,11 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
 
   bool get _isDrawerOpen => _drawerController.value > 0.5;
 
-  void _openSideChats(BridgeSessionSummary? session) {
-    if (session != null && session.agentId != 'codex') return;
+  bool get _hasSideChats => _effectiveAgentId == 'codex' || _effectiveAgentId == 'antigravity';
+
+  void _openSideChats() {
     FocusManager.instance.primaryFocus?.unfocus();
     if (_drawerController.value > 0) _closeDrawer();
-    setState(() => _sideParentId = session?.attachedToThreadId ?? session?.id);
     _chatScaffold.currentState?.openEndDrawer();
   }
 
@@ -232,8 +228,6 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
       }
       _lastHostId = currentHostId;
       _chatScaffold.currentState?.closeEndDrawer();
-      _sideParentId = null;
-      _pressedRow = _dragSession = null;
       _fileDrafts.clear();
       _draftOptions.clear();
       _lastWorkspaceByAgent.clear();
@@ -242,7 +236,6 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
         _selectedWorkspaceId = null;
         _selectedAgentId = null;
         _drawerAgentFilter = null;
-        _showSideChats = false;
         _loadingSession = false;
         _sessionError = null;
       });
@@ -396,7 +389,6 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
     }
     setState(() {
       _activeSessionId = session.id;
-      _showSideChats = session.attachedToThreadId != null;
       _selectedAgentId = session.agentId;
       _selectedWorkspaceId = session.workspaceId;
       if (_drawerAgentFilter != null) _drawerAgentFilter = session.agentId;
@@ -450,7 +442,6 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
     widget.controller.setActiveViewingSession(null);
     setState(() {
       _activeSessionId = null;
-      _showSideChats = false;
       _sessionError = null;
       _loadingSession = false;
       if (agentId != null) {
@@ -1603,12 +1594,12 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
           ),
         ),
         actions: [
-          if (_effectiveAgentId == 'codex')
+          if (_hasSideChats)
             Tooltip(
               message: '侧边聊天',
               child: TextButton(
                 style: TextButton.styleFrom(minimumSize: const Size(44, 44), padding: EdgeInsets.zero),
-                onPressed: () => _openSideChats(active),
+                onPressed: _openSideChats,
                 child: const Text('侧聊'),
               ),
             ),
@@ -1704,7 +1695,6 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
         behavior: HitTestBehavior.translucent,
         onHorizontalDragStart: (_) {
           _dragStartedOpen = _drawerController.value > 0.5;
-          _dragSession = _dragStartedOpen ? _pressedRow : active;
           _dragDistance = 0;
         },
         onHorizontalDragUpdate: (details) {
@@ -1722,11 +1712,8 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
         onHorizontalDragEnd: (details) {
           if (_chatScaffold.currentState?.isEndDrawerOpen == true) return;
           final velocity = details.primaryVelocity ?? 0;
-          final target = _dragSession;
-          final codexChat = target?.agentId == 'codex' ||
-              (!_dragStartedOpen && target == null && _effectiveAgentId == 'codex');
-          if (codexChat && (_dragDistance <= -48 || velocity < -300)) {
-            _openSideChats(target);
+          if (!_dragStartedOpen && _hasSideChats && (_dragDistance <= -48 || velocity < -300)) {
+            _openSideChats();
           } else if (velocity > 160) {
             _openDrawer();
           } else if (velocity < -160) {
@@ -2383,11 +2370,13 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
 
   Widget _sideChatPanel(BuildContext context) {
     final c = widget.controller;
-    final parent = c.sessions.where((s) => s.agentId == 'codex' &&
-        s.id == _sideParentId && s.attachedToThreadId == null).firstOrNull;
+    final active = _activeSession;
+    final parentId = active?.attachedToThreadId ?? active?.id;
+    final parent = c.sessions.where((s) => s.agentId == active?.agentId &&
+        s.id == parentId && s.attachedToThreadId == null).firstOrNull;
     final hint = parent == null
-        ? '请先打开一条 Codex 对话，再向左滑动。'
-        : c.client.supports('codex-side-chats') != true
+        ? '请先打开一条 ${_shortAgentName(_effectiveAgentId)} 对话，再向左滑动。'
+        : c.client.supports('${parent.agentId}-side-chats') != true
             ? '这台电脑还未提供侧边聊天，请检查连接或更新 RoamAgent。'
             : !c.client.hasE2ee ? '请先与这台电脑完成加密配对。' : null;
     return Column(
@@ -2404,12 +2393,11 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
         Expanded(
           child: hint != null
               ? Padding(padding: const EdgeInsets.all(18), child: Text(hint))
-              : CodexSideChats(
-                  key: ValueKey((c.hostConfig?.id, parent!.id)),
+              : SideChats(
+                  key: ValueKey((c.hostConfig?.id, parent!.agentId, parent.id)),
                   controller: c,
                   parent: parent,
-                  activeId: _activeSession?.attachedToThreadId == parent.id ? _activeSessionId! : parent.id,
-                  query: '',
+                  activeId: active!.id,
                   onOpen: (session) {
                     if (_chatScaffold.currentState?.isEndDrawerOpen == true) {
                       _selectExistingSession(session);
@@ -2432,14 +2420,6 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
       }
       return true;
     }).toList();
-
-    final active = _activeSession;
-    final parentId = active?.attachedToThreadId ?? active?.id;
-    final parent = active?.agentId == 'codex' && c.client.supports('codex-side-chats') == true &&
-            c.client.hasE2ee && (_drawerAgentFilter == null || _drawerAgentFilter == 'codex')
-        ? c.sessions.where((s) => s.agentId == 'codex' && s.id == parentId && s.attachedToThreadId == null).firstOrNull
-        : null;
-    final sideTab = parent != null && _showSideChats;
 
     final filteredSessions = c.sessions.where((s) {
       if (s.attachedToThreadId != null) return false;
@@ -2618,7 +2598,7 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
                       onChanged: (v) => setState(() => _drawerQuery = v.trim()),
                       decoration: InputDecoration(
                         prefixIcon: const Icon(Icons.search_rounded, size: 18),
-                        hintText: sideTab ? '搜索侧边聊天' : '搜索会话',
+                        hintText: '搜索会话',
                         hintMaxLines: 1,
                         isDense: true,
                         filled: true,
@@ -2629,7 +2609,7 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
                       ),
                     ),
                   ),
-                  if (!sideTab && !isRecentSort && orderedKeys.length > 1 && _drawerQuery.isEmpty)
+                  if (!isRecentSort && orderedKeys.length > 1 && _drawerQuery.isEmpty)
                     IconButton(
                       tooltip: allCollapsed ? '展开全部项目' : '折叠全部项目',
                       icon: Icon(
@@ -2650,28 +2630,14 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
                   Expanded(
                     child: _SidebarSortToggle(
                       isRecent: isRecentSort,
-                      sideTab: parent == null ? null : sideTab,
-                      onSelect: (mode) {
-                        setState(() => _showSideChats = mode == 'side');
-                        if (!_showSideChats) widget.settings.setSidebarSortMode(mode);
-                      },
+                      onSelect: widget.settings.setSidebarSortMode,
                     ),
                   ),
                 ],
               ),
             ),
             Expanded(
-              child: sideTab && _drawerOpenState
-                    ? CodexSideChats(
-                        key: ValueKey((c.hostConfig?.id, parent.id)),
-                        controller: c,
-                        parent: parent,
-                        activeId: active!.id,
-                        query: _drawerQuery,
-                        onOpen: _selectExistingSession,
-                        tile: (s) => _buildSidebarSessionTile(context, session: s),
-                      )
-                    : isRecentSort
+              child: isRecentSort
                     ? (recentSessions.isEmpty
                         ? ListView(
                             children: const [
@@ -2880,7 +2846,7 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
     final isUnread = !isRunning && c.isSessionUnread(session.id);
     final selected = session.id == _activeSessionId;
 
-    final tile = Padding(
+    return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1),
       child: Material(
         color: selected
@@ -3003,13 +2969,6 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
           ),
         ),
       ),
-    );
-    if (session.agentId != 'codex' || session.attachedToThreadId != null) return tile;
-    return Listener(
-      onPointerDown: (_) => _pressedRow = session,
-      onPointerUp: (_) => _pressedRow = null,
-      onPointerCancel: (_) => _pressedRow = null,
-      child: tile,
     );
   }
 }
@@ -3208,12 +3167,10 @@ class _ChatDisplayItem {
 
 class _SidebarSortToggle extends StatelessWidget {
   final bool isRecent;
-  final bool? sideTab;
   final ValueChanged<String> onSelect;
 
   const _SidebarSortToggle({
     required this.isRecent,
-    required this.sideTab,
     required this.onSelect,
   });
 
@@ -3232,24 +3189,16 @@ class _SidebarSortToggle extends StatelessWidget {
             context,
             label: '按项目',
             icon: Icons.folder_outlined,
-            selected: !isRecent && sideTab != true,
+            selected: !isRecent,
             onTap: () => onSelect('project'),
           ),
           _buildSegment(
             context,
             label: '最近对话',
             icon: Icons.schedule_rounded,
-            selected: isRecent && sideTab != true,
+            selected: isRecent,
             onTap: () => onSelect('recent'),
           ),
-          if (sideTab != null)
-            _buildSegment(
-              context,
-              label: '侧边聊天',
-              icon: Icons.forum_outlined,
-              selected: sideTab!,
-              onTap: () => onSelect('side'),
-            ),
         ],
       ),
     );

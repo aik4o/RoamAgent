@@ -945,9 +945,9 @@ async fn dispatch_e2ee_inner(
                 Err((c, m)) => (c, json!({ "error": m })),
             }
         }
-        (verb @ ("GET" | "POST"), ["api", "v1", "agents", "codex", "sessions", id, "side-chats"]) => {
+        (verb @ ("GET" | "POST"), ["api", "v1", "agents", agent @ ("codex" | "antigravity"), "sessions", id, "side-chats"]) => {
             let op = if verb == "POST" { "createSideChat" } else { "listSideChats" };
-            match state.bus.call_rpc("codex", op, json!({ "sessionId": id })).await {
+            match state.bus.call_rpc(agent, op, json!({ "sessionId": id })).await {
                 Ok(v) => (200, v),
                 Err((c, m)) => (c, json!({ "error": m })),
             }

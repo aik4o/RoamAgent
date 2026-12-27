@@ -38,8 +38,8 @@ flowchart LR
 - **配对与端到端加密**：[`auth.rs`](../crates/bridge-hub/src/auth.rs)、[`pairing.rs`](../crates/bridge-hub/src/pairing.rs) 与 [`e2ee.rs`](../crates/bridge-hub/src/e2ee.rs) 实现一次扫码持久化配对与 **E2EE v2**（X25519 临时密钥协商 + HKDF + AEAD，WS 帧带严格递增序号防重放与防降级）。
 - **公网穿透与寻址**：[`tunnel.rs`](../crates/bridge-hub/src/tunnel.rs) 管理公网穿透线路（优先 Cloudflare Named Tunnel 等持久线路）；[`rendezvous.rs`](../crates/bridge-hub/src/rendezvous.rs) 借助 `ntfy.sh` 加密主题实现公网地址变更自动发现。
 - [连接管理](../crates/bridge-hub/src/connections.rs)经 E2EE `POST /api/v1/host/agents/{id}/connection` 切换连接，保存至 `~/.agent-bridge/agent-connections.json`。总线按配置接入并同步快照，`launcher.rs` 检测与唤醒。
-- [Codex 适配器](../crates/bridge-hub/src/codex_adapter.rs) 独立于桌面启动，按来源查询、按 ID 去重。Windows 依次选用 `CODEX_BIN`、桌面版或 CLI。其他客户端持有写入权时，[原对话队列](../crates/bridge-hub/src/codex_adapter/queue.rs)通过 `thread/queue/add` 提交，回执带 `queued` 和 `queueId`。[ACP](../crates/bridge-hub/src/agy.rs) 按软件隔离会话。[本机 CLI](../crates/bridge-hub/src/local_cli.rs) 读取 JSONL，按原 ID 或文件续聊。
-- **Antigravity** 在 Windows 按监听进程和版本匹配本机服务。[Adapter](../crates/bridge-hub/src/antigravity_adapter.rs) 用 `ConversationService` 管理对话，用 `UpdateConversationAnnotations` 合并并回读单条对话权限。指定模型或追问时调用 `SendUserCascadeMessage`。轮询推送 `message.committed`，独立核验提问答复。
+- [Codex 适配器](../crates/bridge-hub/src/codex_adapter.rs) 独立于桌面启动，按来源查询并去重。Windows 依次选用 `CODEX_BIN`、桌面版或 CLI。写入冲突时，[原对话队列](../crates/bridge-hub/src/codex_adapter/queue.rs)通过 `thread/queue/add` 提交，回执带 `queued` 和 `queueId`。[ACP](../crates/bridge-hub/src/agy.rs) 按软件隔离会话。[本机 CLI](../crates/bridge-hub/src/local_cli.rs) 读取 JSONL，按原 ID 或文件续聊。
+- [Antigravity](../crates/bridge-hub/src/antigravity_adapter.rs) 在 Windows 匹配本机服务，用 `ConversationService` 管理对话，`StartCascade` 新建侧聊并核对归属，`UpdateConversationAnnotations` 合并并回读权限，`SendUserCascadeMessage` 追问。轮询推送消息并核验提问答复。
 - **语音识别服务**：[`voice.rs`](../crates/bridge-hub/src/voice.rs) 管理 `GET/POST /api/v1/host/voice-asr` 多服务商配置（持久化至 `~/.agent-bridge/voice_asr.json`，支持硅基流动 / Groq 免费云端、自定义 OpenAI 兼容 `/audio/transcriptions` 接口及本地离线 `SenseVoiceSmall`），不记录语音文本日志；仅在选中本地离线模式时按需预热 Python Worker。
 
 ### 3. DeepSeek Harness 插件（`packages/dsh-bridge-plugin`）
@@ -51,8 +51,8 @@ flowchart LR
 
 ### 5. Android 移动端（`apps/android`）
 - **通信与加密**：[`bridge_client.dart`](../apps/android/lib/services/bridge_client.dart)、[`e2ee_v2.dart`](../apps/android/lib/services/e2ee_v2.dart) 与 [`bridge_controller.dart`](../apps/android/lib/services/bridge_controller.dart) 负责多主机持久化、自动寻址重连、E2EE v2 握手及实时状态管理。
-- [聊天与侧边栏](../apps/android/lib/screens/workspace_home_screen.dart)左滑查看侧边聊天，右滑查看项目。提供顶部详情、可展开输入框、分页、工具折叠、提问、草稿、附件和 `/` 命令。
-- [设置](../apps/android/lib/screens/settings_screen.dart)管理主机、Agent 连接、线路和 ASR 服务商。[更新器](../apps/android/lib/services/app_updater.dart)检查 GitHub Release。
+- [聊天与侧边栏](../apps/android/lib/screens/workspace_home_screen.dart)左滑或点顶部“侧聊”查看侧边聊天，右滑查看项目与最近对话。提供详情、分页、工具折叠、提问、草稿、附件和 `/` 命令。
+- [设置](../apps/android/lib/screens/settings_screen.dart)管理主机、线路和 ASR，二级页选择默认 Agent 和连接方式。[更新器](../apps/android/lib/services/app_updater.dart)检查 GitHub Release。
 
 ### 6. 版本发布与兼容
 
@@ -62,7 +62,7 @@ flowchart LR
 ## 核心数据流
 
 1. **聊天与同步**：手机 → E2EE RPC → Hub → Adapter → 桌面端或 CLI。`adapter_bus` 经加密 WebSocket 向订阅者分发回复。
-   - `side-chats` 以 Codex 主对话为范围，GET 列出、POST 创建[侧边聊天](glossary.md#side-chat)，不进入普通快照。
+   - `side-chats` 按 Codex 或 Antigravity 主对话列出（GET）或创建（POST）[侧边聊天](glossary.md#side-chat)，不进入普通快照。
    - `session-options` 查询、选模和切换权限。目录可带 `efforts` 和 `defaultEffort`。[思考强度](glossary.md#reasoning-effort)用 `effort` 传递，独立 ID 由[手机端](../apps/android/lib/models/model_groups.dart)分组。Codex 按模型声明 `supportsPersistent` 和 `supportsFast`，选择、回执和当前值用 `persistent` 和 `fast` 分别传递[持续](glossary.md#persistent-mode)与 [Fast](glossary.md#fast-mode)。同一 Codex 服务中的空闲对话通过 `thread/settings/update` 写入。核对成功返回 `appliedToOwner: true` 与 `deferred: false`。
    - [附件](../crates/bridge-hub/src/files.rs)仅走 E2EE v2。`POST …/attachments` 发送，`GET …/attachments/{id}` 凭对话内引用下载。
    - 反重力的 `POST …/messages` 互斥接收 `text` 或 `questionAnswer`（`callId` 与逐题选择、自填答案）。同一提问的完成回执或工具结果确认已答。
