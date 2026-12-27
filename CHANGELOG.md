@@ -4,6 +4,8 @@
 
 ## [Unreleased]
 
+## [0.1.115] - 2026-12-28
+
 ### Added
 - 反重力桌面端支持在手机查看、新建和继续当前主对话的[侧边聊天](.agents/notes/implemented/feature/2026-12-28-antigravity-side-chats.md)。
 
