@@ -179,6 +179,7 @@ class BridgeWorkspace {
 
 class BridgeSessionSummary {
   final String id;
+  final String? attachedToThreadId;
   final String agentId;
   final String? workspaceId;
   final String title;
@@ -191,6 +192,7 @@ class BridgeSessionSummary {
 
   const BridgeSessionSummary({
     required this.id,
+    this.attachedToThreadId,
     required this.agentId,
     this.workspaceId,
     required this.title,
@@ -213,6 +215,7 @@ class BridgeSessionSummary {
   }) {
     return BridgeSessionSummary(
       id: id,
+      attachedToThreadId: attachedToThreadId,
       agentId: agentId,
       workspaceId: workspaceId ?? this.workspaceId,
       title: title ?? this.title,
@@ -226,6 +229,7 @@ class BridgeSessionSummary {
   }
 
   factory BridgeSessionSummary.fromJson(Map<String, dynamic> json) => BridgeSessionSummary(
+        attachedToThreadId: json['attachedToThreadId'] as String?,
         id: (json['id'] ?? '').toString(),
         agentId: (json['agentId'] ?? '').toString(),
         workspaceId: json['workspaceId']?.toString(),

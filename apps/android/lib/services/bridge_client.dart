@@ -553,6 +553,28 @@ class BridgeClient {
     return BridgeSessionSummary.fromJson(data['session'] as Map<String, dynamic>);
   }
 
+  Future<List<BridgeSessionSummary>> codexSideChats(String parent, {bool create = false}) async {
+    if (!hasE2ee || supports('codex-side-chats') != true) {
+      throw const BridgeApiException(403, '侧边聊天需要新版 Hub 和加密配对');
+    }
+    final data = await _requestJson(
+      create ? 'POST' : 'GET',
+      '/api/v1/agents/codex/sessions/${Uri.encodeComponent(parent)}/side-chats',
+    );
+    final rows = data['sessions'];
+    if (data['attachedToThreadId'] != parent || rows is! List || (create && rows.length != 1)) {
+      throw const BridgeApiException(502, '无法确认侧边聊天归属，请刷新');
+    }
+    return rows.map((row) {
+      if (row is! Map<String, dynamic> || row['agentId'] != 'codex' ||
+          row['id'] is! String || row['id'] == '' || row['id'] == parent ||
+          row['archived'] == true) {
+        throw const BridgeApiException(502, '无效的侧边聊天，请刷新');
+      }
+      return BridgeSessionSummary.fromJson({...row, 'attachedToThreadId': parent});
+    }).toList();
+  }
+
   void _requireEncryptedOptions() {
     if (supports('session-options') == false) {
       throw const BridgeApiException(404, '这台电脑暂不支持对话设置，请更新 Windows Hub。');

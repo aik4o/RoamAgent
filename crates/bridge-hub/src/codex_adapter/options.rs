@@ -218,7 +218,7 @@ impl CodexAdapterState {
 
     // Only a loaded owner can change settings. A lookup must never resume a thread.
     async fn update_owner(&self, id: &str, choice: &Selection) -> Result<bool, String> {
-        if self.last_sessions.read().await.get(id).is_none_or(|s| s.blank) {
+        if self.connected_session(id).await.is_none_or(|s| s.blank) {
             return Ok(false);
         }
         let owner = self.ensure_rpc().await?;
@@ -264,7 +264,7 @@ impl CodexAdapterState {
                 .get(id)
                 .cloned()
                 .unwrap_or_default();
-            let session = self.last_sessions.read().await.get(id).cloned();
+            let session = self.connected_session(id).await;
             // Opening the picker must never acquire Codex's exclusive writer.
             // Older app-servers omit sandbox details on thread/read. Leave those
             // unset rather than guessing from the global configuration.
@@ -298,19 +298,13 @@ impl CodexAdapterState {
                 "modelDeferred":true,"permissionDeferred":true
             }));
         }
-        if id.is_empty()
-            || (!self.loaded_threads.lock().await.contains(id)
-                && !self.last_sessions.read().await.contains_key(id))
+        let session = self.connected_session(id).await;
+        if id.is_empty() || (!self.loaded_threads.lock().await.contains(id) && session.is_none())
         {
             return Err("Codex 对话不存在，请刷新".into());
         }
         if self.running_threads.read().await.contains(id)
-            || self
-                .last_sessions
-                .read()
-                .await
-                .get(id)
-                .is_some_and(|s| s.running)
+            || session.is_some_and(|s| s.running)
         {
             return Err("请等当前回复结束后再切换".into());
         }

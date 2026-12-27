@@ -38,7 +38,7 @@ flowchart LR
 - **配对与端到端加密**：[`auth.rs`](../crates/bridge-hub/src/auth.rs)、[`pairing.rs`](../crates/bridge-hub/src/pairing.rs) 与 [`e2ee.rs`](../crates/bridge-hub/src/e2ee.rs) 实现一次扫码持久化配对与 **E2EE v2**（X25519 临时密钥协商 + HKDF + AEAD，WS 帧带严格递增序号防重放与防降级）。
 - **公网穿透与寻址**：[`tunnel.rs`](../crates/bridge-hub/src/tunnel.rs) 管理公网穿透线路（优先 Cloudflare Named Tunnel 等持久线路）；[`rendezvous.rs`](../crates/bridge-hub/src/rendezvous.rs) 借助 `ntfy.sh` 加密主题实现公网地址变更自动发现。
 - [连接管理](../crates/bridge-hub/src/connections.rs)经 E2EE `POST /api/v1/host/agents/{id}/connection` 切换连接，保存至 `~/.agent-bridge/agent-connections.json`。总线按配置接入并同步快照，`launcher.rs` 检测与唤醒。
-- Codex 按来源查询，按对话 ID 去重。Windows 上 [Codex 适配器](../crates/bridge-hub/src/codex_adapter.rs) 依次考虑显式指定的 `CODEX_BIN`、当前用户安装的桌面版运行时和独立 CLI。获取目录、校验模型和实际发送使用同一实例。原对话由其他客户端持有写入权时，[原对话队列](../crates/bridge-hub/src/codex_adapter/queue.rs)通过 `thread/queue/add` 提交，手机凭 `queued` 和 `queueId` 区分排队与直接发送。[ACP](../crates/bridge-hub/src/agy.rs) 按软件隔离会话。[本机 CLI](../crates/bridge-hub/src/local_cli.rs) 读取 JSONL，按原 ID 或文件续聊。
+- [Codex 适配器](../crates/bridge-hub/src/codex_adapter.rs) 按来源查询、按 ID 去重。Windows 依次选用 `CODEX_BIN`、桌面版或 CLI，同一实例提供目录、校验和发送。其他客户端持有写入权时，[原对话队列](../crates/bridge-hub/src/codex_adapter/queue.rs)通过 `thread/queue/add` 提交，手机凭 `queued` 和 `queueId` 区分排队与直接发送。[ACP](../crates/bridge-hub/src/agy.rs) 按软件隔离会话。[本机 CLI](../crates/bridge-hub/src/local_cli.rs) 读取 JSONL，按原 ID 或文件续聊。
 - **Antigravity** 在 Windows 按监听进程和版本匹配本机服务。[Adapter](../crates/bridge-hub/src/antigravity_adapter.rs) 用 `ConversationService` 管理对话，用 `UpdateConversationAnnotations` 合并并回读单条对话权限。指定模型或追问时调用 `SendUserCascadeMessage`。轮询推送 `message.committed`，独立核验提问答复。
 - **语音识别服务**：[`voice.rs`](../crates/bridge-hub/src/voice.rs) 管理 `GET/POST /api/v1/host/voice-asr` 多服务商配置（持久化至 `~/.agent-bridge/voice_asr.json`，支持硅基流动 / Groq 免费云端、自定义 OpenAI 兼容 `/audio/transcriptions` 接口及本地离线 `SenseVoiceSmall`），不记录语音文本日志；仅在选中本地离线模式时按需预热 Python Worker。
 
@@ -62,7 +62,8 @@ flowchart LR
 ## 核心数据流
 
 1. **聊天与同步**：手机 → E2EE RPC → Hub → Adapter → 桌面端或 CLI。`adapter_bus` 经加密 WebSocket 向订阅者分发回复。
-   - `session-options` 按对话查询、选模或确认切换权限。目录可附带 `efforts` 和 `defaultEffort`。原生支持[思考强度](glossary.md#reasoning-effort)的模型在选择请求、回执和当前值中使用 `effort`，独立 ID 的档位由[手机端](../apps/android/lib/models/model_groups.dart)分组。Codex 按模型声明 `supportsPersistent` 和 `supportsFast`，选择、回执和当前值用 `persistent` 和 `fast` 分别传递[持续](glossary.md#persistent-mode)与 [Fast](glossary.md#fast-mode)。同一 Codex 服务中的空闲对话通过 `thread/settings/update` 写入。核对成功返回 `appliedToOwner: true` 与 `deferred: false`。
+   - `side-chats` 以 Codex 主对话为范围，GET 列出、POST 创建[侧边聊天](glossary.md#side-chat)，不进入普通快照。
+   - `session-options` 查询、选模和切换权限。目录可带 `efforts` 和 `defaultEffort`。[思考强度](glossary.md#reasoning-effort)用 `effort` 传递，独立 ID 由[手机端](../apps/android/lib/models/model_groups.dart)分组。Codex 按模型声明 `supportsPersistent` 和 `supportsFast`，选择、回执和当前值用 `persistent` 和 `fast` 分别传递[持续](glossary.md#persistent-mode)与 [Fast](glossary.md#fast-mode)。同一 Codex 服务中的空闲对话通过 `thread/settings/update` 写入。核对成功返回 `appliedToOwner: true` 与 `deferred: false`。
    - [附件](../crates/bridge-hub/src/files.rs)仅走 E2EE v2。`POST …/attachments` 发送，`GET …/attachments/{id}` 凭对话内引用下载。
    - 反重力的 `POST …/messages` 互斥接收 `text` 或 `questionAnswer`（`callId` 与逐题选择、自填答案）。同一提问的完成回执或工具结果确认已答。
 2. **多服务商语音识别流**：手机按下麦克风开始本地 16kHz 录音（仅显示时长与音量，不覆盖输入框）→ 停录打包完整 WAV 经 E2EE RPC 发送至 `/api/v1/voice/transcribe` → Hub 按配置直接调用硅基流动 / Groq / 自定义 OpenAI 兼容 `/audio/transcriptions` 接口，或送入本地离线 `SenseVoiceSmall` Worker → 返回带标点结果追加到当前输入框。

@@ -632,6 +632,12 @@ class BridgeController extends ChangeNotifier {
           }
         case 'snapshot':
           _applySnapshot(map['snapshot'] as Map<String, dynamic>);
+          final parent = _sessions.where((s) => s.id == _activeSessionId).firstOrNull?.attachedToThreadId;
+          if (parent != null) {
+            // A restarted Hub needs to rediscover the active side chat.
+            unawaited(codexSideChats(parent).then<void>((_) => _refreshActiveSessionMessages(),
+                onError: (Object _) {}));
+          }
         case 'workspace.upsert':
           _upsertWorkspace(BridgeWorkspace.fromJson(map['workspace'] as Map<String, dynamic>));
         case 'workspace.remove':
@@ -657,7 +663,7 @@ class BridgeController extends ChangeNotifier {
         case 'session.remove':
           final sid = map['sessionId']?.toString();
           if (sid != null) {
-            _sessions = _sessions.where((s) => s.id != sid).toList();
+            _sessions = _sessions.where((s) => s.id != sid && s.attachedToThreadId != sid).toList();
             _messagesBySession.remove(sid);
             _activeStreamBySession.remove(sid);
             if (_unreadSessionIds.remove(sid)) {
@@ -763,6 +769,11 @@ class BridgeController extends ChangeNotifier {
         .whereType<Map<String, dynamic>>()
         .map(BridgeSessionSummary.fromJson)
         .toList();
+    // Side chats are intentionally absent from the Hub's ordinary session list.
+    final roots = _sessions.where((s) => s.agentId == 'codex').map((s) => s.id).toSet();
+    if (client.supports('codex-side-chats') == true) {
+      _sessions.addAll(prevById.values.where((s) => roots.contains(s.attachedToThreadId)));
+    }
     _pendingApprovals = (snap['pendingApprovals'] as List? ?? const [])
         .whereType<Map<String, dynamic>>()
         .map(PendingApproval.fromJson)
@@ -1010,6 +1021,23 @@ class BridgeController extends ChangeNotifier {
     return created;
   }
 
+  Future<List<BridgeSessionSummary>> codexSideChats(String parent, {bool create = false}) async {
+    final host = hostConfig?.id;
+    final gen = _connectGen;
+    final rows = await client.codexSideChats(parent, create: create);
+    if (host == null || host != hostConfig?.id || gen != _connectGen ||
+        !sessions.any((s) => s.agentId == 'codex' && s.id == parent && s.attachedToThreadId == null)) {
+      throw StateError('主机或主对话已变化，请重新打开侧边聊天');
+    }
+    _sessions = [
+      for (final s in _sessions)
+        if (create ? s.id != rows.single.id : s.attachedToThreadId != parent) s,
+      ...rows,
+    ];
+    notifyListeners();
+    return rows;
+  }
+
   Future<bool> selectOption(String hostId, BridgeSessionSummary session, SessionChoice choice) async {
     BridgeSessionSummary ensureTarget() {
       final target = _sessions.where((s) => s.id == session.id && s.agentId == session.agentId).firstOrNull;
@@ -1027,7 +1055,7 @@ class BridgeController extends ChangeNotifier {
 
   Future<void> deleteSession(BridgeSessionSummary session) async {
     await client.deleteSession(session.agentId, session.id);
-    _sessions = _sessions.where((s) => s.id != session.id).toList();
+    _sessions = _sessions.where((s) => s.id != session.id && s.attachedToThreadId != session.id).toList();
     _messagesBySession.remove(session.id);
     _activeStreamBySession.remove(session.id);
     if (_unreadSessionIds.remove(session.id)) {

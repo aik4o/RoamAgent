@@ -9,6 +9,7 @@ import '../models/chat_file.dart';
 import 'chat_files.dart';
 import 'conversation_controls.dart';
 import 'codex_queue.dart';
+import 'codex_side_chats.dart';
 import 'slash_commands.dart';
 import '../services/app_settings.dart';
 import '../services/bridge_controller.dart';
@@ -46,6 +47,7 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
   String? _drawerAgentFilter;
   final _lastWorkspaceByAgent = <String, String>{};
   String _drawerQuery = '';
+  bool _showSideChats = false;
   String? _activeDraftKey;
   bool _restoringDraft = false;
   bool _pendingInitialDraftRestore = false;
@@ -224,6 +226,7 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
         _selectedWorkspaceId = null;
         _selectedAgentId = null;
         _drawerAgentFilter = null;
+        _showSideChats = false;
         _loadingSession = false;
         _sessionError = null;
       });
@@ -376,6 +379,7 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
     }
     setState(() {
       _activeSessionId = session.id;
+      _showSideChats = session.attachedToThreadId != null;
       _selectedAgentId = session.agentId;
       _selectedWorkspaceId = session.workspaceId;
       if (_drawerAgentFilter != null) _drawerAgentFilter = session.agentId;
@@ -429,6 +433,7 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
     widget.controller.setActiveViewingSession(null);
     setState(() {
       _activeSessionId = null;
+      _showSideChats = false;
       _sessionError = null;
       _loadingSession = false;
       if (agentId != null) {
@@ -1552,7 +1557,9 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Text(
-                    active?.title ?? '新对话',
+                    active?.attachedToThreadId != null && !active!.title.startsWith('侧边聊天')
+                        ? '侧聊 · ${active.title}'
+                        : active?.title ?? '新对话',
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
@@ -2343,7 +2350,16 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
       return true;
     }).toList();
 
+    final active = _activeSession;
+    final parentId = active?.attachedToThreadId ?? active?.id;
+    final parent = active?.agentId == 'codex' && c.client.supports('codex-side-chats') == true &&
+            c.client.hasE2ee && (_drawerAgentFilter == null || _drawerAgentFilter == 'codex')
+        ? c.sessions.where((s) => s.agentId == 'codex' && s.id == parentId && s.attachedToThreadId == null).firstOrNull
+        : null;
+    final sideTab = parent != null && _showSideChats;
+
     final filteredSessions = c.sessions.where((s) {
+      if (s.attachedToThreadId != null) return false;
       if (_drawerAgentFilter != null && s.agentId != _drawerAgentFilter) {
         return false;
       }
@@ -2519,7 +2535,7 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
                       onChanged: (v) => setState(() => _drawerQuery = v.trim()),
                       decoration: InputDecoration(
                         prefixIcon: const Icon(Icons.search_rounded, size: 18),
-                        hintText: '搜索会话',
+                        hintText: sideTab ? '搜索侧边聊天' : '搜索会话',
                         hintMaxLines: 1,
                         isDense: true,
                         filled: true,
@@ -2530,7 +2546,7 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
                       ),
                     ),
                   ),
-                  if (!isRecentSort && orderedKeys.length > 1 && _drawerQuery.isEmpty)
+                  if (!sideTab && !isRecentSort && orderedKeys.length > 1 && _drawerQuery.isEmpty)
                     IconButton(
                       tooltip: allCollapsed ? '展开全部项目' : '折叠全部项目',
                       icon: Icon(
@@ -2551,14 +2567,28 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
                   Expanded(
                     child: _SidebarSortToggle(
                       isRecent: isRecentSort,
-                      onSelect: (mode) => widget.settings.setSidebarSortMode(mode),
+                      sideTab: parent == null ? null : sideTab,
+                      onSelect: (mode) {
+                        setState(() => _showSideChats = mode == 'side');
+                        if (!_showSideChats) widget.settings.setSidebarSortMode(mode);
+                      },
                     ),
                   ),
                 ],
               ),
             ),
             Expanded(
-              child: isRecentSort
+              child: sideTab && _drawerOpenState
+                    ? CodexSideChats(
+                        key: ValueKey((c.hostConfig?.id, parent.id)),
+                        controller: c,
+                        parent: parent,
+                        activeId: active!.id,
+                        query: _drawerQuery,
+                        onOpen: _selectExistingSession,
+                        tile: (s) => _buildSidebarSessionTile(context, session: s),
+                      )
+                    : isRecentSort
                     ? (recentSessions.isEmpty
                         ? ListView(
                             children: const [
@@ -3088,10 +3118,12 @@ class _ChatDisplayItem {
 
 class _SidebarSortToggle extends StatelessWidget {
   final bool isRecent;
+  final bool? sideTab;
   final ValueChanged<String> onSelect;
 
   const _SidebarSortToggle({
     required this.isRecent,
+    required this.sideTab,
     required this.onSelect,
   });
 
@@ -3110,16 +3142,24 @@ class _SidebarSortToggle extends StatelessWidget {
             context,
             label: '按项目',
             icon: Icons.folder_outlined,
-            selected: !isRecent,
+            selected: !isRecent && sideTab != true,
             onTap: () => onSelect('project'),
           ),
           _buildSegment(
             context,
             label: '最近对话',
             icon: Icons.schedule_rounded,
-            selected: isRecent,
+            selected: isRecent && sideTab != true,
             onTap: () => onSelect('recent'),
           ),
+          if (sideTab != null)
+            _buildSegment(
+              context,
+              label: '侧边聊天',
+              icon: Icons.forum_outlined,
+              selected: sideTab!,
+              onTap: () => onSelect('side'),
+            ),
         ],
       ),
     );
@@ -3152,12 +3192,16 @@ class _SidebarSortToggle extends StatelessWidget {
                 color: selected ? scheme.primary : scheme.onSurfaceVariant,
               ),
               const SizedBox(width: 4),
-              Text(
-                label,
-                style: TextStyle(
-                  fontSize: 12,
-                  fontWeight: selected ? FontWeight.w600 : FontWeight.normal,
-                  color: selected ? scheme.onSurface : scheme.onSurfaceVariant,
+              Flexible(
+                child: Text(
+                  label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: selected ? FontWeight.w600 : FontWeight.normal,
+                    color: selected ? scheme.onSurface : scheme.onSurfaceVariant,
+                  ),
                 ),
               ),
             ],

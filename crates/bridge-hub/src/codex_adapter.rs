@@ -19,6 +19,7 @@ use crate::adapter_bus::HubBus;
 
 mod options;
 mod queue;
+mod side_chats;
 
 const AGENT_ID: &str = "codex";
 const PREVIEW_MAX_CHARS: usize = 600;
@@ -61,6 +62,7 @@ async fn desktop_server() -> Option<PathBuf> {
 }
 
 struct CodexRpcClient {
+    persistent_side_chats: bool,
     stdin: Mutex<ChildStdin>,
     pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>,
     next_id: AtomicU64,
@@ -160,15 +162,16 @@ impl CodexRpcClient {
             }
         });
 
-        let client = Arc::new(Self {
+        let mut client = Self {
+            persistent_side_chats: false,
             stdin: Mutex::new(stdin),
             pending,
             next_id: AtomicU64::new(1),
             _child: Mutex::new(child),
-        });
+        };
 
         // Perform JSON-RPC handshake
-        let _ = client
+        let init = client
             .call(
                 "initialize",
                 json!({
@@ -180,9 +183,10 @@ impl CodexRpcClient {
                 }),
             )
             .await?;
+        client.persistent_side_chats = side_chats::supported(&init);
         client.notify("initialized", json!({})).await?;
 
-        Ok(client)
+        Ok(Arc::new(client))
     }
 
     async fn call(&self, method: &str, params: Value) -> Result<Value, String> {
@@ -254,6 +258,7 @@ struct CodexAdapterState {
     followed_sessions: RwLock<HashSet<String>>,
     last_workspaces: RwLock<HashMap<String, BridgeWorkspace>>,
     last_sessions: RwLock<HashMap<String, BridgeSessionSummary>>,
+    side_chats: RwLock<HashMap<String, (String, BridgeSessionSummary)>>,
     /// Per-thread synthetic seq counter for live committed messages
     live_seq: Mutex<HashMap<String, i64>>,
     notif_tx: mpsc::UnboundedSender<(String, Value)>,
@@ -911,7 +916,7 @@ impl CodexAdapterState {
         let mut sessions = Vec::new();
         let mut seen = HashSet::new();
         for item in [desktop, terminal].iter().flat_map(|v|v["data"].as_array()).flatten() {
-            if !thread_visible(&mode, item) {
+            if item["attachedToThreadId"].is_string() || !thread_visible(&mode, item) {
                 continue;
             }
             if let Some(s) = thread_value_to_summary(item, &gstate, &overrides, &running) {
@@ -1040,6 +1045,7 @@ impl CodexAdapterState {
             .collect();
         for rid in removed_s {
             prev_s.remove(&rid);
+            self.side_chats.write().await.retain(|_, (parent, _)| parent != &rid);
             self.bus
                 .handle_adapter_frame(
                     AGENT_ID,
@@ -1132,7 +1138,7 @@ impl CodexAdapterState {
 
     async fn handle_rpc(&self, method: &str, params: Value) -> Result<Value, String> {
         if let Some(id) = params["sessionId"].as_str() {
-            if !self.last_sessions.read().await.contains_key(id) {
+            if self.connected_session(id).await.is_none() {
                 return Err("对话未连接，请检查 Codex 的连接方式".into());
             }
         }
@@ -1158,6 +1164,10 @@ impl CodexAdapterState {
                     self.list_sessions_internal().await?
                 };
                 serde_json::to_value(ss).map_err(|e| e.to_string())
+            }
+            "listSideChats" | "createSideChat" => {
+                let parent = params["sessionId"].as_str().ok_or("缺少主对话")?;
+                self.side_chats_for(parent, method == "createSideChat").await
             }
             "listPendingApprovals" => Ok(json!([])),
             "createWorkspace" => {
@@ -1293,6 +1303,7 @@ impl CodexAdapterState {
                     .await?;
                 self.forget_options(sid).await;
                 self.last_sessions.write().await.remove(sid);
+                self.remove_side_link(sid).await;
                 self.loaded_threads.lock().await.remove(sid);
                 self.bus
                     .handle_adapter_frame(
@@ -1504,6 +1515,8 @@ impl CodexAdapterState {
                     self.running_threads.write().await.insert(tid.clone());
                     if let Some(session) = self.last_sessions.write().await.get_mut(&tid) {
                         session.running = true;
+                    } else if let Some((_, side)) = self.side_chats.write().await.get_mut(&tid) {
+                        side.running = true;
                     }
                     self.bus
                         .handle_adapter_frame(
@@ -1545,6 +1558,8 @@ impl CodexAdapterState {
                     self.running_threads.write().await.remove(&tid);
                     if let Some(session) = self.last_sessions.write().await.get_mut(&tid) {
                         session.running = false;
+                    } else if let Some((_, side)) = self.side_chats.write().await.get_mut(&tid) {
+                        side.running = false;
                     }
                     if let Some(message) = params.pointer("/turn/error/message").and_then(Value::as_str) {
                         self.bus.handle_adapter_frame(AGENT_ID, AdapterToHubFrame::GlobalEvent {
@@ -1687,6 +1702,7 @@ impl CodexAdapterState {
                 if let Some(tid) = tid {
                     self.forget_options(&tid).await;
                     self.last_sessions.write().await.remove(&tid);
+                    self.remove_side_link(&tid).await;
                     self.loaded_threads.lock().await.remove(&tid);
                     self.bus
                         .handle_adapter_frame(
@@ -1735,6 +1751,7 @@ pub fn spawn_codex_adapter(bus: Arc<HubBus>) -> tokio::task::JoinHandle<()> {
             followed_sessions: RwLock::new(HashSet::new()),
             last_workspaces: RwLock::new(HashMap::new()),
             last_sessions: RwLock::new(HashMap::new()),
+            side_chats: RwLock::default(),
             live_seq: Mutex::new(HashMap::new()),
             notif_tx,
         });
