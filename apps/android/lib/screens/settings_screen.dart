@@ -4,6 +4,7 @@ import '../services/app_settings.dart';
 import '../services/app_updater.dart';
 import '../services/bridge_controller.dart';
 import 'connect_screen.dart';
+import 'agent_connection_tile.dart';
 import 'tunnel_settings_screen.dart';
 import 'voice_asr_settings_screen.dart';
 
@@ -34,6 +35,11 @@ class SettingsScreen extends StatelessWidget {
       'deepseek-harness' => 'DeepSeek Harness',
       'codex' => 'Codex (GPT)',
       'antigravity' => 'Antigravity (反重力)',
+      'antigravity-cli' => 'Antigravity CLI',
+      'claude-code' => 'Claude Code',
+      'opencode' => 'OpenCode',
+      'cursor' => 'Cursor CLI',
+      'pi' => 'Pi',
       _ => id,
     };
   }
@@ -184,9 +190,10 @@ class SettingsScreen extends StatelessWidget {
     final picked = await showModalBottomSheet<String>(
       context: context,
       showDragHandle: true,
+      isScrollControlled: true,
       builder: (ctx) => SafeArea(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
+        child: ListView(
+          shrinkWrap: true,
           children: [
             for (final id in ids)
               ListTile(
@@ -441,8 +448,21 @@ class SettingsScreen extends StatelessWidget {
               ),
               if (controller.hostAgents.isNotEmpty) ...[
                 const Divider(height: 24),
-                _SectionHeader(title: '电脑端 Agent（支持远程启动）'),
-                for (final ha in controller.hostAgents.where((a) => a.installed))
+                _SectionHeader(title: 'Agent 连接 · ${currentHost?.hostName ?? ""}'),
+                if (controller.hostAgents.any((a) => a.connectionMode != null))
+                  const Padding(
+                    padding: EdgeInsets.fromLTRB(16, 0, 16, 8),
+                    child: Text('只影响当前电脑，所有配对手机同步生效。关闭连接会保留原有对话。'),
+                  ),
+                for (final ha in controller.hostAgents.where((a) => a.connectionMode != null))
+                  AgentConnectionTile(
+                    key: ValueKey('${currentHost?.id}:${ha.id}'),
+                    agent: ha,
+                    enabled: connected,
+                    onChange: (mode) => controller.setAgentConnection(currentHost!.id, ha, mode),
+                    onLaunch: () => controller.launchHostAgent(ha.id),
+                  ),
+                for (final ha in controller.hostAgents.where((a) => a.installed && a.connectionMode == null))
                   ListTile(
                     leading: Icon(
                       Icons.circle,

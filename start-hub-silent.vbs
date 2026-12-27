@@ -8,7 +8,10 @@ Set procEnv = shell.Environment("Process")
 If proxyEnable = 1 And Len(proxyServer) > 0 And InStr(proxyServer, "=") = 0 Then
   If InStr(proxyServer, "://") = 0 Then proxyServer = "http://" & proxyServer
   procEnv("HTTP_PROXY") = proxyServer
-  procEnv("HTTPS_PROXY") = proxyServer
+  If Len(procEnv("HTTPS_PROXY")) = 0 Then
+    procEnv("HTTPS_PROXY") = proxyServer
+    procEnv("ROAM_HUB_ADDED_HTTPS_PROXY") = "1"
+  End If
   procEnv("NO_PROXY") = "127.0.0.1,localhost"
 End If
 agEnvPath = shell.ExpandEnvironmentStrings("%USERPROFILE%") & "\.agent-bridge\antigravity-live.env"

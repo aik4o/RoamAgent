@@ -107,15 +107,14 @@ impl CodexAdapterState {
                 .cloned()
                 .unwrap_or_default();
             let session = self.last_sessions.read().await.get(id).cloned();
-            let settings = if session.as_ref().is_some_and(|s| !s.blank && !s.running) {
-                let res = self
-                    .rpc_call("thread/resume", json!({"threadId":id,"excludeTurns":true}))
-                    .await?;
-                if res["thread"]["id"] != id {
-                    return Err("Codex 返回的对话不匹配".into());
+            // Opening the picker must never acquire Codex's exclusive writer.
+            // Older app-servers omit sandbox details on thread/read. Leave those
+            // unset rather than guessing from the global configuration.
+            let settings = if session.as_ref().is_some_and(|s| !s.blank) {
+                match self.rpc_call("thread/read", json!({"threadId":id,"includeTurns":false})).await {
+                    Ok(res) if res["thread"]["id"] == id => res["thread"].clone(),
+                    _ => Value::Null,
                 }
-                self.loaded_threads.lock().await.insert(id.into());
-                res
             } else {
                 Value::Null
             };

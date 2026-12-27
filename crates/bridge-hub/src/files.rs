@@ -195,7 +195,7 @@ fn home() -> Result<PathBuf, Failure> {
         .ok_or((500, "找不到用户目录".into()))
 }
 fn storage(agent: &str, sid: &str) -> Result<PathBuf, Failure> {
-    if !matches!(agent, "codex" | "antigravity" | "deepseek-harness")
+    if !(matches!(agent, "codex" | "antigravity" | "antigravity-cli" | "deepseek-harness") || crate::cli::ADDED.contains(&agent))
         || sid.len() > 160
         || sid.is_empty()
         || !sid
@@ -288,6 +288,11 @@ pub async fn download(bus: &HubBus, agent: &str, sid: &str, id: &str) -> Result<
         .ok_or((404, "文件引用已过期，请重新打开对话".to_string()))?;
     let mut roots = vec![storage(agent, sid)?];
     let s = session(bus, agent, sid).await?;
+    if agent == "antigravity-cli" {
+        if let Some(raw) = sid.strip_prefix("agy_").filter(|s| Uuid::try_parse(s).is_ok()) {
+            roots.push(home()?.join(".gemini/antigravity-cli/brain").join(raw));
+        }
+    }
     let path = match path {
         Source::Local(p) => p,
         Source::Dsh { seq, index } => {

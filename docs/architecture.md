@@ -1,6 +1,6 @@
 # 系统架构总图
 
-本文件描述 RoamAgent（AgentBridge）当前生效的整体拓扑、模块边界与核心数据流。术语定义以 [术语表](glossary.md) 为准；历史决策动机与否决方案见 [Agent Notes](../.agents/notes/README.md)。
+参见[术语表](glossary.md)与[决策记录](../.agents/notes/README.md)。
 
 ## 整体拓扑
 
@@ -9,8 +9,10 @@ flowchart LR
     Phone["Android 移动端 (Flutter)\napps/android"]
     Tunnel["公网穿透 / 局域网 / Tailscale\nCloudflare Named Tunnel · LAN"]
     Hub["Rust Hub 守护网关 (Tokio + Axum)\ncrates/bridge-hub"]
-    DSH["DeepSeek Harness\npackages/dsh-bridge-plugin"]
-    Codex["OpenAI Codex Desktop\ncodex_adapter.rs"]
+    DSH["DeepSeek Harness 桌面端或 dsh web\npackages/dsh-bridge-plugin"]
+    Codex["Codex 桌面端和 CLI\ncodex_adapter.rs"]
+    ACP["agy / OpenCode / Cursor CLI"]
+    Local["Claude Code / Pi"]
     AG["Antigravity\nantigravity_adapter.rs"]
     ASR["本地离线 ASR Worker\nscripts/voice_asr_worker.py"]
 
@@ -18,6 +20,8 @@ flowchart LR
     Tunnel <--> Hub
     Hub <-- "Loopback WS (/ws/v1/adapter)" --> DSH
     Hub <-- "stdio JSON-RPC (codex app-server)" --> Codex
+    Hub <-- "ACP stdio" --> ACP
+    Hub <-- "JSONL" --> Local
     Hub <-- "本机 Connect HTTP" --> AG
     Hub <-- "stdio JSONL" --> ASR
 ```
@@ -33,12 +37,13 @@ flowchart LR
 - **网络与接入**：[`server.rs`](../crates/bridge-hub/src/server.rs) 提供直连 HTTP/WS 路由与 `/api/v1/e2ee/rpc` 加密 RPC 网关；[`network.rs`](../crates/bridge-hub/src/network.rs) 聚合本机局域网、Tailscale 与公网端点。
 - **配对与端到端加密**：[`auth.rs`](../crates/bridge-hub/src/auth.rs)、[`pairing.rs`](../crates/bridge-hub/src/pairing.rs) 与 [`e2ee.rs`](../crates/bridge-hub/src/e2ee.rs) 实现一次扫码持久化配对与 **E2EE v2**（X25519 临时密钥协商 + HKDF + AEAD，WS 帧带严格递增序号防重放与防降级）。
 - **公网穿透与寻址**：[`tunnel.rs`](../crates/bridge-hub/src/tunnel.rs) 管理公网穿透线路（优先 Cloudflare Named Tunnel 等持久线路）；[`rendezvous.rs`](../crates/bridge-hub/src/rendezvous.rs) 借助 `ntfy.sh` 加密主题实现公网地址变更自动发现。
-- **多 Agent 适配与远程唤醒**：[`adapter_bus.rs`](../crates/bridge-hub/src/adapter_bus.rs) 维护多移动端订阅分发，[`codex_adapter.rs`](../crates/bridge-hub/src/codex_adapter.rs) 对接 Codex Desktop，[`launcher.rs`](../crates/bridge-hub/src/launcher.rs) 负责检测并远程拉起桌面 Agent。
+- [连接管理](../crates/bridge-hub/src/connections.rs)经 E2EE `POST /api/v1/host/agents/{id}/connection` 切换连接，保存至 `~/.agent-bridge/agent-connections.json`。总线按配置接入并同步快照，`launcher.rs` 检测与唤醒。
+- Codex 按来源查询，按对话 ID 去重。Windows 上 [Codex 适配器](../crates/bridge-hub/src/codex_adapter.rs) 依次考虑显式指定的 `CODEX_BIN`、当前用户安装的桌面版运行时和独立 CLI。获取目录、校验模型和实际发送使用同一实例。[ACP](../crates/bridge-hub/src/agy.rs) 按软件隔离会话。[本机 CLI](../crates/bridge-hub/src/local_cli.rs) 读取 JSONL，按原 ID 或文件续聊。
 - **Antigravity** 在 Windows 按监听进程和版本匹配本机服务。[Adapter](../crates/bridge-hub/src/antigravity_adapter.rs) 用 `ConversationService` 管理对话，用 `UpdateConversationAnnotations` 合并并回读单条对话权限。指定模型或追问时调用 `SendUserCascadeMessage`。轮询推送 `message.committed`，独立核验提问答复。
 - **语音识别服务**：[`voice.rs`](../crates/bridge-hub/src/voice.rs) 管理 `GET/POST /api/v1/host/voice-asr` 多服务商配置（持久化至 `~/.agent-bridge/voice_asr.json`，支持硅基流动 / Groq 免费云端、自定义 OpenAI 兼容 `/audio/transcriptions` 接口及本地离线 `SenseVoiceSmall`），不记录语音文本日志；仅在选中本地离线模式时按需预热 Python Worker。
 
 ### 3. DeepSeek Harness 插件（`packages/dsh-bridge-plugin`）
-- 桌面进程内的 Cordis 插件经回环 WebSocket 同步项目、会话、文本与思考流、原生附件和工具审批。
+- 桌面端与 Hub 托管的 CLI 进程共用会话库，Hub 只接入所选端的 Cordis 插件，经回环 WebSocket 同步项目、会话、文本与思考流、原生附件和工具审批。
 
 ### 4. 本地离线语音 Worker（[`scripts/voice_asr_worker.py`](../scripts/voice_asr_worker.py)）
 - 仅在用户选择「本地离线 · SenseVoiceSmall」时启用，通过 `stdin/stdout` JSONL 与 Rust Hub 通信，后台异步加载 `SenseVoiceSmall` INT8（自带标点与 ITN）。
@@ -46,12 +51,12 @@ flowchart LR
 
 ### 5. Android 移动端（`apps/android`）
 - **通信与加密**：[`bridge_client.dart`](../apps/android/lib/services/bridge_client.dart)、[`e2ee_v2.dart`](../apps/android/lib/services/e2ee_v2.dart) 与 [`bridge_controller.dart`](../apps/android/lib/services/bridge_controller.dart) 负责多主机持久化、自动寻址重连、E2EE v2 握手及实时状态管理。
-- [聊天与侧边栏](../apps/android/lib/screens/workspace_home_screen.dart)支持反向分页、折叠思考与工具、`user_question` 及选项卡片、对话草稿、附件预览和本地 `/` 命令。
-- **偏好与更新**：[`settings_screen.dart`](../apps/android/lib/screens/settings_screen.dart)、[`tunnel_settings_screen.dart`](../apps/android/lib/screens/tunnel_settings_screen.dart)、[`voice_asr_settings_screen.dart`](../apps/android/lib/screens/voice_asr_settings_screen.dart) 与 [`app_updater.dart`](../apps/android/lib/services/app_updater.dart) 管理主机、线路、ASR 服务商及 GitHub Release 自动更新。
+- [聊天与侧边栏](../apps/android/lib/screens/workspace_home_screen.dart)提供顶部详情、可展开输入框、分页、工具折叠、提问、草稿、附件和 `/` 命令。
+- [设置](../apps/android/lib/screens/settings_screen.dart)管理主机、Agent 连接、线路和 ASR 服务商。[更新器](../apps/android/lib/services/app_updater.dart)检查 GitHub Release。
 
 ## 核心数据流
 
-1. **聊天与同步**：手机 → E2EE RPC → Hub → Adapter → 桌面 Agent。`adapter_bus` 经加密 WebSocket 向订阅者分发回复。
+1. **聊天与同步**：手机 → E2EE RPC → Hub → Adapter → 桌面端或 CLI。`adapter_bus` 经加密 WebSocket 向订阅者分发回复。
    - `session-options` 按对话查询、选模或确认切换权限。
    - [附件](../crates/bridge-hub/src/files.rs)仅走 E2EE v2。`POST …/attachments` 发送，`GET …/attachments/{id}` 凭对话内引用下载。
    - 反重力的 `POST …/messages` 互斥接收 `text` 或 `questionAnswer`（`callId` 与逐题选择、自填答案）。同一提问的完成回执或工具结果确认已答。

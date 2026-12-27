@@ -7,6 +7,7 @@ import '../models/bridge_models.dart';
 import '../models/session_options.dart';
 import '../models/chat_file.dart';
 import 'chat_files.dart';
+import 'conversation_controls.dart';
 import 'slash_commands.dart';
 import '../services/app_settings.dart';
 import '../services/bridge_controller.dart';
@@ -42,6 +43,7 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
   String? _selectedWorkspaceId;
   String? _selectedAgentId;
   String? _drawerAgentFilter;
+  final _lastWorkspaceByAgent = <String, String>{};
   String _drawerQuery = '';
   String? _activeDraftKey;
   bool _restoringDraft = false;
@@ -51,9 +53,8 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
 
   bool _loadingSession = false;
   bool _sending = false;
-  String? _optionsKey;
   final _fileDrafts = <String, List<PickedChatFile>>{};
-  final _draftOptions = <OptionKind, SessionChoice>{};
+  final _draftOptions = <String, Map<OptionKind, SessionChoice>>{};
   bool _hasInputText = false;
   bool _recording = false;
   bool _transcribing = false;
@@ -104,6 +105,7 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
     if (sid != null && sid.isNotEmpty) {
       return _sessionDraftKey(hostId, _effectiveAgentId, sid);
     }
+    if (_effectiveAgentId.isEmpty) return null;
     return 'host::$hostId::new::$_effectiveAgentId::${_selectedWorkspaceId ?? ''}';
   }
 
@@ -215,7 +217,7 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
       _lastHostId = currentHostId;
       _fileDrafts.clear();
       _draftOptions.clear();
-      _optionsKey = null;
+      _lastWorkspaceByAgent.clear();
       setState(() {
         _activeSessionId = null;
         _selectedWorkspaceId = null;
@@ -227,9 +229,18 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
     }
     final prevAgent = _selectedAgentId;
     final prevWorkspace = _selectedWorkspaceId;
+    final available = widget.controller.agents.map((a) => a.id).toSet();
+    final disconnected = prevAgent != null && !available.contains(prevAgent);
+    if (!available.contains(_drawerAgentFilter)) _drawerAgentFilter = null;
+    if (disconnected) {
+      _selectedAgentId = null;
+      _draftOptions.clear();
+    }
     _syncDefaultSelections();
     if (hostSwitched) {
       _syncDraftContext(saveCurrent: false);
+    } else if (disconnected && _activeSessionId == null) {
+      _syncDraftContext();
     } else if (_activeSessionId == null &&
         (prevAgent != _selectedAgentId || prevWorkspace != _selectedWorkspaceId)) {
       final nextKey = _currentDraftKey();
@@ -252,7 +263,7 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
     // smoothly fall back to a fresh new-chat composer.
     if (_activeSessionId != null &&
         !widget.controller.sessions.any((s) => s.id == _activeSessionId)) {
-      if (_activeDraftKey != null) {
+      if (_activeDraftKey != null && !disconnected) {
         widget.settings.removeInputDraft(_activeDraftKey!);
       }
       widget.controller.setActiveViewingSession(null);
@@ -260,7 +271,7 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
         _activeSessionId = null;
         _sessionError = null;
       });
-      _syncDraftContext(saveCurrent: false);
+      _syncDraftContext(saveCurrent: disconnected);
     }
   }
 
@@ -293,10 +304,11 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
   }
 
   BridgeWorkspace? get _selectedWorkspace {
-    final targetId = _activeSession?.workspaceId ?? _selectedWorkspaceId;
+    final session = _activeSession;
+    final targetId = session == null ? _selectedWorkspaceId : session.workspaceId;
     if (targetId == null) return null;
     for (final w in widget.controller.workspaces) {
-      if (w.id == targetId) return w;
+      if (w.id == targetId && w.agentId == _effectiveAgentId) return w;
     }
     return null;
   }
@@ -306,7 +318,7 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
         _selectedAgentId ??
         (widget.controller.agents.isNotEmpty
             ? widget.controller.agents.first.id
-            : 'deepseek-harness');
+            : '');
   }
 
   void _onScroll() {
@@ -357,17 +369,15 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
       unawaited(_cancelVoiceRecording());
     }
     final previous = _activeSession;
-    _draftOptions.clear();
-    _optionsKey = null;
+    _rememberWorkspace();
     if (previous != null && previous.id != session.id) {
       widget.controller.closeSession(previous);
     }
     setState(() {
       _activeSessionId = session.id;
       _selectedAgentId = session.agentId;
-      if (session.workspaceId != null) {
-        _selectedWorkspaceId = session.workspaceId;
-      }
+      _selectedWorkspaceId = session.workspaceId;
+      if (_drawerAgentFilter != null) _drawerAgentFilter = session.agentId;
       _loadingSession = true;
       _sessionError = null;
       _olderLoadArmed = true;
@@ -378,14 +388,15 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
       _closeDrawer();
     }
     widget.controller.setActiveViewingSession(session.id);
+    final openedKey = _currentDraftKey();
     try {
       await widget.controller.openSession(session, limit: widget.settings.messagePageSize);
-      if (mounted) {
+      if (mounted && _currentDraftKey() == openedKey) {
         setState(() => _loadingSession = false);
         WidgetsBinding.instance.addPostFrameCallback((_) => _jumpToBottom());
       }
     } catch (e) {
-      if (mounted) {
+      if (mounted && _currentDraftKey() == openedKey) {
         setState(() {
           _loadingSession = false;
           _sessionError = e.toString();
@@ -394,9 +405,19 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
     }
   }
 
+  void _rememberWorkspace() {
+    final id = _selectedWorkspace?.id;
+    if (id != null) _lastWorkspaceByAgent[_effectiveAgentId] = id;
+  }
+
+  void _chooseDrawerAgent(String agentId) {
+    if (_sending || !widget.controller.agents.any((a) => a.id == agentId)) return;
+    setState(() => _drawerAgentFilter = agentId);
+    if (agentId != _effectiveAgentId) _startNewChat(agentId: agentId);
+  }
+
   void _startNewChat({String? agentId, String? workspaceId, bool closeDrawer = false}) {
-    _draftOptions.clear();
-    _optionsKey = null;
+    _rememberWorkspace();
     if (_recording) {
       unawaited(_cancelVoiceRecording());
     }
@@ -411,6 +432,7 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
       _loadingSession = false;
       if (agentId != null) {
         _selectedAgentId = agentId;
+        if (_drawerAgentFilter != null) _drawerAgentFilter = agentId;
       }
       if (workspaceId != null) {
         _selectedWorkspaceId = workspaceId;
@@ -418,7 +440,8 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
         final agentWs = widget.controller.workspaces
             .where((w) => w.agentId == agentId)
             .toList();
-        _selectedWorkspaceId = agentWs.isNotEmpty ? agentWs.first.id : null;
+        final last = _lastWorkspaceByAgent[agentId];
+        _selectedWorkspaceId = agentWs.any((w) => w.id == last) ? last : agentWs.firstOrNull?.id;
       }
     });
     _syncDraftContext();
@@ -650,10 +673,9 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
     if (host == null || key == null) return;
     final session = _activeSession;
     final agentId = _effectiveAgentId;
-    if (session == null && _optionsKey != key) {
-      _optionsKey = key;
-      _draftOptions.clear();
-    }
+    final draft = session == null
+        ? _draftOptions.putIfAbsent(key, () => <OptionKind, SessionChoice>{})
+        : const <OptionKind, SessionChoice>{};
     void checkTarget() {
       if (!mounted || key != _currentDraftKey() || controller.hostConfig?.id != host.id) {
         throw StateError('目标对话已变化，请重新打开设置');
@@ -667,8 +689,8 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
       useSafeArea: true,
       builder: (_) => SessionOptionsSheet(
         initialTab: initial,
-        title: '${host.hostName} · ${session?.title ?? "新对话"}',
-        draft: session == null ? _draftOptions : const {},
+        title: '${host.hostName} · ${_shortAgentName(agentId)} · ${session?.title ?? "新对话"}',
+        draft: draft,
         load: () async {
           checkTarget();
           final options = await controller.client.sessionOptions(agentId, session?.id);
@@ -678,7 +700,7 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
         select: (choice) async {
           checkTarget();
           if (session == null) {
-            setState(() => _draftOptions[choice.kind] = choice);
+            setState(() => draft[choice.kind] = choice);
           } else {
             await controller.selectOption(host.id, session, choice);
           }
@@ -703,8 +725,8 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
     final sendDraftKey = _activeDraftKey ?? _currentDraftKey();
     var restoreKey = sendDraftKey;
     final hostId = widget.controller.hostConfig?.id;
-    final choices = _activeSession == null && _optionsKey == sendDraftKey
-        ? [for (final kind in OptionKind.values) ?_draftOptions[kind]]
+    final choices = _activeSession == null
+        ? [for (final kind in OptionKind.values) ?_draftOptions[sendDraftKey]?[kind]]
         : const <SessionChoice>[];
     _input.clear();
     if (sendDraftKey != null) {
@@ -739,8 +761,7 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
           _fileDrafts.remove(sendDraftKey);
           _fileDrafts[restoreKey] = files;
         }
-        _draftOptions.clear();
-        _optionsKey = null;
+        _draftOptions.remove(sendDraftKey);
         await widget.controller.openSession(session, limit: widget.settings.messagePageSize);
         for (final choice in choices) {
           if (!mounted || _activeSessionId != session.id) throw StateError('目标对话已变化，未发送');
@@ -1232,15 +1253,16 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
     final c = widget.controller;
     final agents = c.agents;
     final offlineAgents = c.hostAgents
-        .where((h) => h.installed && !h.connected && h.launchable)
+        .where((h) => h.canLaunch)
         .toList();
-    if (agents.length + offlineAgents.length <= 1) return;
+    if (agents.isEmpty && offlineAgents.isEmpty) return;
     final picked = await showModalBottomSheet<AgentDescriptor>(
       context: context,
+      isScrollControlled: true,
       showDragHandle: true,
       builder: (ctx) => SafeArea(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
+        child: ListView(
+          shrinkWrap: true,
           children: [
             for (final agent in agents)
               ListTile(
@@ -1255,8 +1277,8 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
               ListTile(
                 leading: Icon(Icons.play_circle_outline_rounded, color: Colors.orange.shade400),
                 title: Text(off.displayName),
-                subtitle: const Text('未启动 · 点击远程启动电脑客户端', style: TextStyle(fontSize: 12)),
-                trailing: const Text('启动', style: TextStyle(fontWeight: FontWeight.w600)),
+                subtitle: Text(off.connectionMode == 'cli' ? '命令行未连接' : '未启动 · 点击远程启动电脑客户端', style: const TextStyle(fontSize: 12)),
+                trailing: Text(off.connectionMode == 'cli' ? '重连' : '启动', style: const TextStyle(fontWeight: FontWeight.w600)),
                 onTap: () {
                   Navigator.pop(ctx);
                   _launchOfflineAgent(off);
@@ -1266,14 +1288,22 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
         ),
       ),
     );
-    if (picked != null && mounted) {
+    if (picked != null && mounted && picked.id != _effectiveAgentId) {
       _startNewChat(agentId: picked.id);
     }
   }
 
   String _shortAgentName(String agentId) {
-    if (agentId == 'deepseek-harness') return 'DeepSeek';
-    if (agentId == 'codex') return 'Codex';
+    if (agentId.isEmpty) return '未连接 Agent';
+    if (agentId == 'antigravity-cli') return '反重力 CLI';
+    if (agentId == 'claude-code') return 'Claude Code';
+    if (agentId == 'opencode') return 'OpenCode';
+    if (agentId == 'cursor') return 'Cursor';
+    if (agentId == 'pi') return 'Pi';
+    final mode = widget.controller.hostAgents.where((h) => h.id == agentId).firstOrNull?.connectionMode;
+    if (agentId == 'deepseek-harness') return mode == 'cli' ? 'DSH CLI' : 'DeepSeek';
+    if (agentId == 'codex' && mode == 'cli') return 'Codex CLI';
+    if (agentId == 'codex') return mode == 'both' ? 'Codex 双端' : 'Codex';
     if (agentId == 'antigravity') return '反重力';
     for (final a in widget.controller.agents) {
       if (a.id == agentId) return a.displayName;
@@ -1286,7 +1316,12 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
       context: context,
       builder: (ctx) => AlertDialog(
         title: const Text('删除会话'),
-        content: Text('删除“${session.title}”后，电脑端侧边栏也会立即同步移除。确定继续吗？'),
+        content: Text(switch (session.agentId) {
+          'claude-code' || 'pi' => '将“${session.title}”移入电脑上 RoamAgent 的会话回收目录，原软件也将不再列出。确定继续吗？',
+          'opencode' => '将从 OpenCode 删除“${session.title}”和它的子对话。确定继续吗？',
+          'antigravity-cli' => '将永久删除电脑上 Antigravity CLI 的对话“${session.title}”。确定继续吗？',
+          _ => '删除“${session.title}”后，电脑端侧边栏也会立即同步移除。确定继续吗？',
+        }),
         actions: [
           TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('取消')),
           FilledButton(
@@ -1361,7 +1396,7 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            ListTile(
+            if (!const {'claude-code', 'pi', 'opencode', 'cursor', 'antigravity-cli'}.contains(session.agentId)) ListTile(
               leading: Icon(session.pinned ? Icons.push_pin_outlined : Icons.push_pin_rounded),
               title: Text(session.pinned ? '取消置顶（同步桌面）' : '置顶会话（同步桌面）'),
               onTap: () {
@@ -1369,7 +1404,7 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
                 widget.controller.togglePinSession(session);
               },
             ),
-            ListTile(
+            if (!const {'claude-code', 'pi', 'opencode', 'cursor', 'antigravity-cli'}.contains(session.agentId)) ListTile(
               leading: const Icon(Icons.edit_rounded),
               title: const Text('重命名（同步桌面）'),
               onTap: () {
@@ -1377,10 +1412,10 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
                 _promptRename(session);
               },
             ),
-            ListTile(
+            if (session.agentId != 'cursor') ListTile(
               leading: Icon(Icons.delete_outline_rounded, color: Theme.of(ctx).colorScheme.error),
               title: Text(
-                '删除会话（同步桌面）',
+                const {'claude-code', 'pi', 'opencode', 'antigravity-cli'}.contains(session.agentId) ? '删除会话（同步 CLI）' : '删除会话（同步桌面）',
                 style: TextStyle(color: Theme.of(ctx).colorScheme.error),
               ),
               onTap: () {
@@ -1462,7 +1497,31 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
             child: const Icon(Icons.menu_rounded),
           ),
         ),
-        title: Row(
+        title: InkWell(
+          borderRadius: BorderRadius.circular(12),
+          onTap: () async {
+            final current = _effectiveAgentId;
+            final software = c.agents.where((a) => a.id == current).firstOrNull?.displayName;
+            final host = c.hostConfig?.id;
+            final action = await showModalBottomSheet<String>(
+              context: context,
+              showDragHandle: true,
+              useSafeArea: true,
+              isScrollControlled: true,
+              builder: (_) => ConversationDetails(
+                title: active?.title ?? '新对话',
+                host: hostName,
+                software: software ?? _shortAgentName(current),
+                project: selectedWs?.title,
+                path: active?.cwd ?? selectedWs?.path,
+                allowSwitch: c.agents.isNotEmpty,
+              ),
+            );
+            if (!mounted || host != c.hostConfig?.id || _activeSessionId != active?.id) return;
+            if (action == 'agent') await _showAgentPicker();
+            if (action == 'project') await _showProjectPicker();
+          },
+          child: Row(
           children: [
             if (activeRunning)
               _WorkingSpinner(size: 14, color: scheme.primary)
@@ -1494,16 +1553,18 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
                 ],
               ),
             ),
+            Icon(Icons.expand_more_rounded, size: 18, color: scheme.onSurfaceVariant),
           ],
+          ),
         ),
         actions: [
           IconButton(
             tooltip: '模型与对话权限',
             icon: Badge(
-              isLabelVisible: active == null && _optionsKey == _currentDraftKey() && _draftOptions.isNotEmpty,
+              isLabelVisible: active == null && (_draftOptions[_currentDraftKey()]?.isNotEmpty ?? false),
               child: const Icon(Icons.tune_rounded),
             ),
-            onPressed: _sending || activeRunning || _loadingSession ? null : _showSessionOptions,
+            onPressed: c.agents.isEmpty || _sending || activeRunning || _loadingSession ? null : _showSessionOptions,
           ),
           if (activeRunning)
             IconButton(
@@ -1554,10 +1615,24 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
             ),
           Expanded(
             child: active == null
-                ? _buildEmptyNewChatView(context, selectedWs, hostName)
+                ? c.agents.isEmpty
+                    ? const Center(child: Text('暂无在线 Agent'))
+                    : _buildEmptyNewChatView(context, selectedWs, hostName)
                 : _buildMessagesList(context, active),
           ),
-          _buildBottomComposerWithProjectBar(context, active, selectedWs),
+          if (c.agents.isEmpty)
+            SafeArea(child: Padding(
+              padding: const EdgeInsets.all(16),
+              child: FilledButton.tonalIcon(
+                icon: const Icon(Icons.tune),
+                label: const Text('选择要连接的 Agent'),
+                onPressed: () => Navigator.of(context).push(MaterialPageRoute(
+                  builder: (_) => SettingsScreen(controller: c, settings: widget.settings),
+                )),
+              ),
+            ))
+          else
+            _buildBottomComposer(context, active),
         ],
       ),
     );
@@ -2021,17 +2096,9 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
     return items;
   }
 
-  Widget _buildBottomComposerWithProjectBar(
-    BuildContext context,
-    BridgeSessionSummary? active,
-    BridgeWorkspace? selectedWs,
-  ) {
+  Widget _buildBottomComposer(BuildContext context, BridgeSessionSummary? active) {
     final scheme = Theme.of(context).colorScheme;
     final c = widget.controller;
-    final activeAgent = c.agents.cast<AgentDescriptor?>().firstWhere(
-          (a) => a?.id == _effectiveAgentId,
-          orElse: () => null,
-        );
 
     return SafeArea(
       top: false,
@@ -2149,17 +2216,9 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
                   ],
                 ),
               ),
-            Row(
-              crossAxisAlignment: CrossAxisAlignment.end,
-              children: [
-                IconButton(
-                  tooltip: '发送图片或文件',
-                  visualDensity: VisualDensity.compact,
-                  onPressed: _sending || _recording || _transcribing ? null : _pickFiles,
-                  icon: const Icon(Icons.add_circle_outline_rounded),
-                ),
-                Expanded(
-                  child: Container(
+            ConversationComposer(
+              expanded: _hasInputText,
+              editor: Container(
                     decoration: BoxDecoration(
                       color: scheme.surfaceContainerHighest.withValues(alpha: 0.65),
                       borderRadius: BorderRadius.circular(20),
@@ -2170,8 +2229,8 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
                         Expanded(
                           child: TextField(
                             controller: _input,
-                            minLines: 1,
-                            maxLines: 5,
+                            minLines: _hasInputText && MediaQuery.sizeOf(context).height > 500 ? 2 : 1,
+                            maxLines: MediaQuery.viewInsetsOf(context).bottom > 0 ? 5 : 8,
                             textInputAction: TextInputAction.newline,
                             decoration: InputDecoration(
                               hintText: active == null ? '新对话，/ 命令' : '输入消息或 /',
@@ -2208,9 +2267,13 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
                       ],
                     ),
                   ),
+              attach: IconButton(
+                  tooltip: '发送图片或文件',
+                  visualDensity: VisualDensity.compact,
+                  onPressed: _sending || _recording || _transcribing ? null : _pickFiles,
+                  icon: const Icon(Icons.add_circle_outline_rounded),
                 ),
-                const SizedBox(width: 4),
-                GestureDetector(
+              voice: GestureDetector(
                   onLongPress: _pickVoiceLangQuick,
                   child: IconButton(
                     tooltip: _recording ? '停止并识别' : '语音输入（长按切换中/英/日）',
@@ -2230,15 +2293,13 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
                         : Icon(_recording ? Icons.stop_rounded : Icons.mic_none_rounded),
                   ),
                 ),
-                const SizedBox(width: 4),
-                if (active?.running == true)
-                  IconButton.filledTonal(
+              send: active?.running == true
+                  ? IconButton.filledTonal(
                     tooltip: '停止',
                     onPressed: () => c.cancelSession(active!),
                     icon: const Icon(Icons.stop_rounded),
                   )
-                else
-                  IconButton.filled(
+                  : IconButton.filled(
                     tooltip: '发送',
                     onPressed: (_sending || _recording || _transcribing) ? null : _send,
                     icon: _sending
@@ -2249,93 +2310,6 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
                           )
                         : const Icon(Icons.arrow_upward_rounded),
                   ),
-              ],
-            ),
-            const SizedBox(height: 6),
-            // Project selector strip directly under the chat input box
-            Row(
-              children: [
-                Expanded(
-                  child: InkWell(
-                    borderRadius: BorderRadius.circular(10),
-                    onTap: _showProjectPicker,
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-                      decoration: BoxDecoration(
-                        color: scheme.surfaceContainerHighest.withValues(alpha: 0.55),
-                        borderRadius: BorderRadius.circular(10),
-                      ),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Icon(Icons.folder_outlined, size: 15, color: scheme.primary),
-                          const SizedBox(width: 6),
-                          Expanded(
-                            child: Text(
-                              selectedWs != null
-                                  ? '项目: ${selectedWs.title}'
-                                  : '选择项目...',
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(
-                                fontSize: 12,
-                                color: scheme.onSurface,
-                                fontWeight: FontWeight.w500,
-                              ),
-                            ),
-                          ),
-                          Icon(
-                            Icons.unfold_more_rounded,
-                            size: 16,
-                            color: scheme.onSurfaceVariant,
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 8),
-                InkWell(
-                  borderRadius: BorderRadius.circular(10),
-                  onTap: (c.agents.length +
-                              c.hostAgents.where((h) => h.installed && !h.connected && h.launchable).length) >
-                          1
-                      ? _showAgentPicker
-                      : null,
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-                    decoration: BoxDecoration(
-                      color: scheme.secondaryContainer.withValues(alpha: 0.65),
-                      borderRadius: BorderRadius.circular(10),
-                    ),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Text(
-                          activeAgent != null
-                              ? _shortAgentName(activeAgent.id)
-                              : 'DeepSeek',
-                          style: TextStyle(
-                            fontSize: 12,
-                            fontWeight: FontWeight.w600,
-                            color: scheme.onSecondaryContainer,
-                          ),
-                        ),
-                        if ((c.agents.length +
-                                c.hostAgents.where((h) => h.installed && !h.connected && h.launchable).length) >
-                            1) ...[
-                          const SizedBox(width: 2),
-                          Icon(
-                            Icons.unfold_more_rounded,
-                            size: 14,
-                            color: scheme.onSecondaryContainer,
-                          ),
-                        ],
-                      ],
-                    ),
-                  ),
-                ),
-              ],
             ),
           ],
         ),
@@ -2436,7 +2410,7 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
                       style: FilledButton.styleFrom(
                         padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
                       ),
-                      onPressed: () => _startNewChat(
+                      onPressed: c.agents.isEmpty ? null : () => _startNewChat(
                         agentId: _drawerAgentFilter ?? _effectiveAgentId,
                         closeDrawer: true,
                       ),
@@ -2450,7 +2424,7 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
                       style: OutlinedButton.styleFrom(
                         padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
                       ),
-                      onPressed: () => _showAddProjectDialog(
+                      onPressed: c.agents.isEmpty ? null : () => _showAddProjectDialog(
                         initialAgentId: _drawerAgentFilter ?? _effectiveAgentId,
                       ),
                       icon: const Icon(Icons.create_new_folder_outlined, size: 17),
@@ -2461,7 +2435,7 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
               ),
             ),
             if (c.agents.length > 1 ||
-                c.hostAgents.any((h) => h.installed && !h.connected && h.launchable))
+                c.hostAgents.any((h) => h.canLaunch))
               Padding(
                 padding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
                 child: SizedBox(
@@ -2488,13 +2462,11 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
                             ),
                             selected: _drawerAgentFilter == agent.id,
                             visualDensity: VisualDensity.compact,
-                            onSelected: (_) => setState(() {
-                              _drawerAgentFilter = agent.id;
-                            }),
+                            onSelected: _sending ? null : (_) => _chooseDrawerAgent(agent.id),
                           ),
                         ),
                       for (final off in c.hostAgents
-                          .where((h) => h.installed && !h.connected && h.launchable))
+                          .where((h) => h.canLaunch))
                         Padding(
                           padding: const EdgeInsets.only(right: 6),
                           child: ActionChip(
@@ -2510,7 +2482,7 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
                                     color: Colors.orange.shade400,
                                   ),
                             label: Text(
-                              '启动 ${_shortAgentName(off.id)}',
+                              '${off.connectionMode == 'cli' ? '重连' : '启动'} ${_shortAgentName(off.id)}',
                               style: const TextStyle(fontSize: 12),
                             ),
                             visualDensity: VisualDensity.compact,

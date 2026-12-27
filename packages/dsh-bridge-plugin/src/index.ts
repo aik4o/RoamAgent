@@ -44,6 +44,15 @@ export function apply(ctx: CordisPluginContext, config: PluginConfig = {}): void
 
   if (mode === 'rust-hub') {
     const hubWsUrl = config.hubUrl ?? 'ws://127.0.0.1:19527/ws/v1/adapter'
+    // The private stdin pipe closes if the Hub is killed during an upgrade.
+    if (process.env.ROAM_DSH_MANAGED === '1' && hubWsUrl.endsWith('?cli=1')) {
+      ctx.effect(() => {
+        const onEnd = (): void => { process.exit(0) }
+        process.stdin.once('end', onEnd)
+        process.stdin.resume()
+        return () => { process.stdin.off('end', onEnd) }
+      }, 'agent-bridge.parent')
+    }
     const connector = new RustHubAdapterConnector(adapter, { hubWsUrl, log })
     ctx.effect(() => {
       log(`DeepSeek Harness 桥接插件已加载，正在连接 Rust Hub (${hubWsUrl})...`)

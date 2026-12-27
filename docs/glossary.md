@@ -5,11 +5,12 @@
 ## 架构与角色
 
 - **Hub**：运行在电脑端的 Rust 后台守护网关（`crates/bridge-hub` / `agent-bridge-hub.exe`），统一托管配对、E2EE v2、穿透寻址、多 Agent 路由与本地语音服务。不要混称为“后端服务器”或“中转站”。<a id="hub"></a>
-- **Adapter**：将某款桌面 AI Agent 接入 Hub 的适配层，分为 Hub 内置 Rust Adapter（如 `codex_adapter.rs`、`antigravity_adapter.rs`）与进程内插件 Adapter（如 `packages/dsh-bridge-plugin`）。不要混称为“驱动”或“桥接器”。<a id="adapter"></a>
+- **Adapter**：接入桌面端或 CLI 的适配层，包括 Hub 内置 Rust 模块和进程内插件。不要混称为“驱动”或“桥接器”。<a id="adapter"></a>
 - **Host（主机）**：已配对的一台电脑端实例（如 `office-pc`、`home-pc`），手机端可持久化保存多台 Host 并一键切换。<a id="host"></a>
 - **Workspace（项目）**：绑定到某个 Agent 的电脑本地目录工作区，作为会话分组与上下文边界。UI 与中文文档统一称“项目”，代码中对应 `Workspace`。<a id="workspace"></a>
 - **Session（会话 / 对话）**：Agent 的单条持续交互记录。界面称“对话”或“会话”，禁用“线程”或“窗口”。<a id="session"></a>
 - **权限预设（Permission Preset）**：限定单条对话文件访问、命令执行和审批策略的一组选项。工具审批只裁决单次请求。<a id="permission-preset"></a>
+- **连接方式**：一台主机上某个 Agent 启用的桌面端或 CLI（命令行）入口。<a id="connection-mode"></a>
 - **附件引用**：Hub 分配的临时下载标识，限原 Agent 和对话。<a id="attachment-reference"></a>
 
 ## 传输、安全与穿透

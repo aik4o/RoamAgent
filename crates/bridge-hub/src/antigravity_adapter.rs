@@ -176,7 +176,7 @@ fn basename_of_path(path: &str) -> String {
 }
 
 /// Parse RFC3339 timestamp (`2026-12-25T11:59:55.554Z` or `2026-12-25 11:59:55+00:00`) to epoch ms.
-fn parse_iso_to_ms(s: &str) -> i64 {
+pub(crate) fn parse_iso_to_ms(s: &str) -> i64 {
     let s = s.trim();
     if s.len() < 19 {
         return 0;
@@ -1454,7 +1454,7 @@ impl AntigravityAdapterState {
 }
 
 /// Spawn the built-in Antigravity (反重力) adapter and register it directly onto `HubBus`.
-pub fn spawn_antigravity_adapter(bus: Arc<HubBus>, cfg: AntigravityConfig) {
+pub fn spawn_antigravity_adapter(bus: Arc<HubBus>, cfg: AntigravityConfig) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let live = cfg.has_live_api();
         let Ok(http) = local_client() else {
@@ -1506,14 +1506,15 @@ pub fn spawn_antigravity_adapter(bus: Arc<HubBus>, cfg: AntigravityConfig) {
         };
 
         let (hub_tx, mut hub_rx) = mpsc::unbounded_channel::<String>();
-        bus.register_adapter(descriptor, hub_tx).await;
+        if !bus.register_adapter(descriptor, hub_tx).await { return; }
+        let mut workers = tokio::task::JoinSet::new();
         tracing::info!(
             "Built-in Antigravity adapter registered on HubBus (live_api={live})"
         );
 
         // Background live sync poller
         let poll_state = Arc::clone(&state);
-        tokio::spawn(async move {
+        workers.spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_secs(2));
             ticker.tick().await;
             loop {
@@ -1527,8 +1528,9 @@ pub fn spawn_antigravity_adapter(bus: Arc<HubBus>, cfg: AntigravityConfig) {
             let Ok(frame) = serde_json::from_str::<HubToAdapterFrame>(&raw) else {
                 continue;
             };
+            while workers.try_join_next().is_some() {}
             let st = Arc::clone(&state);
-            tokio::spawn(async move {
+            workers.spawn(async move {
                 match frame {
                     HubToAdapterFrame::RpcRequest {
                         rpc_id,
@@ -1573,7 +1575,7 @@ pub fn spawn_antigravity_adapter(bus: Arc<HubBus>, cfg: AntigravityConfig) {
                 }
             });
         }
-    });
+    })
 }
 
 #[cfg(test)]

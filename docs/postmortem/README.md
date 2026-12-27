@@ -11,3 +11,6 @@
 | [0003](0003-voice-worker-startup-timeout-loop.md) | 语音模型冷加载 29.8 秒撞上 20 秒启动超时引发反复重启死循环 | 启动即回报 `ready` + 后台预热 + [防御模式 #6](../defensive-patterns.md) |
 | [0004](0004-antigravity-question-ack.md) | 手机显示已回答，反重力仍在等待 | 绑定提问步骤并核对工具完成记录 |
 | [0005](0005-antigravity-first-attachment.md) | 反重力新对话首条附件下载报错 | 保留尚未出现在桌面列表中的新对话，限制等待时间 |
+| [0006](0006-session-options-writer.md) | Codex 设置读取争抢写入权 | 只读查询与下一轮选项分离 |
+| [0007](0007-cli-retention.md) | CLI 启动清理其他项目的历史 | 隔离配置与进程级保留参数 |
+| [0008](0008-opencode-background-sync.md) | OpenCode 后台列举超时 | 区分自动代理与用户设置，验证连续同步 |

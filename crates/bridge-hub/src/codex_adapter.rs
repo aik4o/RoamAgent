@@ -38,6 +38,27 @@ struct CodexGlobalState {
     pinned_threads: HashSet<String>,
 }
 
+#[cfg(windows)]
+async fn desktop_server() -> Option<PathBuf> {
+    // A Hub started at login does not inherit Codex Desktop's PATH. Resolve the
+    // registered package for the current user, never an arbitrary project binary.
+    let powershell = PathBuf::from(env::var_os("SystemRoot")?)
+        .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+    let mut probe = Command::new(powershell);
+    probe
+        .args(["-NoProfile", "-NonInteractive", "-Command",
+            "[Console]::OutputEncoding=[Text.Encoding]::UTF8; (Get-AppxPackage -Name OpenAI.Codex | Where-Object PackageFamilyName -eq 'OpenAI.Codex_2p2nqsd0c76g0' | Select-Object -First 1).InstallLocation"])
+        .creation_flags(0x08000000)
+        .kill_on_drop(true)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null());
+    let output = tokio::time::timeout(Duration::from_secs(5), probe.output())
+        .await.ok()?.ok()?;
+    let path = std::str::from_utf8(&output.stdout).ok()?.trim().trim_start_matches('\u{feff}');
+    let exe = PathBuf::from(path).join(r"app\resources\codex.exe");
+    (output.status.success() && exe.is_absolute() && exe.is_file()).then_some(exe)
+}
+
 struct CodexRpcClient {
     stdin: Mutex<ChildStdin>,
     pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>,
@@ -49,20 +70,38 @@ impl CodexRpcClient {
     async fn spawn(
         notif_tx: mpsc::UnboundedSender<(String, Value)>,
     ) -> Result<Arc<Self>, String> {
-        let mut cmd = if let Ok(custom) = env::var("CODEX_BIN") {
-            let mut c = Command::new(custom);
-            c.args(["app-server", "--stdio"]);
-            c
-        } else if cfg!(windows) {
-            let mut c = Command::new("cmd");
-            c.args(["/C", "codex.cmd", "app-server", "--stdio"]);
-            c
-        } else {
-            let mut c = Command::new("codex");
-            c.args(["app-server", "--stdio"]);
-            c
-        };
+        if let Some(custom) = env::var_os("CODEX_BIN") {
+            return Self::start(Command::new(custom), notif_tx).await;
+        }
+        #[cfg(windows)]
+        {
+            // The npm CLI can lag behind Desktop's catalog. Use one app-server for
+            // listing, validating and sending, regardless of the thread filter.
+            if let Some(exe) = desktop_server().await {
+                match Self::start(Command::new(exe), notif_tx.clone()).await {
+                    Ok(client) => return Ok(client),
+                    Err(err) => tracing::warn!("Codex Desktop app-server unavailable: {err}"),
+                }
+            }
+            let mut cli = Command::new("cmd");
+            cli.args(["/D", "/C", "codex.cmd"]);
+            Self::start(cli, notif_tx).await
+        }
+        #[cfg(not(windows))]
+        Self::start(Command::new("codex"), notif_tx).await
+    }
 
+    async fn start(
+        mut cmd: Command,
+        notif_tx: mpsc::UnboundedSender<(String, Value)>,
+    ) -> Result<Arc<Self>, String> {
+        cmd.args(["app-server", "--stdio"]);
+
+        // A Hub launched from inside Codex Desktop inherits its originator override.
+        // Keep the app-server handshake's own identity for mobile-created threads.
+        cmd.env_remove("CODEX_INTERNAL_ORIGINATOR_OVERRIDE");
+        #[cfg(windows)]
+        cmd.creation_flags(0x08000000);
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -523,6 +562,34 @@ fn truncate_preview(text: &str, max_chars: usize) -> (String, bool, usize) {
     }
 }
 
+fn thread_visible(mode: &str, item: &Value) -> bool {
+    // A thread created by the phone remains available when switching sources.
+    let cli = matches!(item["source"].as_str(), Some("cli" | "exec"));
+    match mode {
+        "desktop" => !cli,
+        "cli" => cli || item["originator"] == "agent-bridge",
+        "both" => true,
+        _ => false,
+    }
+}
+
+#[test]
+fn codex_source_selection_keeps_shared_mobile_threads() {
+    let terminal = json!({"source":"cli"});
+    let batch = json!({"source":"exec"});
+    let desktop = json!({"source":"vscode", "originator":"Codex Desktop"});
+    let phone = json!({"source":"vscode", "originator":"agent-bridge"});
+    for item in [&terminal, &batch, &desktop, &phone] {
+        assert!(thread_visible("both", item));
+        assert!(!thread_visible("off", item));
+    }
+    assert!(thread_visible("cli", &terminal));
+    assert!(thread_visible("cli", &batch));
+    assert!(!thread_visible("cli", &desktop));
+    assert!(!thread_visible("desktop", &terminal));
+    assert!(thread_visible("cli", &phone) && thread_visible("desktop", &phone));
+}
+
 fn thread_value_to_summary(
     t: &Value,
     gstate: &CodexGlobalState,
@@ -543,7 +610,7 @@ fn thread_value_to_summary(
         .filter(|s| !s.is_empty());
     let raw_title = name.or(preview).unwrap_or("新对话");
     let first_line = raw_title.lines().next().unwrap_or(raw_title).trim();
-    let (title, _, _) = truncate_preview(first_line, 64);
+    let title = name.map(str::to_owned).unwrap_or_else(|| truncate_preview(first_line, 160).0);
 
     let ts_raw = t
         .get("recencyAt")
@@ -818,18 +885,28 @@ impl CodexAdapterState {
 
     async fn list_sessions_internal(&self) -> Result<Vec<BridgeSessionSummary>, String> {
         let gstate = load_codex_global_state();
-        let res = self
-            .rpc_call("thread/list", json!({ "limit": 100, "archived": false }))
-            .await?;
+        // A busy desktop can fill the entire first page before any CLI thread appears.
+        let mode = self.bus.connections.mode(AGENT_ID);
+        let desktop = self.rpc_call("thread/list", json!({
+            "limit":100, "archived":false, "sourceKinds":["vscode","appServer"]
+        }));
+        let (desktop, terminal) = if mode == "desktop" {
+            (desktop.await?, Value::Null)
+        } else {
+            let cli = self.rpc_call("thread/list", json!({"limit":100,"archived":false,"sourceKinds":["cli","exec"]}));
+            tokio::try_join!(desktop, cli)?
+        };
         let overrides = self.workspace_overrides.read().await.clone();
         let running = self.running_threads.read().await.clone();
 
         let mut sessions = Vec::new();
-        if let Some(arr) = res.get("data").and_then(|v| v.as_array()) {
-            for item in arr {
-                if let Some(s) = thread_value_to_summary(item, &gstate, &overrides, &running) {
-                    sessions.push(s);
-                }
+        let mut seen = HashSet::new();
+        for item in [desktop, terminal].iter().flat_map(|v|v["data"].as_array()).flatten() {
+            if !thread_visible(&mode, item) {
+                continue;
+            }
+            if let Some(s) = thread_value_to_summary(item, &gstate, &overrides, &running) {
+                if seen.insert(s.id.clone()) { sessions.push(s); }
             }
         }
         sessions.sort_by(|a, b| {
@@ -1045,6 +1122,11 @@ impl CodexAdapterState {
     }
 
     async fn handle_rpc(&self, method: &str, params: Value) -> Result<Value, String> {
+        if let Some(id) = params["sessionId"].as_str() {
+            if !self.last_sessions.read().await.contains_key(id) {
+                return Err("对话未连接，请检查 Codex 的连接方式".into());
+            }
+        }
         match method {
             "listWorkspaces" => {
                 let mut cached: Vec<BridgeWorkspace> =
@@ -1397,6 +1479,9 @@ impl CodexAdapterState {
             "turn/started" => {
                 if let Some(tid) = tid {
                     self.running_threads.write().await.insert(tid.clone());
+                    if let Some(session) = self.last_sessions.write().await.get_mut(&tid) {
+                        session.running = true;
+                    }
                     self.bus
                         .handle_adapter_frame(
                             AGENT_ID,
@@ -1435,6 +1520,9 @@ impl CodexAdapterState {
             "turn/completed" => {
                 if let Some(tid) = tid {
                     self.running_threads.write().await.remove(&tid);
+                    if let Some(session) = self.last_sessions.write().await.get_mut(&tid) {
+                        session.running = false;
+                    }
                     if let Some(message) = params.pointer("/turn/error/message").and_then(Value::as_str) {
                         self.bus.handle_adapter_frame(AGENT_ID, AdapterToHubFrame::GlobalEvent {
                             event: json!({"type":"session.error","agentId":AGENT_ID,"sessionId":tid,
@@ -1585,7 +1673,7 @@ impl CodexAdapterState {
 }
 
 /// Spawn the built-in OpenAI Codex (GPT) adapter and register it directly onto `HubBus`.
-pub fn spawn_codex_adapter(bus: Arc<HubBus>) {
+pub fn spawn_codex_adapter(bus: Arc<HubBus>) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let (notif_tx, mut notif_rx) = mpsc::unbounded_channel::<(String, Value)>();
 
@@ -1593,6 +1681,8 @@ pub fn spawn_codex_adapter(bus: Arc<HubBus>) {
         let initial_rpc = match CodexRpcClient::spawn(notif_tx.clone()).await {
             Ok(c) => c,
             Err(err) => {
+                bus.connections.failed(AGENT_ID, "无法启动 codex app-server，请检查 CLI 是否安装".into());
+                bus.refresh_clients();
                 tracing::warn!("Codex adapter not started (codex app-server unavailable): {err}");
                 return;
             }
@@ -1630,7 +1720,11 @@ pub fn spawn_codex_adapter(bus: Arc<HubBus>) {
         let descriptor = AgentDescriptor {
             id: AGENT_ID.to_string(),
             kind: "codex".to_string(),
-            display_name: "Codex (GPT)".to_string(),
+            display_name: match bus.connections.mode(AGENT_ID).as_str() {
+                "cli" => "Codex CLI",
+                "both" => "Codex (GPT) · 桌面 + CLI",
+                _ => "Codex (GPT)",
+            }.to_string(),
             available: true,
             capabilities: AgentCapabilities {
                 create_workspace: true,
@@ -1646,12 +1740,13 @@ pub fn spawn_codex_adapter(bus: Arc<HubBus>) {
         };
 
         let (hub_tx, mut hub_rx) = mpsc::unbounded_channel::<String>();
-        bus.register_adapter(descriptor, hub_tx).await;
+        if !bus.register_adapter(descriptor, hub_tx).await { return; }
+        let mut workers = tokio::task::JoinSet::new();
         tracing::info!("Built-in Codex (GPT) adapter registered on HubBus");
 
         // Notification forwarder
         let notif_state = Arc::clone(&state);
-        tokio::spawn(async move {
+        workers.spawn(async move {
             while let Some((method, params)) = notif_rx.recv().await {
                 notif_state.handle_notification(&method, params).await;
             }
@@ -1659,7 +1754,7 @@ pub fn spawn_codex_adapter(bus: Arc<HubBus>) {
 
         // Background live sync poller for desktop-side Codex project/session changes
         let poll_state = Arc::clone(&state);
-        tokio::spawn(async move {
+        workers.spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_secs(4));
             ticker.tick().await;
             loop {
@@ -1673,8 +1768,9 @@ pub fn spawn_codex_adapter(bus: Arc<HubBus>) {
             let Ok(frame) = serde_json::from_str::<HubToAdapterFrame>(&raw) else {
                 continue;
             };
+            while workers.try_join_next().is_some() {}
             let st = Arc::clone(&state);
-            tokio::spawn(async move {
+            workers.spawn(async move {
                 match frame {
                     HubToAdapterFrame::RpcRequest {
                         rpc_id,
@@ -1706,5 +1802,5 @@ pub fn spawn_codex_adapter(bus: Arc<HubBus>) {
                 }
             });
         }
-    });
+    })
 }

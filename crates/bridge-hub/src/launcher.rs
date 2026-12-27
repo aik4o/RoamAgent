@@ -7,8 +7,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use crate::adapter_bus::HubBus;
-use crate::antigravity_adapter::{spawn_antigravity_adapter, AntigravityConfig};
-use crate::codex_adapter::spawn_codex_adapter;
+use crate::connections::{self, AGY, CODEX, DESKTOP, DSH};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -19,6 +18,9 @@ pub struct HostAgentInfo {
     pub connected: bool,
     pub process_running: bool,
     pub launchable: bool,
+    pub connection_mode: String,
+    pub connection_modes: Vec<String>,
+    pub connection_error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub launch_target: Option<String>,
 }
@@ -158,11 +160,16 @@ pub async fn list_host_agents(bus: &Arc<HubBus>) -> Vec<HostAgentInfo> {
     let codex_target = find_codex_target(&custom);
     let ag_target = find_antigravity_target(&custom);
 
-    vec![
+    let cfg = &bus.connections;
+    let choices = |id: &str| cfg.options(id).iter().map(|s| s.to_string()).collect();
+    let mut agents = vec![
         HostAgentInfo {
             id: "deepseek-harness".into(),
+            connection_mode: cfg.mode(DSH),
+            connection_modes: choices(DSH),
+            connection_error: cfg.error(DSH),
             display_name: "DeepSeek Harness".into(),
-            installed: dsh_target.is_some() || connected_ids.contains("deepseek-harness"),
+            installed: dsh_target.is_some() || connected_ids.contains(DSH) || connections::has_dsh_cli(),
             connected: connected_ids.contains("deepseek-harness"),
             process_running: procs.contains("deepseek harness.exe"),
             launchable: dsh_target.is_some(),
@@ -170,6 +177,9 @@ pub async fn list_host_agents(bus: &Arc<HubBus>) -> Vec<HostAgentInfo> {
         },
         HostAgentInfo {
             id: "codex".into(),
+            connection_mode: cfg.mode(CODEX),
+            connection_modes: choices(CODEX),
+            connection_error: cfg.error(CODEX),
             display_name: "Codex (GPT)".into(),
             installed: codex_target.is_some() || connected_ids.contains("codex"),
             connected: connected_ids.contains("codex"),
@@ -179,6 +189,9 @@ pub async fn list_host_agents(bus: &Arc<HubBus>) -> Vec<HostAgentInfo> {
         },
         HostAgentInfo {
             id: "antigravity".into(),
+            connection_mode: cfg.mode(DESKTOP),
+            connection_modes: choices(DESKTOP),
+            connection_error: cfg.error(DESKTOP),
             display_name: "Antigravity (反重力)".into(),
             installed: ag_target.is_some() || connected_ids.contains("antigravity"),
             connected: connected_ids.contains("antigravity"),
@@ -186,7 +199,39 @@ pub async fn list_host_agents(bus: &Arc<HubBus>) -> Vec<HostAgentInfo> {
             launchable: ag_target.is_some(),
             launch_target: ag_target,
         },
-    ]
+        HostAgentInfo {
+            id: AGY.into(),
+            display_name: "Antigravity CLI (agy)".into(),
+            connection_mode: cfg.mode(AGY),
+            connection_modes: choices(AGY),
+            connection_error: cfg.error(AGY),
+            installed: connections::agy_path().is_some(),
+            connected: connected_ids.contains(AGY),
+            process_running: connected_ids.contains(AGY),
+            launchable: false,
+            launch_target: None,
+        },
+    ];
+    for id in crate::cli::ADDED {
+        let installed = crate::cli::Program::resolve(id).is_ok();
+        let connected = connected_ids.contains(id);
+        agents.push(HostAgentInfo {
+            id: id.into(),
+            display_name: crate::cli::label(id).into(),
+            connection_mode: cfg.mode(id),
+            connection_modes: choices(id),
+            connection_error: cfg.error(id),
+            installed, connected, process_running: connected, launchable: false, launch_target: None,
+        });
+    }
+    for agent in &mut agents {
+        match agent.connection_mode.as_str() {
+            "off" => { agent.launchable = false; agent.connected = false; }
+            "cli" => { agent.launchable = agent.installed; agent.launch_target = None; }
+            _ => {}
+        }
+    }
+    agents
 }
 
 fn spawn_detached_target(target: &str) -> Result<(), String> {
@@ -220,18 +265,24 @@ fn spawn_detached_target(target: &str) -> Result<(), String> {
 }
 
 pub async fn launch_host_agent(bus: &Arc<HubBus>, agent_id: &str) -> Result<String, (u16, String)> {
+    let _lock = bus.connections.edit.write().await;
     let agents = list_host_agents(bus).await;
     let Some(info) = agents.into_iter().find(|a| a.id == agent_id) else {
         return Err((404, format!("未知的 Agent: {agent_id}")));
     };
 
-    // Ensure built-in adapters are also registered if they weren't yet
-    if agent_id == "codex" && !info.connected {
-        spawn_codex_adapter(Arc::clone(bus));
-    } else if agent_id == "antigravity" && !info.connected {
-        if let Some(cfg) = AntigravityConfig::from_env_and_args(None, None) {
-            spawn_antigravity_adapter(Arc::clone(bus), cfg);
+    if info.connection_mode == "off" {
+        return Err((403, "该 Agent 已关闭，请先在设置中启用".into()));
+    }
+    if !info.connected {
+        if let Err(e) = connections::ensure(bus, agent_id) {
+            if agent_id != DESKTOP || info.launch_target.is_none() {
+                return Err((503, e));
+            }
         }
+    }
+    if info.connection_mode == "cli" {
+        return Ok(format!("正在连接 {} 命令行", info.display_name));
     }
 
     if info.process_running && info.connected {

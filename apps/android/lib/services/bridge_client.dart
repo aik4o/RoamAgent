@@ -364,6 +364,20 @@ class BridgeClient {
         .toList();
   }
 
+  Future<void> setAgentConnection(HostAgentInfo agent, String mode) async {
+    if (!hasE2ee) throw const BridgeApiException(403, '连接设置需要 E2EE v2 配对');
+    if (!agent.connectionModes.contains(mode)) throw StateError('不支持的连接方式');
+    final result = await _requestJson(
+      'POST',
+      '/api/v1/host/agents/${Uri.encodeComponent(agent.id)}/connection',
+      body: {'previous': agent.connectionMode, 'mode': mode},
+    );
+    if (result['id'] != agent.id || result['mode'] != mode) {
+      throw const BridgeApiException(502, '主机未确认连接设置');
+    }
+    if (result['error'] != null) throw StateError(result['error'].toString());
+  }
+
   Future<String> launchHostAgent(String agentId) async {
     final data = await _requestJson(
       'POST',

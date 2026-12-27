@@ -24,23 +24,31 @@ pub struct MobileClientHandle {
 }
 
 pub struct HubBus {
+    pub connections: crate::connections::Connections,
     pub(crate) files: crate::files::FileIndex,
     host_name: String,
     adapters: RwLock<HashMap<String, AdapterConnection>>,
     pending_rpcs: RwLock<HashMap<String, oneshot::Sender<Result<Value, String>>>>,
     clients: RwLock<HashMap<String, MobileClientHandle>>,
     follow_counts: RwLock<HashMap<(String, String), usize>>,
+    snapshot_serial: tokio::sync::Mutex<()>,
 }
 
 impl HubBus {
     pub fn new(host_name: String) -> Arc<Self> {
+        Self::with_connections(host_name, Default::default())
+    }
+
+    pub(crate) fn with_connections(host_name: String, connections: crate::connections::Connections) -> Arc<Self> {
         Arc::new(Self {
+            connections,
             host_name,
             files: Default::default(),
             adapters: RwLock::new(HashMap::new()),
             pending_rpcs: RwLock::new(HashMap::new()),
             clients: RwLock::new(HashMap::new()),
             follow_counts: RwLock::new(HashMap::new()),
+            snapshot_serial: Default::default(),
         })
     }
 
@@ -69,12 +77,24 @@ impl HubBus {
         self: &Arc<Self>,
         descriptor: AgentDescriptor,
         tx: mpsc::UnboundedSender<String>,
-    ) -> String {
+    ) -> bool {
+        self.attach(descriptor, tx, None).await
+    }
+
+    pub(crate) async fn attach(
+        self: &Arc<Self>,
+        descriptor: AgentDescriptor,
+        tx: mpsc::UnboundedSender<String>,
+        plugin: Option<bool>,
+    ) -> bool {
         let id = descriptor.id.clone();
-        self.adapters
-            .write()
-            .await
-            .insert(id.clone(), AdapterConnection { descriptor, tx });
+        {
+            let mut adapters = self.adapters.write().await;
+            if adapters.contains_key(&id) || !self.connections.accepts(&id, plugin) {
+                return false;
+            }
+            adapters.insert(id.clone(), AdapterConnection { descriptor, tx });
+        }
 
         // Re-attach any active mobile session follows for this agent.
         let active_sessions: Vec<String> = self
@@ -95,23 +115,36 @@ impl HubBus {
                 .await;
         }
 
-        // Push fresh snapshot to connected mobile clients so the new agent appears immediately.
-        let this = Arc::clone(self);
-        tokio::spawn(async move {
-            if let Ok(snap) = this.build_snapshot().await {
-                this.broadcast_global(&json!({ "type": "snapshot", "snapshot": snap }))
-                    .await;
-            }
-        });
-
-        id
+        self.refresh_clients();
+        true
     }
 
-    pub async fn unregister_adapter(self: &Arc<Self>, agent_id: &str) {
-        self.adapters.write().await.remove(agent_id);
+    pub(crate) async fn owns(&self, id: &str, tx: &mpsc::UnboundedSender<String>) -> bool {
+        self.adapters.read().await.get(id).is_some_and(|a| a.tx.same_channel(tx))
+    }
+
+    pub(crate) async fn detach(self: &Arc<Self>, id: &str, owner: Option<&mpsc::UnboundedSender<String>>) {
+        let mut adapters = self.adapters.write().await;
+        if let Some(tx) = owner {
+            if !adapters.get(id).is_some_and(|a| a.tx.same_channel(tx)) { return; }
+        }
+        adapters.remove(id);
+        drop(adapters);
+        self.refresh_clients();
+    }
+
+    pub(crate) fn refresh_clients(self: &Arc<Self>) {
         let this = Arc::clone(self);
         tokio::spawn(async move {
+            let _serial = this.snapshot_serial.lock().await;
+            if this.clients.read().await.is_empty() {
+                return;
+            }
+            let mode = this.connections.changes.subscribe();
             if let Ok(snap) = this.build_snapshot().await {
+                if mode.has_changed().unwrap_or(true) {
+                    return;
+                }
                 this.broadcast_global(&json!({ "type": "snapshot", "snapshot": snap }))
                     .await;
             }
@@ -154,6 +187,15 @@ impl HubBus {
         params: Value,
         timeout: Duration,
     ) -> Result<Value, (u16, String)> {
+        // Never queue a send for the replacement adapter if a mode change wins the race.
+        let _operation = if matches!(method, "createSession" | "sendMessage" | "sendAttachments") {
+            Some(self.connections.edit.try_read().map_err(|_| (409, "正在切换连接，请刷新后重试".to_string()))?)
+        } else {
+            None
+        };
+        if !self.connections.enabled(agent_id) {
+            return Err((403, "此主机已关闭该 Agent 连接".into()));
+        }
         let tx = {
             let guard = self.adapters.read().await;
             guard
@@ -179,6 +221,8 @@ impl HubBus {
 
         match tokio::time::timeout(timeout, resp_rx).await {
             Ok(Ok(Ok(val))) => Ok(val),
+            Ok(Ok(Err(msg))) if agent_id == "codex" && msg.contains("already has an active writer") =>
+                Err((409, "该对话正在由另一个 Codex 客户端使用，请先在原客户端释放此对话再发送。".into())),
             Ok(Ok(Err(msg))) => Err((500, msg)),
             Ok(Err(_)) => Err((503, "Adapter disconnected while processing request".into())),
             Err(_) => {

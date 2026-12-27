@@ -3,8 +3,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use bridge_hub::antigravity_adapter::{spawn_antigravity_adapter, AntigravityConfig};
-use bridge_hub::codex_adapter::spawn_codex_adapter;
+use bridge_hub::antigravity_adapter::AntigravityConfig;
 use bridge_hub::tunnel::spawn_managed_tunnel;
 use bridge_hub::{start_hub, HubConfig};
 
@@ -113,6 +112,11 @@ async fn main() {
         }
     };
 
+    let ag = AntigravityConfig::from_env_and_args(
+        opts.antigravity_ls_address, opts.antigravity_csrf_token,
+    );
+    bridge_hub::connections::start(&hub.bus(), opts.enable_codex, opts.enable_antigravity, ag).await;
+
     // Pre-warm local voice ASR worker immediately on Hub startup (zero cold start on first tap)
     hub.state.voice.prewarm();
 
@@ -129,18 +133,6 @@ async fn main() {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(300)).await;
-        }
-    }
-
-    if opts.enable_codex {
-        spawn_codex_adapter(hub.bus());
-    }
-    if opts.enable_antigravity {
-        if let Some(ag_cfg) = AntigravityConfig::from_env_and_args(
-            opts.antigravity_ls_address,
-            opts.antigravity_csrf_token,
-        ) {
-            spawn_antigravity_adapter(hub.bus(), ag_cfg);
         }
     }
 

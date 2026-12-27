@@ -468,6 +468,11 @@ class HostAgentInfo {
   final bool connected;
   final bool processRunning;
   final bool launchable;
+  final String? connectionMode;
+  final List<String> connectionModes;
+  final String? connectionError;
+  bool get enabled => connectionMode != 'off';
+  bool get canLaunch => enabled && installed && !connected && launchable;
 
   const HostAgentInfo({
     required this.id,
@@ -476,6 +481,9 @@ class HostAgentInfo {
     required this.connected,
     required this.processRunning,
     required this.launchable,
+    this.connectionMode,
+    this.connectionModes = const [],
+    this.connectionError,
   });
 
   factory HostAgentInfo.fromJson(Map<String, dynamic> json) => HostAgentInfo(
@@ -485,6 +493,9 @@ class HostAgentInfo {
         connected: json['connected'] == true,
         processRunning: json['processRunning'] == true,
         launchable: json['launchable'] == true,
+        connectionMode: json['connectionMode'] as String?,
+        connectionModes: (json['connectionModes'] as List? ?? const []).whereType<String>().toList(),
+        connectionError: json['connectionError'] as String?,
       );
 }
 

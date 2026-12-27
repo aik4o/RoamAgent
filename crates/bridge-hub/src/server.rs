@@ -108,6 +108,9 @@ impl RunningHub {
     }
 
     pub async fn shutdown(mut self) {
+        for id in ["codex", "antigravity", "antigravity-cli", "deepseek-harness"].into_iter().chain(crate::cli::ADDED) {
+            self.state.bus.connections.stop(id).await;
+        }
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
         }
@@ -153,7 +156,10 @@ pub async fn start_hub(config: HubConfig) -> std::io::Result<RunningHub> {
     ));
 
     let state = AppState {
-        bus: HubBus::new(host_name),
+        bus: HubBus::with_connections(host_name, crate::connections::Connections::load(
+            config.auth_store_path.as_ref().map(|p| p.with_file_name("agent-connections.json")),
+            addr.port(),
+        )?),
         auth: Arc::new(PairingAuthStore::new(config.auth_store_path)),
         voice: Arc::new(VoiceAsrService::new()),
         replay: Arc::new(ReplayGuard::new()),
@@ -669,6 +675,12 @@ async fn dispatch_e2ee_inner(
         ("GET", ["api", "v1", "host", "agents"]) => {
             let agents = crate::launcher::list_host_agents(&state.bus).await;
             (200, json!({ "agents": agents }))
+        }
+        ("POST", ["api", "v1", "host", "agents", id, "connection"]) => {
+            match crate::connections::change(&state.bus, id, &body.unwrap_or_default()).await {
+                Ok(value) => (200, value),
+                Err((code, error)) => (code, json!({"error":error})),
+            }
         }
         ("POST", ["api", "v1", "host", "agents", agent_id, "launch"]) => {
             match crate::launcher::launch_host_agent(&state.bus, agent_id).await {
@@ -1738,6 +1750,7 @@ async fn handle_mobile_ws(
 /// (DeepSeek Harness Cordis plugin, future Antigravity/Codex adapters) attach.
 async fn ws_adapter_bridge(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    Query(query): Query<std::collections::HashMap<String,String>>,
     ws: WebSocketUpgrade,
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1745,10 +1758,14 @@ async fn ws_adapter_bridge(
     if let Err(e) = require_loopback_direct(addr, &headers) {
         return e;
     }
-    ws.on_upgrade(move |socket| handle_adapter_ws(socket, state))
+    let cli = query.get("cli").is_some_and(|v| v == "1");
+    if cli && !state.bus.connections.accepts("deepseek-harness", Some(cli)) {
+        return err_response(403, "DSH connection disabled");
+    }
+    ws.on_upgrade(move |socket| handle_adapter_ws(socket, state, cli))
 }
 
-async fn handle_adapter_ws(socket: WebSocket, state: AppState) {
+async fn handle_adapter_ws(socket: WebSocket, state: AppState, cli: bool) {
     let (mut sink, mut stream) = socket.split();
     let (tx, mut rx) = mpsc::unbounded_channel::<String>();
 
@@ -1762,16 +1779,26 @@ async fn handle_adapter_ws(socket: WebSocket, state: AppState) {
 
     let mut registered_agent_id: Option<String> = None;
 
-    while let Some(Ok(msg)) = stream.next().await {
+    let mut mode = state.bus.connections.changes.subscribe();
+    loop {
+        let msg = tokio::select! {
+            _ = mode.changed() => {
+                if registered_agent_id.as_deref().is_some_and(|id| !state.bus.connections.accepts(id, Some(cli))) {break;}
+                continue;
+            }
+            msg = stream.next() => match msg { Some(Ok(m)) => m, _ => break },
+        };
         if let Message::Text(text) = msg {
             if let Ok(frame) = serde_json::from_str::<AdapterToHubFrame>(text.as_str()) {
                 match frame {
                     AdapterToHubFrame::Register { descriptor } => {
-                        let id = state.bus.register_adapter(descriptor, tx.clone()).await;
+                        let id = descriptor.id.clone();
+                        if registered_agent_id.is_some() || !state.bus.attach(descriptor,tx.clone(),Some(cli)).await { break; }
                         registered_agent_id = Some(id);
                     }
                     other => {
                         if let Some(ref aid) = registered_agent_id {
+                            if !state.bus.owns(aid, &tx).await { break; }
                             state.bus.handle_adapter_frame(aid, other).await;
                         }
                     }
@@ -1781,7 +1808,7 @@ async fn handle_adapter_ws(socket: WebSocket, state: AppState) {
     }
 
     if let Some(aid) = registered_agent_id {
-        state.bus.unregister_adapter(&aid).await;
+        state.bus.detach(&aid,Some(&tx)).await;
     }
     writer.abort();
 }

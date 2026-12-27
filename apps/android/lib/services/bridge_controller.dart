@@ -44,6 +44,7 @@ class BridgeController extends ChangeNotifier {
   List<AgentDescriptor> _agents = const [];
   List<AgentDescriptor> get agents => _agents;
 
+  int _hostAgentRequest = 0;
   List<HostAgentInfo> _hostAgents = const [];
   List<HostAgentInfo> get hostAgents => _hostAgents;
 
@@ -156,6 +157,7 @@ class BridgeController extends ChangeNotifier {
 
   void _clearRuntimeHostState() {
     _agents = const [];
+    _hostAgentRequest++;
     _hostAgents = const [];
     _hostTunnel = null;
     _hostVoiceAsr = null;
@@ -766,6 +768,11 @@ class BridgeController extends ChangeNotifier {
 
     var unreadChanged = false;
     final currentIds = {for (final s in _sessions) s.id};
+    for (final old in prevById.values.where((s) => !currentIds.contains(s.id))) {
+      if (_subscribedSessionId == old.id) closeSession(old);
+      _messagesBySession.remove(old.id);
+      _activeStreamBySession.remove(old.id);
+    }
     final beforeLen = _unreadSessionIds.length;
     _unreadSessionIds.retainAll(currentIds);
     if (_unreadSessionIds.length != beforeLen) {
@@ -915,11 +922,29 @@ class BridgeController extends ChangeNotifier {
   Future<void> refreshHostAgents() async {
     if (_hostConfig == null) return;
     try {
-      _hostAgents = await client.fetchHostAgents();
+      final request = ++_hostAgentRequest;
+      final host = _hostConfig!.id;
+      final result = await client.fetchHostAgents();
+      if (request != _hostAgentRequest || _hostConfig?.id != host) return;
+      _hostAgents = result;
       notifyListeners();
     } catch (_) {
       // Ignore if connected to an older Hub without /api/v1/host/agents
     }
+  }
+
+  Future<void> setAgentConnection(String host, HostAgentInfo agent, String mode) async {
+    if (_hostConfig?.id != host || client.config?.id != host) {
+      throw StateError('已切换主机，请重新选择');
+    }
+    try {
+      await client.setAgentConnection(agent, mode);
+    } finally {
+      if (_hostConfig?.id == host) await refreshHostAgents();
+    }
+    if (_hostConfig?.id != host) return;
+    final snapshot = await client.fetchSnapshot();
+    if (_hostConfig?.id == host) _applySnapshot(snapshot);
   }
 
   Future<String> launchHostAgent(String agentId) async {

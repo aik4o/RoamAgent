@@ -61,16 +61,18 @@ export class RustHubAdapterConnector {
         type: 'adapter.register',
         descriptor: this.adapter.descriptor,
       })
-      this.globalDispose?.()
-      this.globalDispose = this.adapter.startGlobalSync((event) => {
-        this.send({ type: 'event.global', event })
-      })
     })
 
     ws.on('message', (raw) => {
       try {
         const text = typeof raw === 'string' ? raw : raw.toString('utf8')
         const frame = JSON.parse(text) as HubToAdapterFrame
+        // The Hub requests the first snapshot only after accepting registration.
+        // An unselected desktop must not read or stream sessions during retries.
+        if (this.disposed || this.ws !== ws) return
+        this.globalDispose ??= this.adapter.startGlobalSync((event) => {
+          this.send({ type: 'event.global', event })
+        })
         void this.handleFrame(frame)
       } catch {
         // Ignore malformed frame
