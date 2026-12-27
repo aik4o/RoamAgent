@@ -399,3 +399,86 @@ describe('AgentBridgeHub + DeepSeekHarnessAdapter end-to-end sync', () => {
     }
   })
 })
+
+describe('DSH conversation settings', () => {
+  it('uses the 0.2 session catalog and confirms the live Session permission', async () => {
+    const { ctx } = createMockDshContext()
+    const session = { preset: 'read' }
+    const services = {
+      modelController: undefined,
+      llm: undefined,
+      permissionPresets: {
+        catalog: () => ({ defaultPreset: 'read', options: [{ value: 'edit', name: 'Edit' }] }),
+        current: () => session.preset,
+        set(target: unknown, preset: string) {
+          assert.equal(target, session)
+          session.preset = preset
+        },
+      },
+    }
+    const adapter = new DeepSeekHarnessAdapter({
+      ...ctx,
+      get: name => services[name],
+      sessionController: {
+        ...ctx.sessionController,
+        async resolveAgent(id) {
+          return { agent: { id, session, model: { current: () => undefined, select() {} } } }
+        },
+      },
+    })
+    assert.equal((await adapter.getSessionOptions()).models[0]?.model, 'deepseek-chat')
+    await adapter.selectPermission('first', 'edit')
+    assert.equal((await adapter.getSessionOptions('first')).permission, 'edit')
+  })
+
+  it('uses the 0.3 catalog and changes only the resolved live agent', async () => {
+    const { ctx } = createMockDshContext()
+    const a = { provider: 'p', model: 'a' }
+    const b = { provider: 'p', model: 'b' }
+    const state = new Map(['first', 'other'].map(id => [id, { model: a, permission: 'read' }]))
+    const services = {
+      llm: { async resolveCallConfig() {} },
+      modelController: {
+        async catalog() {
+          return { default: a, groups: [{ id: 'p', name: 'Provider', models: [{id:'a',name:'A'}, {id:'b',name:'B'}] }] }
+        },
+      },
+      permissionPresets: {
+        catalog: () => ({ defaultPreset: 'read', options: [{value:'read',name:'Read'}, {value:'edit',name:'Edit'}] }),
+        current: (session: unknown) => state.get(String(session))!.permission,
+        setPreset({sessionId, preset}: {sessionId: string; preset: string}) {
+          state.get(sessionId)!.permission = preset
+          return { currentValue: preset }
+        },
+      },
+    }
+    const adapter = new DeepSeekHarnessAdapter({
+      ...ctx,
+      get: name => services[name],
+      sessionController: {
+        ...ctx.sessionController,
+        modelCatalog: undefined,
+        async selectModel() { throw new Error('global selection must remain unchanged') },
+        async resolveAgent(id) {
+          const session = state.get(id)
+          if (!session) return {error: 'not found'}
+          return {agent: {id, session: id, model: {
+            current: () => session.model,
+            select: selection => { session.model = selection },
+          }}}
+        },
+      },
+    })
+    assert.equal((await adapter.getSessionOptions()).models.length, 2)
+    await adapter.selectModel('first','p','b')
+    await adapter.selectPermission('first','edit')
+    const first = await adapter.getSessionOptions('first')
+    assert.deepEqual(first.current, b)
+    assert.equal(first.permission, 'edit')
+    assert.deepEqual(state.get('other'), {model: a, permission: 'read'})
+    await assert.rejects(adapter.selectPermission('first','custom'))
+    await assert.rejects(adapter.selectModel('first','other','a'))
+    await assert.rejects(adapter.selectPermission('missing','edit'))
+    assert.deepEqual(state.get('first'), { model: b, permission: 'edit' })
+  })
+})

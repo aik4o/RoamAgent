@@ -17,6 +17,8 @@ use tokio::sync::{mpsc, oneshot, Mutex, RwLock};
 
 use crate::adapter_bus::HubBus;
 
+mod options;
+
 const AGENT_ID: &str = "codex";
 const PREVIEW_MAX_CHARS: usize = 600;
 
@@ -204,6 +206,7 @@ struct CodexAdapterState {
     rpc: RwLock<Option<Arc<CodexRpcClient>>>,
     loaded_threads: Mutex<HashSet<String>>,
     running_threads: RwLock<HashSet<String>>,
+    selections: RwLock<HashMap<String, options::Selection>>,
     workspace_overrides: RwLock<HashMap<String, String>>,
     followed_sessions: RwLock<HashSet<String>>,
     last_workspaces: RwLock<HashMap<String, BridgeWorkspace>>,
@@ -923,10 +926,14 @@ impl CodexAdapterState {
                     .await;
             }
         }
+        // thread/list omits newly started threads until their first turn is persisted.
+        // Keep the composer attached while the phone applies first-turn settings.
+        let now = now_ms();
         let removed_s: Vec<String> = prev_s
-            .keys()
-            .filter(|k| !seen_s.contains(*k))
-            .cloned()
+            .iter()
+            .filter(|(id, s)| !seen_s.contains(*id)
+                && !(s.blank && now.saturating_sub(s.updated_at) < 60_000))
+            .map(|(id, _)| id.clone())
             .collect();
         for rid in removed_s {
             prev_s.remove(&rid);
@@ -1176,6 +1183,9 @@ impl CodexAdapterState {
                 let _ = self
                     .rpc_call("thread/archive", json!({ "threadId": sid }))
                     .await?;
+                self.forget_options(sid).await;
+                self.last_sessions.write().await.remove(sid);
+                self.loaded_threads.lock().await.remove(sid);
                 self.bus
                     .handle_adapter_frame(
                         AGENT_ID,
@@ -1279,6 +1289,7 @@ impl CodexAdapterState {
                     .await?;
                 Ok(json!({ "cancelled": true }))
             }
+            "getSessionOptions" | "selectModel" | "selectPermission" => self.options(method, params).await,
             "getModelCatalog" => {
                 let res = self.rpc_call("model/list", json!({})).await?;
                 Ok(res)
@@ -1332,15 +1343,22 @@ impl CodexAdapterState {
             )
             .await;
 
-        let _ = self
-            .rpc_call(
-                "turn/start",
-                json!({
-                    "threadId": thread_id,
-                    "input": [{ "type": "text", "text": text }]
-                }),
-            )
-            .await?;
+        let mut turn = json!({
+            "threadId": thread_id,
+            "input": [{ "type": "text", "text": text }]
+        });
+        let selection = self.selections.read().await.get(thread_id).cloned();
+        if let Some(s) = &selection {
+            s.apply(&mut turn)?;
+        }
+        self.rpc_call("turn/start", turn).await?;
+        // Codex carries the overrides forward. Never reapply an old grant over later desktop changes.
+        if let Some(accepted) = selection {
+            let mut pending = self.selections.write().await;
+            if pending.get_mut(thread_id).is_some_and(|next| next.consume(&accepted)) {
+                pending.remove(thread_id);
+            }
+        }
         Ok(())
     }
 
@@ -1398,6 +1416,12 @@ impl CodexAdapterState {
             "turn/completed" => {
                 if let Some(tid) = tid {
                     self.running_threads.write().await.remove(&tid);
+                    if let Some(message) = params.pointer("/turn/error/message").and_then(Value::as_str) {
+                        self.bus.handle_adapter_frame(AGENT_ID, AdapterToHubFrame::GlobalEvent {
+                            event: json!({"type":"session.error","agentId":AGENT_ID,"sessionId":tid,
+                                "message":message.chars().take(350).collect::<String>()}),
+                        }).await;
+                    }
                     self.bus
                         .handle_adapter_frame(
                             AGENT_ID,
@@ -1519,6 +1543,9 @@ impl CodexAdapterState {
             }
             "thread/archived" | "thread/deleted" => {
                 if let Some(tid) = tid {
+                    self.forget_options(&tid).await;
+                    self.last_sessions.write().await.remove(&tid);
+                    self.loaded_threads.lock().await.remove(&tid);
                     self.bus
                         .handle_adapter_frame(
                             AGENT_ID,
@@ -1557,6 +1584,7 @@ pub fn spawn_codex_adapter(bus: Arc<HubBus>) {
             rpc: RwLock::new(Some(initial_rpc)),
             loaded_threads: Mutex::new(HashSet::new()),
             running_threads: RwLock::new(HashSet::new()),
+            selections: RwLock::default(),
             workspace_overrides: RwLock::new(HashMap::new()),
             followed_sessions: RwLock::new(HashSet::new()),
             last_workspaces: RwLock::new(HashMap::new()),
@@ -1594,7 +1622,7 @@ pub fn spawn_codex_adapter(bus: Arc<HubBus>) {
                 pin_session: false,
                 stream_delta: true,
                 approvals: false,
-                model_selection: false,
+                model_selection: true,
             },
         };
 

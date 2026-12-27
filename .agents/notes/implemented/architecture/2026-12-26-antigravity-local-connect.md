@@ -10,7 +10,7 @@ Status: implemented
 
 普通追问使用 `exa.language_server_pb.LanguageServerService` 的以下两项未公开 RPC。连接来源遵循[本机服务自动发现决策](2026-12-26-antigravity-discovery.md)，工具提问另走[交互答复接口](../bug-fix/2026-12-26-antigravity-question-response.md)。
 
-- `GetAvailableModels` 提供 `response.defaultAgentModelId`，没有有效模型时终止本次发送。
+- `GetAvailableModels` 提供模型目录和 `response.defaultAgentModelId`。优先使用[对话设置](../feature/2026-12-27-session-controls.md)指定的模型，所选模型失效时终止本次发送。
 - `SendUserCascadeMessage` 接收原对话的 `cascadeId`、原文 `items[].text` 和 `cascadeConfig.plannerConfig.planModel`。仅 HTTP 200 和空 JSON 对象确认接收。Hub 只返回 `{"ok":true}`，手机继续订阅原对话。
 
 ## Alternatives considered

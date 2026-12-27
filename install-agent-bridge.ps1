@@ -42,7 +42,23 @@ if ((Test-Path $dshProfileDir) -and (Test-Path $pluginEntry)) {
     if ($existing -match '(?m)^plugins:\s*$') {
       $updated = $existing.TrimEnd() + $snippet
     } else {
-      $updated = ($existing.TrimEnd() + "`nplugins:" + $snippet).TrimStart()
+      # DSH 0.2 and 0.3 load a list of Cordis patches. Preserve other entries.
+      $content = ($existing -replace '(?m)^[ \t]*#.*$', '').Trim()
+      $prior = $existing.TrimEnd()
+      if ($content -match '^\[\s*\]$') {
+        $prior = ($existing -replace '(?m)^[ \t]*\[[ \t]*\][ \t]*\r?$', '').TrimEnd()
+      } elseif ($content -and $content -notmatch '^-\s') {
+        throw "无法识别 DSH 配置格式，已保留原文件: $dshPatchFile"
+      }
+      $entry = $pluginEntry.Replace('\', '/').Replace("'", "''")
+      $updated = $prior + @"
+
+- insert:
+    - id: agent-bridge-dsh
+      name: '$entry'
+      config:
+        hubUrl: ws://127.0.0.1:$Port/ws/v1/adapter
+"@
     }
     Set-Content -Path $dshPatchFile -Value $updated -Encoding UTF8
     Write-Host "[2/4] 已自动注册 DeepSeek Harness 桌面端插件" -ForegroundColor Green
@@ -83,7 +99,10 @@ if (-not $NoStart) {
     $running | Stop-Process -Force
     Start-Sleep -Milliseconds 700
   }
-  Start-Process wscript.exe -ArgumentList "`"$silentVbs`""
+  $launch = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{
+    CommandLine = "wscript.exe `"$silentVbs`""
+  }
+  if ($launch.ReturnValue -ne 0) { throw "Hub 启动失败，WMI 返回 $($launch.ReturnValue)" }
   for ($i = 0; $i -lt 15; $i++) {
     Start-Sleep -Seconds 1
     try {

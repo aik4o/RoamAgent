@@ -34,7 +34,7 @@ flowchart LR
 - **配对与端到端加密**：[`auth.rs`](../crates/bridge-hub/src/auth.rs)、[`pairing.rs`](../crates/bridge-hub/src/pairing.rs) 与 [`e2ee.rs`](../crates/bridge-hub/src/e2ee.rs) 实现一次扫码持久化配对与 **E2EE v2**（X25519 临时密钥协商 + HKDF + AEAD，WS 帧带严格递增序号防重放与防降级）。
 - **公网穿透与寻址**：[`tunnel.rs`](../crates/bridge-hub/src/tunnel.rs) 管理公网穿透线路（优先 Cloudflare Named Tunnel 等持久线路）；[`rendezvous.rs`](../crates/bridge-hub/src/rendezvous.rs) 借助 `ntfy.sh` 加密主题实现公网地址变更自动发现。
 - **多 Agent 适配与远程唤醒**：[`adapter_bus.rs`](../crates/bridge-hub/src/adapter_bus.rs) 维护多移动端订阅分发，[`codex_adapter.rs`](../crates/bridge-hub/src/codex_adapter.rs) 对接 Codex Desktop，[`launcher.rs`](../crates/bridge-hub/src/launcher.rs) 负责检测并远程拉起桌面 Agent。
-- **Antigravity** 在 Windows 按监听进程和版本匹配本机服务。[Adapter](../crates/bridge-hub/src/antigravity_adapter.rs) 用 `ConversationService` 管理对话和首条消息，追问用 `GetAvailableModels` 和 `SendUserCascadeMessage`。工具提问由 `GetCascadeTrajectorySteps` 核验，`HandleCascadeUserInteraction` 提交。Hub 轮询推送 `message.committed`。
+- **Antigravity** 在 Windows 按监听进程和版本匹配本机服务。[Adapter](../crates/bridge-hub/src/antigravity_adapter.rs) 用 `ConversationService` 管理对话，用 `UpdateConversationAnnotations` 合并并回读单条对话权限。指定模型或追问时调用 `SendUserCascadeMessage`。轮询推送 `message.committed`，独立核验提问答复。
 - **语音识别服务**：[`voice.rs`](../crates/bridge-hub/src/voice.rs) 管理 `GET/POST /api/v1/host/voice-asr` 多服务商配置（持久化至 `~/.agent-bridge/voice_asr.json`，支持硅基流动 / Groq 免费云端、自定义 OpenAI 兼容 `/audio/transcriptions` 接口及本地离线 `SenseVoiceSmall`），不记录语音文本日志；仅在选中本地离线模式时按需预热 Python Worker。
 
 ### 3. DeepSeek Harness 插件（`packages/dsh-bridge-plugin`）
@@ -52,6 +52,7 @@ flowchart LR
 
 ## 核心数据流
 
-1. **聊天与同步流**：手机端发消息（E2EE RPC）→ Rust Hub 路由至对应 Adapter → 桌面 Agent 执行并推送流式 delta → Hub `adapter_bus` 扇出至所有已订阅移动端的 E2EE WebSocket。
+1. **聊天与同步**：手机 → E2EE RPC → Hub → Adapter → 桌面 Agent。`adapter_bus` 经加密 WebSocket 向订阅者分发回复。
+   - `session-options` 列出选项，按对话提交 `model` 或确认后的 `permission`。
    - 反重力的 `POST …/messages` 互斥接收 `text` 或 `questionAnswer`（`callId` 与逐题选择、自填答案）。同一提问的完成回执或工具结果确认已答。
 2. **多服务商语音识别流**：手机按下麦克风开始本地 16kHz 录音（仅显示时长与音量，不覆盖输入框）→ 停录打包完整 WAV 经 E2EE RPC 发送至 `/api/v1/voice/transcribe` → Hub 按配置直接调用硅基流动 / Groq / 自定义 OpenAI 兼容 `/audio/transcriptions` 接口，或送入本地离线 `SenseVoiceSmall` Worker → 返回带标点结果追加到当前输入框。

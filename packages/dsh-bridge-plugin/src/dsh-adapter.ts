@@ -9,6 +9,7 @@ import type {
   HubServerEvent,
   MessagesPage,
   ModelCatalogResponse,
+  SessionOptions,
   PendingApproval,
 } from '@agent-bridge/protocol'
 import {
@@ -84,8 +85,42 @@ export interface DshApprovalRequestLike {
   readonly signal?: AbortSignal
 }
 
+type Selection = { provider: string; model: string }
+type DshCatalog = {
+  readonly default: Selection
+  readonly groups: readonly {
+    readonly id: string
+    readonly name: string
+    readonly models: readonly { readonly id: string; readonly name: string }[]
+  }[]
+}
+
+interface LiveAgent {
+  readonly id: string
+  readonly status?: 'running' | 'idle'
+  readonly session: unknown
+  readonly model: {
+    current(): Selection | undefined
+    select(selection: Selection): void
+  }
+}
+
+interface DshOptionServices {
+  readonly modelController?: { catalog(): Promise<DshCatalog> }
+  readonly llm?: { resolveCallConfig(selection: Selection): Promise<unknown> }
+  readonly permissionPresets?: {
+    catalog(): { options: SessionOptions['permissions']; defaultPreset: string }
+    current(session: unknown): string
+    setPreset?(req: { sessionId: string; preset: string }): { currentValue: string }
+    set?(session: unknown, name: string): void
+  }
+}
+
 export interface DshHostContextLike {
+  // Cordis exposes optional, profile-specific services through get().
+  get?<K extends keyof DshOptionServices>(name: K): DshOptionServices[K]
   readonly sessionController: {
+    resolveAgent?(sessionId: string): Promise<{ agent: LiveAgent } | { error: unknown }>
     list(req: Record<string, never>, signal: AbortSignal): Promise<{ readonly items: readonly DshSessionSummaryLike[] }>
     create(req: { readonly workspaceId?: string; readonly cwd?: string }): Promise<{ readonly sessionId: string }>
     rename(req: { readonly sessionId: string; readonly title: string }): Promise<{ readonly title: string; readonly seq: number }>
@@ -124,14 +159,7 @@ export interface DshHostContextLike {
       readonly sessionId?: string
       readonly changes?: readonly { readonly key: string; readonly val: unknown }[]
     }>
-    modelCatalog(): Promise<{
-      readonly default: { readonly provider: string; readonly model: string }
-      readonly groups: readonly {
-        readonly id: string
-        readonly name: string
-        readonly models: readonly { readonly id: string; readonly name: string }[]
-      }[]
-    }>
+    modelCatalog?(): Promise<DshCatalog>
     selectModel(req: { readonly sessionId: string; readonly provider: string; readonly model: string }): Promise<unknown>
   }
   readonly workspaceController: {
@@ -382,7 +410,8 @@ export class DeepSeekHarnessAdapter implements AgentAdapter {
   }
 
   async getModelCatalog(): Promise<ModelCatalogResponse> {
-    const catalog = await this.ctx.sessionController.modelCatalog()
+    const catalog = await (this.ctx.get?.('modelController')?.catalog() ?? this.ctx.sessionController.modelCatalog?.())
+    if (!catalog) throw new Error('当前 DeepSeek Harness 未提供模型目录')
     const models = catalog.groups.flatMap(g =>
       g.models.map(m => ({
         provider: g.id,
@@ -396,8 +425,76 @@ export class DeepSeekHarnessAdapter implements AgentAdapter {
     }
   }
 
+  private async liveAgent(sessionId: string): Promise<LiveAgent> {
+    if (!sessionId || this.ctx.workspaceRegistry.archivedSessionIds.includes(sessionId)) {
+      throw new Error('对话不存在或已归档')
+    }
+    const result = await this.ctx.sessionController.resolveAgent?.(sessionId)
+    if (!result || !('agent' in result) || result.agent.id !== sessionId) {
+      throw new Error('无法恢复指定对话，请检查 DeepSeek Harness 版本和运行状态')
+    }
+    return result.agent
+  }
+
+  async getSessionOptions(sessionId?: string): Promise<SessionOptions> {
+    const agent = sessionId ? await this.liveAgent(sessionId) : undefined
+    const presets = this.ctx.get?.('permissionPresets')
+    const permissions = presets?.catalog()
+    let catalog: ModelCatalogResponse
+    let modelError: string | undefined
+    try {
+      catalog = await this.getModelCatalog()
+    } catch {
+      catalog = { models: [] }
+      modelError = '无法读取 DeepSeek Harness 模型目录，请检查登录状态与插件版本'
+    }
+    const selected = agent ? agent.model.current() : catalog.current
+    return {
+      models: catalog.models,
+      current: selected && { provider: selected.provider, model: selected.model },
+      modelError,
+      permissions: permissions?.options.filter(p => p.value !== 'custom') ?? [],
+      permission: agent ? presets?.current(agent.session) : permissions?.defaultPreset,
+    }
+  }
+
   async selectModel(sessionId: string, provider: string, model: string): Promise<void> {
-    await this.ctx.sessionController.selectModel({ sessionId, provider, model })
+    const catalog = await this.getModelCatalog()
+    if (!catalog.models.some(m => m.provider === provider && m.model === model)) {
+      throw new Error('该模型已不可用，请刷新模型列表')
+    }
+    try {
+      await this.ctx.get?.('llm')?.resolveCallConfig({ provider, model })
+    } catch {
+      throw new Error('模型服务不可用，请检查桌面端的配置和登录状态')
+    }
+    // sessionController.selectModel also changes the host default.
+    const agent = await this.liveAgent(sessionId)
+    if (agent.status === 'running') throw new Error('请等当前回复结束后再切换')
+    agent.model.select({ provider, model })
+    const applied = agent.model.current()
+    if (applied?.provider !== provider || applied.model !== model) throw new Error('对话模型未生效')
+  }
+
+  async selectPermission(sessionId: string, preset: string): Promise<void> {
+    const presets = this.ctx.get?.('permissionPresets')
+    if (!presets || preset === 'custom' || !presets.catalog().options.some(p => p.value === preset)) {
+      throw new Error('该权限预设不可用，请刷新权限列表')
+    }
+    const agent = await this.liveAgent(sessionId)
+    if (agent.status === 'running') throw new Error('请等当前回复结束后再切换')
+    if (presets.setPreset) {
+      const applied = presets.setPreset({ sessionId, preset })
+      if (applied.currentValue !== preset) throw new Error('对话权限未生效')
+    } else if (presets.set) {
+      // Harness 0.2 uses a live Session object instead of a Remote request.
+      presets.set(agent.session, preset)
+    } else {
+      throw new Error('当前 DeepSeek Harness 不支持对话权限切换')
+    }
+    if (presets.current(agent.session) !== preset) {
+      throw new Error('对话权限未生效')
+    }
   }
 
   async respondApproval(requestId: string, decision: ApprovalDecision): Promise<boolean> {

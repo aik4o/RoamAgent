@@ -894,6 +894,27 @@ async fn dispatch_e2ee_inner(
                 Err((c, m)) => (c, json!({ "error": m })),
             }
         }
+        ("GET", ["api", "v1", "agents", agent_id, "session-options"]) => {
+            let params = json!({ "sessionId": query.get("sessionId") });
+            match state.bus.call_rpc(agent_id, "getSessionOptions", params).await {
+                Ok(v) => (200, v),
+                Err((c, m)) => (c, json!({ "error": m })),
+            }
+        }
+        ("POST", ["api", "v1", "agents", agent_id, "sessions", session_id, "permission"]) => {
+            let payload = body.unwrap_or_default();
+            let Some(preset) = payload["preset"].as_str().filter(|s| !s.is_empty()) else {
+                return (400, json!({ "error": "缺少权限预设" }));
+            };
+            if payload["confirmed"] != true {
+                return (400, json!({ "error": "请确认此对话的权限更改" }));
+            }
+            let params = json!({ "sessionId": session_id, "preset": preset });
+            match state.bus.call_rpc(agent_id, "selectPermission", params).await {
+                Ok(v) => (200, v),
+                Err((c, m)) => (c, json!({ "error": m })),
+            }
+        }
         ("GET", ["api", "v1", "agents", agent_id, "models"]) => {
             match state.bus.call_rpc(agent_id, "getModelCatalog", json!({})).await {
                 Ok(cat) => (200, cat),

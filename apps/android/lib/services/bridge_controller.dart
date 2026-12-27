@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:web_socket_channel/web_socket_channel.dart';
 import '../models/bridge_models.dart';
+import '../models/session_options.dart';
 import 'bridge_client.dart';
 import 'e2ee_v2.dart';
 
@@ -974,6 +975,20 @@ class BridgeController extends ChangeNotifier {
     );
     _upsertSession(created);
     return created;
+  }
+
+  Future<void> selectOption(String hostId, BridgeSessionSummary session, SessionChoice choice) async {
+    BridgeSessionSummary ensureTarget() {
+      final target = _sessions.where((s) => s.id == session.id && s.agentId == session.agentId).firstOrNull;
+      if (_hostConfig?.id != hostId || client.config?.id != hostId || target == null) {
+        throw StateError('主机或对话已变化，请重新打开设置');
+      }
+      return target;
+    }
+
+    if (isSessionRunning(ensureTarget())) throw StateError('请等当前回复结束后再切换');
+    await client.selectOption(session.agentId, session.id, choice);
+    ensureTarget();
   }
 
   Future<void> deleteSession(BridgeSessionSummary session) async {

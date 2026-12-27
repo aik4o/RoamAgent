@@ -121,6 +121,15 @@ export interface ModelOption {
   readonly label: string
 }
 
+export interface SessionOptions extends ModelCatalogResponse {
+  readonly permissions: readonly { value: string; name: string; description?: string }[]
+  readonly permission?: string
+  readonly modelError?: string
+  readonly permissionError?: string
+  readonly modelDeferred?: boolean
+  readonly permissionDeferred?: boolean
+}
+
 export interface ModelCatalogResponse {
   readonly current?: { readonly provider: string; readonly model: string }
   readonly models: readonly ModelOption[]
@@ -238,6 +247,8 @@ export interface AgentAdapter {
   cancelSession(sessionId: string, signal?: AbortSignal): Promise<void>
   respondApproval(requestId: string, decision: ApprovalDecision): Promise<boolean>
 
+  getSessionOptions?(sessionId?: string): Promise<SessionOptions>
+  selectPermission?(sessionId: string, preset: string): Promise<void>
   getModelCatalog?(signal?: AbortSignal): Promise<ModelCatalogResponse>
   selectModel?(sessionId: string, provider: string, model: string, signal?: AbortSignal): Promise<void>
 

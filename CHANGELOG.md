@@ -4,6 +4,16 @@
 
 ## [Unreleased]
 
+## [0.1.106] - 2026-12-27
+
+### Added
+- **对话设置**：手机聊天页右上角可为 Codex、DeepSeek Harness 和反重力的单条对话选择模型、确认切换权限预设。新对话也可在首条消息发出前设置。
+
+### Fixed
+- Windows 安装程序支持 DeepSeek Harness 0.2 和 0.3 的插件配置格式，后台启动 Hub 后可关闭安装窗口。
+
+## [0.1.105] - 2026-12-26
+
 ### Added
 - **Antigravity 本机服务自动发现**：Windows 上反重力重启后，Hub 自动识别新端口和认证令牌，无需修改配置或重启 Hub。详见[连接说明](README.md)。
 - **项目文档与 AI 治理体系**：参考 DeepSeek Harness 开源仓库规范，建立 `AGENTS.md`、[`docs/architecture.md`](docs/architecture.md)、[`docs/glossary.md`](docs/glossary.md)、[`docs/defensive-patterns.md`](docs/defensive-patterns.md)、`docs/postmortem/`、`.agents/notes/` 与自动门禁 [`scripts/verify_docs.py`](scripts/verify_docs.py)。

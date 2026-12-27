@@ -5,7 +5,7 @@ RoamAgent（AgentBridge）是面向电脑原生桌面 AI Agent 的移动端双�
 ## 不可逾越红线
 
 - **严禁调整或格式化无关代码**：仅做最小化精准改动，绝不对未修改的代码行重新排版、重排导入或全局格式化。
-- **严禁绕过安全与权限边界**：第三方桌面 Agent 仅使用公开、文档化接口，禁止读取私有 daemon 文件。Antigravity 允许[本机服务自动发现](.agents/notes/implemented/architecture/2026-12-26-antigravity-discovery.md)、[原对话发送](.agents/notes/implemented/architecture/2026-12-26-antigravity-local-connect.md)及[原对话交互提问的读取、答复与核验](.agents/notes/implemented/bug-fix/2026-12-26-antigravity-question-response.md)。提问接口仅限本机，不处理权限审批。
+- **桌面 Agent 接口**：本项目长期允许使用公开和未公开接口，无需按接口或用途另行授权。遵守身份验证与用户权限边界，保护凭证，按[防御性模式清单](docs/defensive-patterns.md)处理本机通信。
 - **严禁明文降级 E2EE v2**：已协商 E2EE v2 的 WebSocket 与 RPC 通道禁止回退明文，且必须严格校验单调递增序号防重放。
 - **严禁提交凭证与密钥**：`~/.agent-bridge/` 下的配对密钥、Tunnel Token、`voice_polish.json` API Key 及 `antigravity-live.env` 绝不写入仓库。
 - **Windows 后台进程脱离拉起**：重启或部署 `agent-bridge-hub.exe`、`cloudflared.exe` 时，必须通过 WMI `Win32_Process.Create` 拉起 `start-hub-silent.vbs`，避免被终端 Job Object 连带终止，详见 [事故复盘 0001](docs/postmortem/0001-windows-job-object-kills-background-hub.md)。

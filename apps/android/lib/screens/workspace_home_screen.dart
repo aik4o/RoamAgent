@@ -4,10 +4,12 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_markdown_plus/flutter_markdown_plus.dart';
 import '../models/bridge_models.dart';
+import '../models/session_options.dart';
 import '../services/app_settings.dart';
 import '../services/bridge_controller.dart';
 import 'connect_screen.dart';
 import 'settings_screen.dart';
+import 'session_options_sheet.dart';
 
 class WorkspaceHomeScreen extends StatefulWidget {
   final BridgeController controller;
@@ -46,6 +48,8 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
 
   bool _loadingSession = false;
   bool _sending = false;
+  String? _optionsKey;
+  final _draftOptions = <OptionKind, SessionChoice>{};
   bool _hasInputText = false;
   bool _recording = false;
   bool _transcribing = false;
@@ -205,6 +209,8 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
         widget.settings.flushInputDrafts();
       }
       _lastHostId = currentHostId;
+      _draftOptions.clear();
+      _optionsKey = null;
       setState(() {
         _activeSessionId = null;
         _selectedWorkspaceId = null;
@@ -346,6 +352,8 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
       unawaited(_cancelVoiceRecording());
     }
     final previous = _activeSession;
+    _draftOptions.clear();
+    _optionsKey = null;
     if (previous != null && previous.id != session.id) {
       widget.controller.closeSession(previous);
     }
@@ -382,6 +390,8 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
   }
 
   void _startNewChat({String? agentId, String? workspaceId, bool closeDrawer = false}) {
+    _draftOptions.clear();
+    _optionsKey = null;
     if (_recording) {
       unawaited(_cancelVoiceRecording());
     }
@@ -583,11 +593,59 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
     }
   }
 
+  Future<void> _showSessionOptions() async {
+    final controller = widget.controller;
+    final host = controller.hostConfig;
+    final key = _currentDraftKey();
+    if (host == null || key == null) return;
+    final session = _activeSession;
+    final agentId = _effectiveAgentId;
+    if (session == null && _optionsKey != key) {
+      _optionsKey = key;
+      _draftOptions.clear();
+    }
+    void checkTarget() {
+      if (!mounted || key != _currentDraftKey() || controller.hostConfig?.id != host.id) {
+        throw StateError('目标对话已变化，请重新打开设置');
+      }
+    }
+
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      showDragHandle: true,
+      useSafeArea: true,
+      builder: (_) => SessionOptionsSheet(
+        title: '${host.hostName} · ${session?.title ?? "新对话"}',
+        draft: session == null ? _draftOptions : const {},
+        load: () async {
+          checkTarget();
+          final options = await controller.client.sessionOptions(agentId, session?.id);
+          checkTarget();
+          return options;
+        },
+        select: (choice) async {
+          checkTarget();
+          if (session == null) {
+            setState(() => _draftOptions[choice.kind] = choice);
+          } else {
+            await controller.selectOption(host.id, session, choice);
+          }
+        },
+      ),
+    );
+  }
+
   Future<void> _send() async {
     final text = _input.text.trim();
     if (text.isEmpty || _sending) return;
 
     final sendDraftKey = _activeDraftKey ?? _currentDraftKey();
+    var restoreKey = sendDraftKey;
+    final hostId = widget.controller.hostConfig?.id;
+    final choices = _activeSession == null && _optionsKey == sendDraftKey
+        ? [for (final kind in OptionKind.values) ?_draftOptions[kind]]
+        : const <SessionChoice>[];
     _input.clear();
     if (sendDraftKey != null) {
       unawaited(widget.settings.removeInputDraft(sendDraftKey));
@@ -600,7 +658,7 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
       if (session == null) {
         // Direct typing on the main page automatically creates a brand-new session
         // in the currently selected project (immediately synced to Desktop) and sends the prompt.
-        final sendWithCreate = _effectiveAgentId == 'antigravity';
+        final sendWithCreate = _effectiveAgentId == 'antigravity' && choices.isEmpty;
         session = await widget.controller.createSession(
           agentId: _effectiveAgentId,
           workspaceId: _selectedWorkspaceId,
@@ -608,15 +666,28 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
         );
         promptSentOnCreate = sendWithCreate;
         if (!mounted) return;
+        if (widget.controller.hostConfig?.id != hostId || _currentDraftKey() != sendDraftKey) {
+          throw StateError('主机或对话已切换，请检查新建对话');
+        }
         setState(() {
           _activeSessionId = session!.id;
           _sessionError = null;
         });
         _activeDraftKey = _currentDraftKey();
+        restoreKey = _activeDraftKey;
+        _draftOptions.clear();
+        _optionsKey = null;
         await widget.controller.openSession(session, limit: widget.settings.messagePageSize);
+        for (final choice in choices) {
+          if (!mounted || _activeSessionId != session.id) throw StateError('目标对话已变化，未发送');
+          await widget.controller.selectOption(hostId!, session, choice);
+        }
       }
 
       if (!promptSentOnCreate) {
+        if (widget.controller.hostConfig?.id != hostId || _activeSessionId != session.id) {
+          throw StateError('目标对话已变化，未发送');
+        }
         final continued = await widget.controller.sendMessage(session, text);
         if (continued != null && mounted) {
           setState(() {
@@ -640,7 +711,6 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
         WidgetsBinding.instance.addPostFrameCallback((_) => _jumpToBottom());
       }
     } catch (e) {
-      final restoreKey = sendDraftKey ?? _activeDraftKey;
       if (restoreKey != null) {
         widget.settings.setInputDraft(restoreKey, text);
         unawaited(widget.settings.flushInputDrafts());
@@ -1362,6 +1432,14 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
           ],
         ),
         actions: [
+          IconButton(
+            tooltip: '模型与对话权限',
+            icon: Badge(
+              isLabelVisible: active == null && _optionsKey == _currentDraftKey() && _draftOptions.isNotEmpty,
+              child: const Icon(Icons.tune_rounded),
+            ),
+            onPressed: _sending || activeRunning || _loadingSession ? null : _showSessionOptions,
+          ),
           if (activeRunning)
             IconButton(
               tooltip: '停止生成',

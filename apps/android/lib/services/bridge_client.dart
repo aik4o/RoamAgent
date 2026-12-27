@@ -5,6 +5,7 @@ import 'package:http/http.dart' as http;
 import 'package:web_socket_channel/io.dart';
 import 'package:web_socket_channel/web_socket_channel.dart';
 import '../models/bridge_models.dart';
+import '../models/session_options.dart';
 import 'e2ee_v2.dart';
 
 class BridgeApiException implements Exception {
@@ -494,6 +495,32 @@ class BridgeClient {
       },
     );
     return BridgeSessionSummary.fromJson(data['session'] as Map<String, dynamic>);
+  }
+
+  void _requireEncryptedOptions() {
+    if (_currentE2eeKeyId == null || _currentMasterKey == null) {
+      throw const BridgeApiException(403, '对话设置需要 E2EE v2，请更新主机并重新配对');
+    }
+  }
+
+  Future<SessionOptions> sessionOptions(String agentId, String? sessionId) async {
+    _requireEncryptedOptions();
+    final query = sessionId == null ? '' : '?sessionId=${Uri.encodeQueryComponent(sessionId)}';
+    final data = await _requestJson('GET',
+        '/api/v1/agents/${Uri.encodeComponent(agentId)}/session-options$query');
+    return SessionOptions.fromJson(data);
+  }
+
+  Future<void> selectOption(String agentId, String sessionId, SessionChoice choice) async {
+    _requireEncryptedOptions();
+    final data = await _requestJson(
+      'POST',
+      '/api/v1/agents/${Uri.encodeComponent(agentId)}/sessions/${Uri.encodeComponent(sessionId)}/${choice.kind.name}',
+      body: choice.request,
+    );
+    if (!choice.matchesReceipt(data)) {
+      throw const BridgeApiException(502, '主机没有确认所选设置，请刷新核对');
+    }
   }
 
   Future<void> deleteSession(String agentId, String sessionId) async {

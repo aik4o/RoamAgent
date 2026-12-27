@@ -195,18 +195,24 @@ export class RustHubAdapterConnector {
       case 'cancelSession':
         await this.adapter.cancelSession(String(params.sessionId ?? ''))
         return { cancelled: true }
+      case 'getSessionOptions':
+        if (!this.adapter.getSessionOptions) throw new Error('此插件不支持对话设置')
+        return this.adapter.getSessionOptions(typeof params.sessionId === 'string' ? params.sessionId : undefined)
+      case 'selectPermission':
+        if (!this.adapter.selectPermission) throw new Error('此插件不支持切换权限')
+        await this.adapter.selectPermission(String(params.sessionId ?? ''), String(params.preset ?? ''))
+        return { preset: params.preset }
       case 'getModelCatalog':
         return this.adapter.getModelCatalog
           ? await this.adapter.getModelCatalog()
           : { models: [] }
       case 'selectModel':
-        if (this.adapter.selectModel) {
-          await this.adapter.selectModel(
-            String(params.sessionId ?? ''),
-            String(params.provider ?? ''),
-            String(params.model ?? ''),
-          )
-        }
+        if (!this.adapter.selectModel) throw new Error('此插件不支持切换模型')
+        await this.adapter.selectModel(
+          String(params.sessionId ?? ''),
+          String(params.provider ?? ''),
+          String(params.model ?? ''),
+        )
         return { selected: { provider: params.provider, model: params.model } }
       case 'respondApproval':
         return await this.adapter.respondApproval(

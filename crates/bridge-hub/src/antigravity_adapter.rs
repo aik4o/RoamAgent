@@ -18,6 +18,7 @@ use crate::adapter_bus::HubBus;
 #[cfg(windows)]
 mod discovery;
 mod questions;
+mod options;
 
 const AGENT_ID: &str = "antigravity";
 const LANGUAGE_SERVICE: &str = "exa.language_server_pb.LanguageServerService";
@@ -110,6 +111,7 @@ struct AntigravityAdapterState {
     cfg: AntigravityConfig,
     http: Client,
     followed_sessions: RwLock<HashMap<String, i64>>,
+    selected_models: RwLock<HashMap<String, String>>,
     last_workspaces: RwLock<HashMap<String, BridgeWorkspace>>,
     last_sessions: RwLock<HashMap<String, BridgeSessionSummary>>,
 }
@@ -864,12 +866,7 @@ impl AntigravityAdapterState {
         let models = self
             .call_connect(&conn, LANGUAGE_SERVICE, "GetAvailableModels", json!({}), Duration::from_secs(4))
             .await?;
-        let model = models
-            .pointer("/response/defaultAgentModelId")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| "Antigravity 未返回默认模型，消息未发送".to_string())?;
+        let model = self.plan_model(sid, &models).await?;
 
         if self.require_connection().await? != conn {
             return Err("Antigravity 服务已切换，消息未发送，请重试".into());
@@ -1015,6 +1012,7 @@ impl AntigravityAdapterState {
                 serde_json::to_value(ss).map_err(|e| e.to_string())
             }
             "listPendingApprovals" => Ok(json!([])),
+            "getModelCatalog" | "getSessionOptions" | "selectModel" | "selectPermission" => self.options(method, params).await,
             "createWorkspace" => {
                 let path = params
                     .get("path")
@@ -1124,6 +1122,7 @@ impl AntigravityAdapterState {
                     )
                     .await?;
                 self.last_sessions.write().await.remove(sid);
+                self.selected_models.write().await.remove(sid);
                 self.bus
                     .handle_adapter_frame(
                         AGENT_ID,
@@ -1451,6 +1450,7 @@ pub fn spawn_antigravity_adapter(bus: Arc<HubBus>, cfg: AntigravityConfig) {
             bus: Arc::clone(&bus),
             cfg,
             http,
+            selected_models: RwLock::default(),
             followed_sessions: RwLock::new(HashMap::new()),
             last_workspaces: RwLock::new(HashMap::new()),
             last_sessions: RwLock::new(HashMap::new()),
@@ -1485,7 +1485,7 @@ pub fn spawn_antigravity_adapter(bus: Arc<HubBus>, cfg: AntigravityConfig) {
                 pin_session: live,
                 stream_delta: false,
                 approvals: false,
-                model_selection: false,
+                model_selection: live,
             },
         };
 
@@ -1612,11 +1612,102 @@ mod tests {
                 app_data_dir: PathBuf::new(),
             },
             http: local_client().unwrap(),
+            selected_models: RwLock::default(),
             followed_sessions: RwLock::default(),
             last_workspaces: RwLock::default(),
             last_sessions: RwLock::default(),
         };
         (state, rx)
+    }
+
+    #[tokio::test]
+    async fn selected_model_is_session_local_and_never_falls_back_if_unavailable() {
+        let models = json!({"response":{
+            "agentModelSorts":[{"groups":[{"modelIds":["a","b","b"]}]}],
+            "models":{"a":{},"b":{"displayName":"B"},"unrelated":{}},
+            "defaultAgentModelId":"a"
+        }});
+        let (state, mut calls) = mock_service(move |path| {
+            (StatusCode::OK, if path == MODELS { models.clone() } else { json!({}) })
+        }).await;
+        let summary = conversation_json_to_summary(&json!({"id":SID})).unwrap();
+        state.last_sessions.write().await.insert(SID.into(), summary);
+        let select = |model: &str| json!({"sessionId":SID,"provider":"antigravity","model":model});
+        assert!(state.handle_rpc("selectModel",select("unrelated")).await.is_err());
+        state.handle_rpc("selectModel",select("b")).await.unwrap();
+        let options = state.handle_rpc("getSessionOptions",json!({"sessionId":SID})).await.unwrap();
+        assert_eq!(options["models"].as_array().unwrap().len(),2);
+        assert_eq!(options["current"]["model"],"b");
+        let changed = json!({"response":{"defaultAgentModelId":"a"}});
+        assert!(state.plan_model(SID,&changed).await.is_err());
+        assert_eq!(state.plan_model("other",&changed).await.unwrap(),"a");
+        state.send_user_message(SID,"hi").await.unwrap();
+        for _ in 0..3 { assert_eq!(calls.try_recv().unwrap().0, MODELS); }
+        assert!(calls.try_recv().unwrap().0.ends_with("/GetAllCascadeTrajectories"));
+        assert_eq!(calls.try_recv().unwrap().0, MODELS);
+        let (path,_,body) = calls.try_recv().unwrap();
+        assert_eq!(path, SEND);
+        assert_eq!(body["cascadeConfig"]["plannerConfig"]["planModel"],"b");
+    }
+
+    #[tokio::test]
+    async fn permission_changes_merge_one_annotation_and_require_native_readback() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        for persisted in [false, true] {
+            let updated = Arc::new(AtomicBool::new(false));
+            let (state, mut calls) = mock_service(move |path| {
+                if path.ends_with("/GetAllCascadeTrajectories") {
+                    let preset = if persisted && updated.load(Ordering::SeqCst) {
+                        json!("AGENT_PERMISSION_PRESET_REQUEST_REVIEW")
+                    } else {
+                        Value::Null
+                    };
+                    return (StatusCode::OK, json!({"trajectorySummaries":{(SID):{
+                        "status":"CASCADE_RUN_STATUS_IDLE",
+                        "annotations":{"title":"keep","permissionPreset":preset}
+                    }}}));
+                }
+                if path.ends_with("/UpdateConversationAnnotations") {
+                    updated.store(true, Ordering::SeqCst);
+                    return (StatusCode::OK, json!({}));
+                }
+                (StatusCode::NOT_FOUND, json!({}))
+            }).await;
+            let summary = conversation_json_to_summary(&json!({"id":SID})).unwrap();
+            state.last_sessions.write().await.insert(SID.into(), summary);
+            let before = state.handle_rpc("getSessionOptions", json!({"sessionId":SID})).await.unwrap();
+            assert_eq!(before["permission"], "inherit");
+            assert!(before["modelError"].is_string());
+            assert_eq!(before["permissions"].as_array().unwrap().len(), 4);
+            let change = json!({"sessionId":SID,"preset":"request-review"});
+            let result = state.handle_rpc("selectPermission",change).await;
+            assert_eq!(result.is_ok(),persisted);
+            let mut writes = 0;
+            while let Ok((path, _, body)) = calls.try_recv() {
+                if path.ends_with("/UpdateConversationAnnotations") {
+                    writes += 1;
+                    assert_eq!(body,json!({"cascadeIds":[SID],"mergeAnnotations":true,
+                        "annotations":{"permissionPreset":"AGENT_PERMISSION_PRESET_REQUEST_REVIEW"}}));
+                }
+            }
+            assert_eq!(writes,1);
+        }
+    }
+
+    #[tokio::test]
+    async fn permission_changes_reject_unknown_or_running_targets_before_writing() {
+        let (state, mut calls) = mock_service(|_| {
+            (StatusCode::OK, json!({"trajectorySummaries":{(SID):{"status":"CASCADE_RUN_STATUS_RUNNING"}}}))
+        }).await;
+        let request = |preset: &str| json!({"sessionId":SID,"preset":preset});
+        assert!(state.handle_rpc("selectPermission",request("auto")).await.is_err());
+        let summary = conversation_json_to_summary(&json!({"id":SID})).unwrap();
+        state.last_sessions.write().await.insert(SID.into(), summary);
+        assert!(state.handle_rpc("selectPermission",request("other")).await.is_err());
+        assert!(calls.try_recv().is_err());
+        assert!(state.handle_rpc("selectPermission",request("turbo")).await.is_err());
+        assert!(calls.try_recv().unwrap().0.ends_with("/GetAllCascadeTrajectories"));
+        assert!(calls.try_recv().is_err());
     }
 
     #[tokio::test]
