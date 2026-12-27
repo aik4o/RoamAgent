@@ -75,7 +75,8 @@ Write-Output "$case passed"
 
 def run(case):
     with tempfile.TemporaryDirectory(prefix='roam-upgrade-test-') as temp:
-        root = Path(temp)
+        # PowerShell expands short runner paths (RUNNER~1) when it loads the script.
+        root = Path(temp).resolve()
         old = root / 'old'
         (old / 'scripts').mkdir(parents=True)
         shutil.copyfile('scripts/update-windows.ps1', old / 'scripts/update-windows.ps1')
@@ -92,7 +93,7 @@ def run(case):
         test.write_text(SIM, encoding='utf-8-sig')
         subprocess.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-ExecutionPolicy',
                         'Bypass', '-File', str(test)], env=dict({k: v for k, v in os.environ.items() if k.upper() != 'PSMODULEPATH'},
-                                                  TEST_CASE=case, TEST_ROOT=temp),
+                                                  TEST_CASE=case, TEST_ROOT=str(root)),
                        timeout=30, check=True)
 
 
