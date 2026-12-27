@@ -249,6 +249,7 @@ struct CodexAdapterState {
     running_threads: RwLock<HashSet<String>>,
     selections: RwLock<HashMap<String, options::Selection>>,
     applied_models: RwLock<HashMap<String, options::ModelChoice>>,
+    applied_permissions: RwLock<HashMap<String, String>>,
     workspace_overrides: RwLock<HashMap<String, String>>,
     followed_sessions: RwLock<HashSet<String>>,
     last_workspaces: RwLock<HashMap<String, BridgeWorkspace>>,
@@ -880,6 +881,7 @@ impl CodexAdapterState {
                 *self.rpc.write().await = None;
                 self.loaded_threads.lock().await.clear();
                 self.applied_models.write().await.clear();
+                self.applied_permissions.write().await.clear();
                 if method == "turn/start" {
                     return Err("Codex 未确认发送，请查看原对话，避免重复发送".into());
                 }
@@ -1669,6 +1671,18 @@ impl CodexAdapterState {
                     }
                 }
             }
+            "thread/settings/updated" => {
+                if let Some(id) = tid {
+                    self.remember_settings(&id, &params["threadSettings"]).await;
+                }
+            }
+            "thread/closed" => {
+                if let Some(id) = tid {
+                    self.loaded_threads.lock().await.remove(&id);
+                    self.applied_models.write().await.remove(&id);
+                    self.applied_permissions.write().await.remove(&id);
+                }
+            }
             "thread/archived" | "thread/deleted" => {
                 if let Some(tid) = tid {
                     self.forget_options(&tid).await;
@@ -1716,6 +1730,7 @@ pub fn spawn_codex_adapter(bus: Arc<HubBus>) -> tokio::task::JoinHandle<()> {
             running_threads: RwLock::new(HashSet::new()),
             selections: RwLock::default(),
             applied_models: RwLock::default(),
+            applied_permissions: RwLock::default(),
             workspace_overrides: RwLock::new(HashMap::new()),
             followed_sessions: RwLock::new(HashSet::new()),
             last_workspaces: RwLock::new(HashMap::new()),

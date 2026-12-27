@@ -103,7 +103,10 @@ void main() {
             title: '新对话',
             load: () async => options,
             draft: {OptionKind.model: ?draft},
-            select: (item) async => calls.add(item),
+            select: (item) async {
+              calls.add(item);
+              return false;
+            },
           ),
         ),
       ),

@@ -110,7 +110,7 @@ fn read_permission(settings: &Value) -> Option<String> {
     if settings["approvalPolicy"] != "never" {
         return None;
     }
-    let sandbox_policy = &settings["sandbox"];
+    let sandbox_policy = settings.get("sandbox").or_else(|| settings.get("sandboxPolicy"))?;
     ["read-only", "workspace-write", "danger-full-access"]
         .into_iter()
         .find(|preset| sandbox(preset).as_ref().ok() == Some(sandbox_policy))
@@ -127,6 +127,31 @@ impl Selection {
             self.permission = None;
         }
         self.model.is_none() && self.permission.is_none()
+    }
+
+    fn confirmed_by(&self, id: &str, result: &Value) -> bool {
+        if result["thread"]["id"] != id {
+            return false;
+        }
+        if let Some(model) = &self.model {
+            let effort = if model.persistent { Some("persistent") } else { model.effort.as_deref() };
+            if result["model"] != model.id
+                || effort.is_some_and(|v| result["reasoningEffort"] != v)
+                || match model.fast {
+                    Some(true) => result["serviceTier"] != "priority",
+                    Some(false) => !result.get("serviceTier").is_some_and(|s| s.is_null() || s == "default"),
+                    None => false,
+                }
+            {
+                return false;
+            }
+        }
+        if let Some(preset) = &self.permission {
+            if read_permission(result).as_ref() != Some(preset) {
+                return false;
+            }
+        }
+        true
     }
 
     pub(super) fn apply(&self, turn: &mut Value) -> Result<(), String> {
@@ -174,6 +199,56 @@ impl CodexAdapterState {
         Ok(result)
     }
 
+    // A snapshot for display only. Never feed a previously observed grant back
+    // into a turn or use a different thread's defaults.
+    pub(super) async fn remember_settings(&self, id: &str, settings: &Value) {
+        let mut permissions = self.applied_permissions.write().await;
+        if let Some(preset) = read_permission(settings) {
+            permissions.insert(id.into(), preset);
+        } else {
+            permissions.remove(id);
+        }
+        drop(permissions);
+        if let Some(model) = self.applied_models.write().await.get_mut(id) {
+            if settings["model"] == model.id {
+                model.fast = settings.get("serviceTier").map(|s| s == "priority");
+            }
+        }
+    }
+
+    // Only a loaded owner can change settings. A lookup must never resume a thread.
+    async fn update_owner(&self, id: &str, choice: &Selection) -> Result<bool, String> {
+        if self.last_sessions.read().await.get(id).is_none_or(|s| s.blank) {
+            return Ok(false);
+        }
+        let owner = self.ensure_rpc().await?;
+        let state = owner.call("thread/read", json!({"threadId":id,"includeTurns":false})).await?;
+        if state["thread"]["id"] != id {
+            return Err("无法确认目标对话，请刷新".into());
+        }
+        match state["thread"]["status"]["type"].as_str() {
+            Some("idle") => {}
+            Some("active") => return Err("请等当前回复结束后再切换".into()),
+            _ => return Ok(false),
+        }
+        let mut request = json!({"threadId":id});
+        choice.apply(&mut request)?;
+        if let Err(error) = owner.call("thread/settings/update", request).await {
+            if error.contains("unknown method") || error.contains("method not found") {
+                return Ok(false);
+            }
+            return Err(error);
+        }
+        // The write succeeded on this connection. Only now read back the full
+        // effective settings from the same instance. Never retry a lost write.
+        let result = owner.call("thread/resume", json!({"threadId":id,"excludeTurns":true})).await?;
+        if !choice.confirmed_by(id, &result) {
+            return Err("电脑未确认所选设置，请刷新原对话核对".into());
+        }
+        self.remember_settings(id, &result).await;
+        Ok(true)
+    }
+
     pub(super) async fn options(&self, method: &str, params: Value) -> Result<Value, String> {
         let sid = params["sessionId"].as_str();
         let id = sid.unwrap_or_default();
@@ -201,6 +276,13 @@ impl CodexAdapterState {
             } else {
                 Value::Null
             };
+            let known_permission = if settings.get("sandbox").is_some() {
+                read_permission(&settings)
+            } else if settings["status"]["type"] == "idle" {
+                self.applied_permissions.read().await.get(id).cloned()
+            } else {
+                None
+            };
             let applied = self.applied_models.read().await.get(id).cloned();
             let current = pending.model.or_else(|| {
                 let model = settings["model"].as_str().map(String::from)
@@ -211,7 +293,7 @@ impl CodexAdapterState {
             return Ok(json!({
                 "models": models.as_ref().ok().cloned().unwrap_or_default(),
                 "modelError":models.err(), "permissions":presets(),
-                "permission":pending.permission.or_else(|| read_permission(&settings)),
+                "permission":pending.permission.or(known_permission),
                 "current":current.map(|model| model.receipt()),
                 "modelDeferred":true,"permissionDeferred":true
             }));
@@ -232,31 +314,47 @@ impl CodexAdapterState {
         {
             return Err("请等当前回复结束后再切换".into());
         }
-        if method == "selectPermission" {
+        let mut choice = Selection::default();
+        let mut receipt = if method == "selectPermission" {
             let preset = params["preset"].as_str().ok_or("缺少权限预设")?;
             sandbox(preset)?;
-            self.selections
-                .write()
-                .await
-                .entry(id.into())
-                .or_default()
-                .permission = Some(preset.into());
-            Ok(json!({"preset":preset,"deferred":true}))
+            choice.permission = Some(preset.into());
+            json!({"preset":preset})
         } else {
             let model = params["model"].as_str().ok_or("缺少模型")?;
             let row = self.models().await?.into_iter()
                 .find(|m| m["model"] == model && m["provider"] == params["provider"])
                 .ok_or("Codex 模型已不可用，请刷新")?;
-            let choice = ModelChoice::parse(&params, &row)?;
-            let receipt = choice.receipt();
-            self.selections.write().await.entry(id.into()).or_default().model = Some(choice);
-            Ok(json!({"selected":receipt,"deferred":true}))
+            let selected = ModelChoice::parse(&params, &row)?;
+            let receipt = selected.receipt();
+            choice.model = Some(selected);
+            json!({"selected":receipt})
+        };
+        let applied = self.update_owner(id, &choice).await?;
+        receipt["deferred"] = json!(!applied);
+        receipt["appliedToOwner"] = json!(applied);
+        if applied {
+            if let Some(model) = &choice.model {
+                self.applied_models.write().await.insert(id.into(), model.clone());
+            }
         }
+        let mut selections = self.selections.write().await;
+        let pending = selections.entry(id.into()).or_default();
+        if choice.model.is_some() {
+            pending.model = if applied { None } else { choice.model };
+        } else {
+            pending.permission = if applied { None } else { choice.permission };
+        }
+        if pending.model.is_none() && pending.permission.is_none() {
+            selections.remove(id);
+        }
+        Ok(receipt)
     }
 
     pub(super) async fn forget_options(&self, id: &str) {
         self.selections.write().await.remove(id);
         self.applied_models.write().await.remove(id);
+        self.applied_permissions.write().await.remove(id);
     }
 }
 
@@ -340,6 +438,32 @@ mod tests {
         }
         assert!(ModelChoice::parse(&json!({"fast":"true"}), &row).is_err());
         assert!(ModelChoice::parse(&json!({"persistent":1}), &row).is_err());
+    }
+
+    #[test]
+    fn owner_receipt_must_match_the_exact_thread_and_requested_controls() {
+        let selected = Selection {
+            model: Some(ModelChoice {
+                id:"astra".into(), effort:Some("high".into()), persistent:true, fast:Some(false)
+            }),
+            permission: Some("read-only".into()),
+        };
+        let receipt = json!({"thread":{"id":"a"},"model":"astra","reasoningEffort":"persistent",
+            "serviceTier":"default","sandbox":sandbox("read-only").unwrap(),"approvalPolicy":"never"});
+        assert!(selected.confirmed_by("a", &receipt));
+        assert!(!selected.confirmed_by("b", &receipt));
+        for (key,value) in [
+            ("model", json!("other")), ("reasoningEffort",json!("high")),
+            ("serviceTier",json!("priority")), ("approvalPolicy",json!("on-request")),
+            ("sandbox",sandbox("danger-full-access").unwrap()),
+        ] {
+            let mut wrong = receipt.clone();
+            wrong[key] = value;
+            assert!(!selected.confirmed_by("a", &wrong));
+        }
+        let mut missing = receipt;
+        missing.as_object_mut().unwrap().remove("serviceTier");
+        assert!(!selected.confirmed_by("a", &missing));
     }
 
     #[test]

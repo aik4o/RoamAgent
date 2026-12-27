@@ -24,6 +24,7 @@ Status: implemented
 | 模型和思考强度独立选择，同一个模型的 XHigh、Max 等档位不再分别占行 | v0.1.109 按[对话设置](../feature/2026-12-27-session-controls.md)分组。[手机测试](../../../../apps/android/test/model_groups_test.dart)覆盖原始 ID、取消、草稿、切换强度及回执。Codex 测试核对下一轮请求参数和并发更新，不据此推断实际推理消耗。 |
 | 只显示中文强度，持续和 Fast 可分别开关 | v0.1.112 的[选择面板测试](../../../../apps/android/test/model_groups_test.dart)覆盖取消、回显、旧版和不同模型。隔离的手机客户端通过 E2EE v2 连接 Hub 和真实 Codex 运行时，连续发送高＋持续＋Fast、高、高＋Fast，三次回读与[选项约定](../feature/2026-12-27-session-controls.md)一致。测试服务收到的推理值分别为 `disabled`、`high`、`high`，加速参数依次是 `priority`、省略、`priority`。持续时 Codex 回读为 `persistent`。未验证线上速度或计费用量。 |
 | 手机向桌面占用的 Codex 原对话发送时出现 HTTP 409 | v0.1.110 接入[原对话队列](../bug-fix/2026-12-27-codex-writer-queue.md)。双进程复现与[回归测试](../../../../apps/android/test/codex_queue_test.dart)分别覆盖队列消费、确认、取消和回复刷新。 |
+| 手机改设置后电脑原对话也要生效 | [写入端同步验证](../bug-fix/2026-12-27-codex-owner-settings.md)区分独立进程和共享服务，核对原客户端下一轮实际发出的参数。 |
 | 推送后自动发版、Windows 跟进，跨多版仍可用 | v0.1.108 起使用[GitHub 联合发布](../process/2026-12-27-coordinated-release.md)。旧设备仍可用已有功能，缺少的接口按功能提示。模拟升级与真实安装分开验收。 |
 | GitHub 匿名 API 限流时仍可查更新和下载 | v0.1.111 按[固定地址下载](../bug-fix/2026-12-27-release-download.md)。手机测试覆盖指定版本链接、摘要不符、下载截断和检查失败提示。 |
 

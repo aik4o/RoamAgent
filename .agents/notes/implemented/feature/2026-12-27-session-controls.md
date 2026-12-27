@@ -10,7 +10,7 @@ Status: implemented
 
 [手机设置面板](../../../../apps/android/lib/screens/session_options_sheet.dart)以主机、Agent 和对话为边界，读取[主机选项](../../../../docs/architecture.md)，改权限前展示目标和范围。新对话先取得真实 ID，再应用选项。任一步失败均中止首次发送，用户可核对并重试。
 
-- [Codex](../../../../crates/bridge-hub/src/codex_adapter/options.rs) 从 `model/list` 读取每个模型的强度和默认档，按最新目录核验请求。通过 `thread/read` 读取对话设置。`turn/start` 仅消费已确认的组合，保留并发选择的新值。受限预设拒绝沙箱外操作。
+- [Codex](../../../../crates/bridge-hub/src/codex_adapter/options.rs) 从 `model/list` 读取每个模型的强度和默认档，按最新目录核验请求。通过 `thread/read` 读取对话设置。已加载的空闲对话优先[向写入端同步](../bug-fix/2026-12-27-codex-owner-settings.md)。暂存选项在 `turn/start` 确认后消费，保留并发选择的新值。受限预设拒绝沙箱外操作。
 - 强度只显示中文名称，不显示数量。[持续](../../../../docs/glossary.md#persistent-mode)和 [Fast](../../../../docs/glossary.md#fast-mode) 按模型能力单独显示，点应用后一起提交。Codex 只有一个 `effort` 字段。开启持续时发送 `persistent`，Hub 为同一对话和模型保留普通强度供关闭时恢复。Fast 使用 `serviceTier: "priority"`，关闭时传 `null`，未选择时不覆盖。原对话排队仍遵守[原客户端设置](../bug-fix/2026-12-27-codex-writer-queue.md)。
 - [模型分组](../../../../apps/android/lib/models/model_groups.dart)把反重力等服务同一路由下同名模型的不同强度合为一行。选择档位后才提交对应的原始 ID。取消不改动先前选择。孤立的 Max、其他括号内容及含歧义的同名选项保留原名。
 - [DeepSeek Harness](../../../../packages/dsh-bridge-plugin/src/dsh-adapter.ts) 通过 Cordis 的 `ctx.get` 查询可选服务，直接访问未注入的属性会抛错。按能力使用 `modelController.catalog` 或 `sessionController.modelCatalog`，对目标 Agent 选模。权限切换使用 `setPreset` 或旧版 `set`，回读原对话核验。

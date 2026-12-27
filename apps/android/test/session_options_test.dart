@@ -77,7 +77,10 @@ void main() {
             body: SessionOptionsSheet(
               title: 'host · test',
               load: () async => options,
-              select: (option) async => calls.add(option),
+              select: (option) async {
+                calls.add(option);
+                return false;
+              },
             ),
           ),
         ),
@@ -106,6 +109,19 @@ void main() {
       expect(find.text('已切换为「项目内写入」'), findsOneWidget);
     },
   );
+
+  testWidgets('only a verified owner receipt overrides deferred status', (tester) async {
+    await tester.pumpWidget(MaterialApp(home: Scaffold(body: SessionOptionsSheet(
+      title: 'Codex',
+      load: () async => options,
+      select: (_) async => true,
+    ))));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Beta'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('已同步到电脑原对话'), findsOneWidget);
+    expect(find.textContaining('已暂存'), findsNothing);
+  });
 
   testWidgets('failed requests keep the previous model selected', (
     tester,

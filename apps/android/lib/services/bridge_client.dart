@@ -582,7 +582,7 @@ class BridgeClient {
     }
   }
 
-  Future<void> selectOption(String agentId, String sessionId, SessionChoice choice) async {
+  Future<bool> selectOption(String agentId, String sessionId, SessionChoice choice) async {
     _requireEncryptedOptions();
     final data = await _requestJson(
       'POST',
@@ -592,6 +592,7 @@ class BridgeClient {
     if (!choice.matchesReceipt(data)) {
       throw const BridgeApiException(502, '主机没有确认所选设置，请刷新核对');
     }
+    return data['appliedToOwner'] == true && data['deferred'] == false;
   }
 
   Future<void> deleteSession(String agentId, String sessionId) async {

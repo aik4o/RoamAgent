@@ -703,9 +703,9 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
           checkTarget();
           if (session == null) {
             setState(() => draft[choice.kind] = choice);
-          } else {
-            await controller.selectOption(host.id, session, choice);
+            return false;
           }
+          return controller.selectOption(host.id, session, choice);
         },
       ),
     );

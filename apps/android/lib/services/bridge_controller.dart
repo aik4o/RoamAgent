@@ -1010,7 +1010,7 @@ class BridgeController extends ChangeNotifier {
     return created;
   }
 
-  Future<void> selectOption(String hostId, BridgeSessionSummary session, SessionChoice choice) async {
+  Future<bool> selectOption(String hostId, BridgeSessionSummary session, SessionChoice choice) async {
     BridgeSessionSummary ensureTarget() {
       final target = _sessions.where((s) => s.id == session.id && s.agentId == session.agentId).firstOrNull;
       if (_hostConfig?.id != hostId || client.config?.id != hostId || target == null) {
@@ -1020,8 +1020,9 @@ class BridgeController extends ChangeNotifier {
     }
 
     if (isSessionRunning(ensureTarget())) throw StateError('请等当前回复结束后再切换');
-    await client.selectOption(session.agentId, session.id, choice);
+    final appliedToOwner = await client.selectOption(session.agentId, session.id, choice);
     ensureTarget();
+    return appliedToOwner;
   }
 
   Future<void> deleteSession(BridgeSessionSummary session) async {

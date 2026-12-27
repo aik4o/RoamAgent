@@ -7,7 +7,7 @@ class SessionOptionsSheet extends StatefulWidget {
   final String title;
   final OptionKind initialTab;
   final Future<SessionOptions> Function() load;
-  final Future<void> Function(SessionChoice) select;
+  final Future<bool> Function(SessionChoice) select;
   final Map<OptionKind, SessionChoice> draft;
 
   const SessionOptionsSheet({
@@ -199,15 +199,17 @@ class _SessionOptionsSheetState extends State<SessionOptionsSheet> {
       _error = null;
     });
     try {
-      await widget.select(item);
+      final appliedToOwner = await widget.select(item);
       if (!mounted) return;
       _selected[item.kind] = item;
       _notice = widget.draft.isNotEmpty
           ? '已选「${item.label}」，发送首条消息时应用'
+          : appliedToOwner
+          ? '已同步到电脑原对话「${item.label}」'
           : (item.kind == OptionKind.model
                 ? _data!.modelDeferred
                 : _data!.permissionDeferred)
-          ? '已选「${item.label}」，从手机下一条消息起生效'
+          ? '已暂存「${item.label}」，从手机下一条消息起生效'
           : '已切换为「${item.label}」';
     } catch (e) {
       _error = e.toString();
