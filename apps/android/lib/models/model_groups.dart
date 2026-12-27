@@ -9,24 +9,17 @@ const _labels = {
   'xhigh': '极高',
   'max': '最大',
   'ultra': '超高',
-  'persistent': '持续',
+  'ex': '极高',
 };
 
 String effortLabel(String id) {
-  final key = id.toLowerCase();
-  if (key == 'ex') return 'EX';
-  final name = _labels[key];
-  if (name == null) return id;
-  final english = key == 'xhigh'
-      ? 'XHigh'
-      : key[0].toUpperCase() + key.substring(1);
-  return '$name · $english';
+  return _labels[id.toLowerCase()] ?? id;
 }
 
 // Some providers encode effort in distinct opaque model IDs. Only fold known
 // label suffixes with siblings. Never rebuild an ID from the visible text.
 final _suffix = RegExp(
-  r'^(.+?)(?:\s*[(（\[]|\s+|\s*[-_:·]\s*)(minimal|low|medium|high|x[- ]?high|extra[- ]?high|ex|max|ultra|persistent|最低|低|中|高|极高|超高|最大)[)）\]]?$',
+  r'^(.+?)(?:\s*[(（\[]|\s+|\s*[-_:·]\s*)(minimal|low|medium|high|x[- ]?high|extra[- ]?high|ex|max|ultra|最低|低|中|高|极高|超高|最大)[)）\]]?$',
   caseSensitive: false,
 );
 
@@ -56,7 +49,33 @@ class ModelGroup {
       levels.entries.where((e) => e.value.matches(current)).firstOrNull?.key;
 
   bool contains(SessionChoice? current) =>
-      model.matches(current) || selectedLevel(current) != null;
+      (model.provider == current?.provider && model.value == current?.value) ||
+      selectedLevel(current) != null;
+
+  bool get supportsPersistent => model.supportsPersistent ||
+      (model.provider == 'codex' && model.supportedEfforts.contains('persistent'));
+
+  bool get hasSwitches => supportsPersistent || model.supportsFast;
+
+  SessionChoice configured(String? level, {required bool persistent, required bool fast}) {
+    final base = levels[level] ?? model;
+    if (!hasSwitches) return base;
+    return SessionChoice(
+      OptionKind.model,
+      base.value,
+      [
+        label,
+        if (level != null) effortLabel(level),
+        if (supportsPersistent && persistent) '持续',
+        if (model.supportsFast && fast) 'Fast',
+      ].join(' · '),
+      provider: base.provider,
+      effort: base.effort,
+      persistent: supportsPersistent ? persistent : null,
+      fast: model.supportsFast ? fast : null,
+      legacyPersistent: supportsPersistent && !model.supportsPersistent,
+    );
+  }
 
   static List<ModelGroup> group(List<SessionChoice> models) {
     final unique = <(String?, String), SessionChoice>{};
@@ -89,13 +108,14 @@ class ModelGroup {
       result.add(
         ModelGroup(model.label, model, {
           for (final level in model.supportedEfforts)
-            level: SessionChoice(
-              OptionKind.model,
-              model.value,
-              '${model.label} · ${effortLabel(level)}',
-              provider: model.provider,
-              effort: level,
-            ),
+            if (level != 'persistent')
+              level: SessionChoice(
+                OptionKind.model,
+                model.value,
+                '${model.label} · ${effortLabel(level)}',
+                provider: model.provider,
+                effort: level,
+              ),
         }),
       );
     }

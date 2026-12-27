@@ -10,6 +10,11 @@ class SessionChoice {
   final String? effort;
   final List<String> supportedEfforts;
   final String? defaultEffort;
+  final bool supportsPersistent;
+  final bool supportsFast;
+  final bool? persistent;
+  final bool? fast;
+  final bool legacyPersistent;
 
   const SessionChoice(
     this.kind,
@@ -21,6 +26,11 @@ class SessionChoice {
     this.effort,
     this.supportedEfforts = const [],
     this.defaultEffort,
+    this.supportsPersistent = false,
+    this.supportsFast = false,
+    this.persistent,
+    this.fast,
+    this.legacyPersistent = false,
   });
 
   bool matches(SessionChoice? other) =>
@@ -32,7 +42,16 @@ class SessionChoice {
 
   Map<String, dynamic> get request => kind == OptionKind.permission
       ? {'preset': value, 'confirmed': true}
-      : {'model': value, 'provider': provider, if (effort != null) 'effort': effort};
+      : {
+          'model': value,
+          'provider': provider,
+          if (legacyPersistent && persistent == true)
+            'effort': 'persistent'
+          else if (effort != null)
+            'effort': effort,
+          if (!legacyPersistent && persistent != null) 'persistent': persistent,
+          if (fast != null) 'fast': fast,
+        };
 
   bool matchesReceipt(Map<String, dynamic> data) {
     if (kind == OptionKind.permission) return data['preset'] == value;
@@ -40,7 +59,7 @@ class SessionChoice {
     return selected is Map &&
         selected['model'] == value &&
         selected['provider'] == provider &&
-        (effort == null || selected['effort'] == effort);
+        request.entries.every((entry) => selected[entry.key] == entry.value);
   }
 }
 
@@ -89,6 +108,8 @@ class SessionOptions {
               .where((s) => s.isNotEmpty)
               .toList(),
           defaultEffort: row['defaultEffort'] as String?,
+          supportsPersistent: row['supportsPersistent'] == true,
+          supportsFast: row['supportsFast'] == true,
         ),
       );
     }
@@ -116,7 +137,9 @@ class SessionOptions {
               id,
               id,
               provider: current['provider'] as String?,
-              effort: current['effort'] as String?,
+              effort: current['effort'] == 'persistent' ? null : current['effort'] as String?,
+              persistent: current['effort'] == 'persistent' || current['persistent'] == true,
+              fast: current['fast'] as bool?,
             )
           : null,
       permission: permissions

@@ -248,6 +248,7 @@ struct CodexAdapterState {
     loaded_threads: Mutex<HashSet<String>>,
     running_threads: RwLock<HashSet<String>>,
     selections: RwLock<HashMap<String, options::Selection>>,
+    applied_models: RwLock<HashMap<String, options::ModelChoice>>,
     workspace_overrides: RwLock<HashMap<String, String>>,
     followed_sessions: RwLock<HashSet<String>>,
     last_workspaces: RwLock<HashMap<String, BridgeWorkspace>>,
@@ -878,6 +879,7 @@ impl CodexAdapterState {
             Err(err) if err.contains("exited") || err.contains("closed") => {
                 *self.rpc.write().await = None;
                 self.loaded_threads.lock().await.clear();
+                self.applied_models.write().await.clear();
                 if method == "turn/start" {
                     return Err("Codex 未确认发送，请查看原对话，避免重复发送".into());
                 }
@@ -1471,6 +1473,9 @@ impl CodexAdapterState {
         self.rpc_call("turn/start", turn).await?;
         // Codex carries the overrides forward. Never reapply an old grant over later desktop changes.
         if let Some(accepted) = selection {
+            if let Some(model) = &accepted.model {
+                self.applied_models.write().await.insert(thread_id.into(), model.clone());
+            }
             let mut pending = self.selections.write().await;
             if pending.get_mut(thread_id).is_some_and(|next| next.consume(&accepted)) {
                 pending.remove(thread_id);
@@ -1710,6 +1715,7 @@ pub fn spawn_codex_adapter(bus: Arc<HubBus>) -> tokio::task::JoinHandle<()> {
             loaded_threads: Mutex::new(HashSet::new()),
             running_threads: RwLock::new(HashSet::new()),
             selections: RwLock::default(),
+            applied_models: RwLock::default(),
             workspace_overrides: RwLock::new(HashMap::new()),
             followed_sessions: RwLock::new(HashSet::new()),
             last_workspaces: RwLock::new(HashMap::new()),

@@ -11,6 +11,8 @@
 - **Session（会话 / 对话）**：Agent 的单条持续交互记录。界面称“对话”或“会话”，禁用“线程”或“窗口”。<a id="session"></a>
 - **原对话队列**：Codex 按对话保存的待处理输入，由持有写入权的客户端处理。入队回执仅确认接收。<a id="codex-queue"></a>
 - **思考强度（Reasoning Effort）**：当前模型可选的推理档位，取值由 Agent 的模型目录决定。<a id="reasoning-effort"></a>
+- **持续（Persistent）**：支持长时间任务的 Codex 模式。手机独立保留基础思考强度，关闭持续后恢复。<a id="persistent-mode"></a>
+- **Fast**：Codex 可选的加速服务，可能增加用量，独立于思考强度与持续。<a id="fast-mode"></a>
 - **权限预设（Permission Preset）**：限定单条对话文件访问、命令执行和审批策略的一组选项。工具审批只裁决单次请求。<a id="permission-preset"></a>
 - **连接方式**：一台主机上某个 Agent 启用的桌面端或 CLI（命令行）入口。<a id="connection-mode"></a>
 - **附件引用**：Hub 分配的临时下载标识，限原 Agent 和对话。<a id="attachment-reference"></a>

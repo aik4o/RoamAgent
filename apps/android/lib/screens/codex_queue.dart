@@ -7,7 +7,7 @@ Future<bool> confirmCodexQueue(BuildContext context) async {
         builder: (ctx) => AlertDialog(
           title: const Text('沿用原对话设置排队？'),
           content: const Text(
-            '另一个 Codex 客户端正在使用这条对话。本条消息将使用它的模型、思考强度和权限，可能与手机选择的不同。手机暂存的设置会保留。',
+            '另一个 Codex 客户端正在使用这条对话。本条消息将使用它的模型、思考强度、持续模式、Fast 和权限，可能与手机选择的不同。手机暂存的设置会保留。',
           ),
           actions: [
             TextButton(

@@ -75,33 +75,94 @@ class _SessionOptionsSheetState extends State<SessionOptionsSheet> {
 
   Future<void> _chooseModel(ModelGroup group) async {
     if (_busy) return;
-    if (group.levels.isEmpty) return _pick(group.model);
-    final level = group.selectedLevel(_selected[OptionKind.model]);
+    if (group.levels.isEmpty && !group.hasSwitches) return _pick(group.model);
+    final selected = _selected[OptionKind.model];
+    final sameModel = group.contains(selected);
+    var level = group.selectedLevel(selected);
+    if (group.hasSwitches) {
+      level ??= group.levels.containsKey(group.model.defaultEffort)
+          ? group.model.defaultEffort
+          : group.levels.keys.firstOrNull;
+    }
+    var persistent = sameModel && selected?.persistent == true;
+    var fast = sameModel && selected?.fast == true;
     final choice = await showModalBottomSheet<SessionChoice>(
       context: context,
       showDragHandle: true,
       isScrollControlled: true,
       useSafeArea: true,
-      builder: (ctx) => SafeArea(
-        child: ListView(
-          shrinkWrap: true,
-          children: [
-            ListTile(
-              title: const Text('思考强度'),
-              subtitle: Text(group.label),
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, update) => SafeArea(
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.fromLTRB(20, 0, 20, 16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Text(group.label, style: Theme.of(ctx).textTheme.titleLarge),
+                if (group.levels.isNotEmpty) ...[
+                  const SizedBox(height: 18),
+                  const Text('思考强度'),
+                  const SizedBox(height: 6),
+                  LayoutBuilder(builder: (context, constraints) {
+                    final columns = group.levels.length == 4 ? 2 : 3;
+                    final width = (constraints.maxWidth - 8 * (columns - 1)) / columns;
+                    return Wrap(
+                      spacing: 8,
+                      children: [
+                        for (final entry in group.levels.entries)
+                          ChoiceChip(
+                            padding: const EdgeInsets.symmetric(vertical: 9),
+                            labelPadding: EdgeInsets.zero,
+                            label: SizedBox(
+                              width: width - 2,
+                              child: Text(effortLabel(entry.key), textAlign: TextAlign.center),
+                            ),
+                            selected: entry.key == level,
+                            showCheckmark: false,
+                            onSelected: (_) {
+                              if (group.hasSwitches) {
+                                update(() => level = entry.key);
+                              } else {
+                                Navigator.pop(ctx, entry.value);
+                              }
+                            },
+                          ),
+                      ],
+                    );
+                  }),
+                ],
+                if (group.hasSwitches) ...[
+                  const Divider(height: 24),
+                  if (group.supportsPersistent)
+                    SwitchListTile(
+                      contentPadding: EdgeInsets.zero,
+                      title: const Text('持续'),
+                      subtitle: Text(persistent && level != null
+                          ? '持续运行，关闭后恢复「${effortLabel(level!)}」'
+                          : '持续处理长时间任务'),
+                      value: persistent,
+                      onChanged: (value) => update(() => persistent = value),
+                    ),
+                  if (group.model.supportsFast)
+                    SwitchListTile(
+                      contentPadding: EdgeInsets.zero,
+                      title: const Text('Fast'),
+                      subtitle: const Text('加快响应，可能消耗更多额度'),
+                      value: fast,
+                      onChanged: (value) => update(() => fast = value),
+                    ),
+                  const SizedBox(height: 14),
+                  FilledButton(
+                    onPressed: () => Navigator.pop(
+                      ctx,
+                      group.configured(level, persistent: persistent, fast: fast),
+                    ),
+                    child: const Text('应用'),
+                  ),
+                ],
+              ],
             ),
-            for (final entry in group.levels.entries)
-              ListTile(
-                title: Text(effortLabel(entry.key)),
-                selected: entry.key == level,
-                trailing: entry.key == level
-                    ? const Icon(Icons.check_circle_outline)
-                    : entry.key == group.model.defaultEffort
-                    ? const Text('默认')
-                    : null,
-                onTap: () => Navigator.pop(ctx, entry.value),
-              ),
-          ],
+          ),
         ),
       ),
     );
@@ -212,14 +273,20 @@ class _SessionOptionsSheetState extends State<SessionOptionsSheet> {
                     }),
             ),
             const SizedBox(height: 10),
-            if (active != null && active.levels.isNotEmpty)
+            if (active != null && (active.levels.isNotEmpty || active.hasSwitches))
               ListTile(
                 dense: true,
                 title: const Text('思考强度'),
                 trailing: Row(
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    Text(level == null ? '选择强度' : effortLabel(level)),
+                    Text([
+                      if (level != null) effortLabel(level),
+                      if (current?.persistent == true) '持续',
+                      if (current?.fast == true) 'Fast',
+                      if (level == null && current?.persistent != true && current?.fast != true)
+                        '选择强度',
+                    ].join(' · ')),
                     const Icon(Icons.expand_more),
                   ],
                 ),
@@ -261,9 +328,7 @@ class _SessionOptionsSheetState extends State<SessionOptionsSheet> {
                         final group = isModel ? _models[i] : null;
                         final option = group?.model ?? permissions[i];
                         final checked = group?.contains(current) ?? option.matches(current);
-                        final detail = group != null && group.levels.isNotEmpty
-                            ? '${group.levels.length} 档思考强度${option.recommended ? " · 服务推荐" : ""}'
-                            : option.description ?? (option.recommended ? '服务推荐' : null);
+                        final detail = option.description ?? (option.recommended ? '服务推荐' : null);
                         return ListTile(
                           selected: checked,
                           selectedTileColor: scheme.primaryContainer.withValues(
@@ -273,7 +338,7 @@ class _SessionOptionsSheetState extends State<SessionOptionsSheet> {
                           subtitle: detail == null ? null : Text(detail),
                           trailing: checked
                               ? const Icon(Icons.check_circle_outline)
-                              : group != null && group.levels.isNotEmpty
+                              : group != null && (group.levels.isNotEmpty || group.hasSwitches)
                               ? const Icon(Icons.chevron_right)
                               : null,
                           onTap: _busy

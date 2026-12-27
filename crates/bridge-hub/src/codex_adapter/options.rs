@@ -1,9 +1,16 @@
 use super::*;
 
+#[derive(Clone, Default, PartialEq)]
+pub(super) struct ModelChoice {
+    id: String,
+    effort: Option<String>,
+    persistent: bool,
+    fast: Option<bool>,
+}
+
 #[derive(Clone, Default)]
 pub(super) struct Selection {
-    model: Option<String>,
-    effort: Option<String>,
+    pub(super) model: Option<ModelChoice>,
     permission: Option<String>,
 }
 
@@ -16,8 +23,11 @@ fn catalog_model(model: &Value) -> Option<Value> {
         .as_array().into_iter().flatten()
         .filter_map(|v| v["reasoningEffort"].as_str())
         .filter(|s| !s.is_empty()).collect();
+    let fast = model["serviceTiers"].as_array().into_iter().flatten()
+        .any(|tier| tier["id"] == "priority");
     Some(json!({
         "provider":"codex", "model":id,
+        "supportsPersistent":efforts.contains(&"persistent"), "supportsFast":fast,
         "label":model["displayName"].as_str().unwrap_or(id),
         "recommended":model["isDefault"] == true,
         "efforts":efforts, "defaultEffort":model["defaultReasoningEffort"]
@@ -30,6 +40,50 @@ fn selected_effort(params: &Value, model: &Value) -> Result<Option<String>, Stri
         return Err("该模型不支持所选思考强度，请刷新".into());
     }
     Ok(value.as_str().map(String::from))
+}
+
+impl ModelChoice {
+    fn parse(params: &Value, row: &Value) -> Result<Self, String> {
+        let effort = selected_effort(params, row)?;
+        let switch = |key: &str, capability: &str| -> Result<Option<bool>, String> {
+            let Some(value) = params.get(key) else { return Ok(None) };
+            if row[capability] != true || !value.is_boolean() {
+                return Err(format!("该模型不支持所选 {key} 选项，请刷新"));
+            }
+            Ok(value.as_bool())
+        };
+        let persistent = switch("persistent", "supportsPersistent")?;
+        // Older phones sent persistent as the only effort.
+        let legacy = effort.as_deref() == Some("persistent");
+        if legacy && persistent == Some(false) {
+            return Err("持续模式与思考强度不一致".into());
+        }
+        Ok(Self {
+            id: row["model"].as_str().ok_or("缺少模型")?.into(),
+            effort: effort.filter(|_| !legacy),
+            persistent: persistent.unwrap_or(legacy),
+            fast: switch("fast", "supportsFast")?,
+        })
+    }
+
+    fn receipt(&self) -> Value {
+        let effort = self.effort.as_deref().or(self.persistent.then_some("persistent"));
+        json!({"provider":"codex", "model":self.id, "effort":effort,
+            "persistent":self.persistent, "fast":self.fast})
+    }
+
+    fn from_thread(id: String, settings: &Value, applied: Option<&Self>) -> Self {
+        let last = applied.filter(|m| m.id == id);
+        let raw = settings["reasoningEffort"].as_str();
+        let persistent = raw.map_or_else(|| last.is_some_and(|m| m.persistent), |s| s == "persistent");
+        let effort = raw.filter(|s| *s != "persistent").map(String::from)
+            .or_else(|| last.and_then(|m| m.effort.clone()));
+        // thread/read currently omits serviceTier. Keep the last accepted
+        // choice for display only, never reapply it on an unrelated turn.
+        let fast = settings.get("serviceTier").map(|s| s == "priority")
+            .or_else(|| last.and_then(|m| m.fast));
+        Self { id, effort, persistent, fast }
+    }
 }
 
 fn presets() -> Value {
@@ -66,9 +120,8 @@ fn read_permission(settings: &Value) -> Option<String> {
 impl Selection {
     // A second paired client can change either option while turn/start is in flight.
     pub(super) fn consume(&mut self, accepted: &Self) -> bool {
-        if self.model == accepted.model && self.effort == accepted.effort {
+        if self.model == accepted.model {
             self.model = None;
-            self.effort = None;
         }
         if self.permission == accepted.permission {
             self.permission = None;
@@ -78,9 +131,16 @@ impl Selection {
 
     pub(super) fn apply(&self, turn: &mut Value) -> Result<(), String> {
         if let Some(model) = &self.model {
-            turn["model"] = json!(model);
-            if let Some(effort) = &self.effort {
+            turn["model"] = json!(model.id);
+            // Codex has one effort slot. Persistent temporarily supersedes
+            // the remembered base effort, as in the desktop picker.
+            if model.persistent {
+                turn["effort"] = json!("persistent");
+            } else if let Some(effort) = &model.effort {
                 turn["effort"] = json!(effort);
+            }
+            if let Some(fast) = model.fast {
+                turn["serviceTier"] = if fast { json!("priority") } else { Value::Null };
             }
         }
         if let Some(preset) = &self.permission {
@@ -141,20 +201,18 @@ impl CodexAdapterState {
             } else {
                 Value::Null
             };
-            let effort = if pending.model.is_some() {
-                pending.effort
-            } else {
-                settings["reasoningEffort"].as_str().map(String::from)
-            };
-            let current = pending
-                .model
-                .or_else(|| settings["model"].as_str().map(String::from))
-                .or_else(|| session.and_then(|s| s.model));
+            let applied = self.applied_models.read().await.get(id).cloned();
+            let current = pending.model.or_else(|| {
+                let model = settings["model"].as_str().map(String::from)
+                    .or_else(|| applied.as_ref().map(|m| m.id.clone()))
+                    .or_else(|| session.and_then(|s| s.model))?;
+                Some(ModelChoice::from_thread(model, &settings, applied.as_ref()))
+            });
             return Ok(json!({
                 "models": models.as_ref().ok().cloned().unwrap_or_default(),
                 "modelError":models.err(), "permissions":presets(),
                 "permission":pending.permission.or_else(|| read_permission(&settings)),
-                "current":current.map(|model| json!({"provider":"codex","model":model,"effort":effort})),
+                "current":current.map(|model| model.receipt()),
                 "modelDeferred":true,"permissionDeferred":true
             }));
         }
@@ -189,17 +247,16 @@ impl CodexAdapterState {
             let row = self.models().await?.into_iter()
                 .find(|m| m["model"] == model && m["provider"] == params["provider"])
                 .ok_or("Codex 模型已不可用，请刷新")?;
-            let effort = selected_effort(&params, &row)?;
-            let mut selections = self.selections.write().await;
-            let choice = selections.entry(id.into()).or_default();
-            choice.model = Some(model.into());
-            choice.effort = effort;
-            Ok(json!({"selected":{"provider":"codex","model":model,"effort":choice.effort},"deferred":true}))
+            let choice = ModelChoice::parse(&params, &row)?;
+            let receipt = choice.receipt();
+            self.selections.write().await.entry(id.into()).or_default().model = Some(choice);
+            Ok(json!({"selected":receipt,"deferred":true}))
         }
     }
 
     pub(super) async fn forget_options(&self, id: &str) {
         self.selections.write().await.remove(id);
+        self.applied_models.write().await.remove(id);
     }
 }
 
@@ -210,8 +267,7 @@ mod tests {
     #[test]
     fn acknowledgement_keeps_a_newer_permission_and_drops_the_consumed_model() {
         let accepted = Selection {
-            model: Some("a".into()),
-            effort: None,
+            model: Some(ModelChoice { id:"a".into(), ..Default::default() }),
             permission: Some("danger-full-access".into()),
         };
         let mut pending = accepted.clone();
@@ -235,21 +291,55 @@ mod tests {
         assert!(selected_effort(&json!({"effort":4}), &row).is_err());
         assert_eq!(selected_effort(&json!({}), &row).unwrap(), None);
         let accepted = Selection {
-            model: Some("astra".into()),
-            effort: selected_effort(&json!({"effort":"xhigh"}), &row).unwrap(),
+            model: Some(ModelChoice::parse(&json!({"effort":"xhigh"}), &row).unwrap()),
             ..Default::default()
         };
         let mut turn = json!({});
         accepted.apply(&mut turn).unwrap();
         assert_eq!(turn, json!({"model":"astra","effort":"xhigh"}));
         let mut pending = accepted.clone();
-        pending.effort = Some("medium".into());
+        pending.model.as_mut().unwrap().effort = Some("medium".into());
         assert!(!pending.consume(&accepted));
-        assert_eq!(pending.model, accepted.model);
-        assert_eq!(pending.effort.as_deref(), Some("medium"));
+        assert_eq!(pending.model.as_ref().unwrap().effort.as_deref(), Some("medium"));
         let latest = pending.clone();
         assert!(pending.consume(&latest));
-        assert!(pending.effort.is_none());
+        assert!(pending.model.is_none());
+    }
+
+    #[test]
+    fn persistent_remembers_high_while_fast_is_independent() {
+        let row = catalog_model(&json!({
+            "model":"astra","serviceTiers":[{"id":"priority","name":"Fast"}],
+            "supportedReasoningEfforts":[{"reasoningEffort":"high"},{"reasoningEffort":"persistent"}]
+        })).unwrap();
+        let on = ModelChoice::parse(&json!({"effort":"high","persistent":true,"fast":true}), &row).unwrap();
+        let receipt = on.receipt();
+        assert_eq!(receipt["effort"], "high");
+        assert_eq!(receipt["persistent"], true);
+        assert_eq!(receipt["fast"], true);
+        let accepted = Selection { model:Some(on.clone()), ..Default::default() };
+        let mut turn = json!({});
+        accepted.apply(&mut turn).unwrap();
+        assert_eq!(turn, json!({"model":"astra","effort":"persistent","serviceTier":"priority"}));
+        let mut restored = ModelChoice::from_thread("astra".into(), &json!({"reasoningEffort":"persistent"}), Some(&on));
+        assert_eq!(restored.receipt(), receipt);
+        restored.persistent = false;
+        restored.fast = Some(false);
+        let mut newer = Selection { model:Some(restored), ..Default::default() };
+        assert!(!newer.consume(&accepted));
+        newer.apply(&mut turn).unwrap();
+        assert_eq!(turn, json!({"model":"astra","effort":"high","serviceTier":null}));
+        let other = ModelChoice::from_thread("other".into(), &json!({}), Some(&on));
+        assert!(!other.persistent && other.fast.is_none() && other.effort.is_none());
+        let legacy = ModelChoice::parse(&json!({"effort":"persistent"}), &row).unwrap();
+        assert!(legacy.persistent && legacy.fast.is_none());
+        assert_eq!(legacy.receipt()["effort"], "persistent");
+        let basic = catalog_model(&json!({"model":"basic"})).unwrap();
+        for bad in [json!({"fast":true}),json!({"persistent":true})] {
+            assert!(ModelChoice::parse(&bad, &basic).is_err());
+        }
+        assert!(ModelChoice::parse(&json!({"fast":"true"}), &row).is_err());
+        assert!(ModelChoice::parse(&json!({"persistent":1}), &row).is_err());
     }
 
     #[test]
@@ -265,8 +355,7 @@ mod tests {
         ] {
             let s = Selection {
                 permission: Some(id.into()),
-                model: Some("terra".into()),
-                effort: None,
+                model: Some(ModelChoice { id:"terra".into(), ..Default::default() }),
             };
             s.apply(&mut turn).unwrap();
             assert_eq!(turn["model"], "terra");
