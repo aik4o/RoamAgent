@@ -10,6 +10,7 @@
 - **Workspace（项目）**：绑定到某个 Agent 的电脑本地目录工作区，作为会话分组与上下文边界。UI 与中文文档统一称“项目”，代码中对应 `Workspace`。<a id="workspace"></a>
 - **Session（会话 / 对话）**：Agent 的单条持续交互记录。界面称“对话”或“会话”，禁用“线程”或“窗口”。<a id="session"></a>
 - **侧边聊天（Side chat）**：Codex 中附属于某条主对话、继承创建时的上下文并独立续聊的对话。普通分支和子代理不属于侧边聊天。<a id="side-chat"></a>
+- **Codex 联动启动**：Windows 上让 Codex 桌面和 Hub 共用同一个 Codex 服务的可选启动方式。<a id="codex-linked-launch"></a>
 - **原对话队列**：Codex 按对话保存的待处理输入，由持有写入权的客户端处理。入队回执仅确认接收。<a id="codex-queue"></a>
 - **思考强度（Reasoning Effort）**：当前模型可选的推理档位，取值由 Agent 的模型目录决定。<a id="reasoning-effort"></a>
 - **持续（Persistent）**：支持长时间任务的 Codex 模式。手机独立保留基础思考强度，关闭持续后恢复。<a id="persistent-mode"></a>

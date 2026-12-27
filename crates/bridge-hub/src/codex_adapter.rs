@@ -17,6 +17,7 @@ use tokio::sync::{mpsc, oneshot, Mutex, RwLock};
 
 use crate::adapter_bus::HubBus;
 
+pub mod link;
 mod options;
 mod queue;
 mod side_chats;
@@ -63,6 +64,7 @@ async fn desktop_server() -> Option<PathBuf> {
 
 struct CodexRpcClient {
     persistent_side_chats: bool,
+    linked_socket: Option<PathBuf>,
     stdin: Mutex<ChildStdin>,
     pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>,
     next_id: AtomicU64,
@@ -164,6 +166,7 @@ impl CodexRpcClient {
 
         let mut client = Self {
             persistent_side_chats: false,
+            linked_socket: None,
             stdin: Mutex::new(stdin),
             pending,
             next_id: AtomicU64::new(1),
@@ -883,10 +886,12 @@ impl CodexAdapterState {
         match client.call(method, params.clone()).await {
             Ok(v) => Ok(v),
             Err(err) if err.contains("exited") || err.contains("closed") => {
-                *self.rpc.write().await = None;
-                self.loaded_threads.lock().await.clear();
-                self.applied_models.write().await.clear();
-                self.applied_permissions.write().await.clear();
+                let mut current = self.rpc.write().await;
+                if current.as_ref().is_some_and(|c| Arc::ptr_eq(c, &client)) {
+                    *current = None;
+                    self.clear_runtime_state().await;
+                }
+                drop(current);
                 if method == "turn/start" {
                     return Err("Codex 未确认发送，请查看原对话，避免重复发送".into());
                 }
@@ -966,7 +971,54 @@ impl CodexAdapterState {
         Ok(self.list_workspaces_with_sessions(&sessions))
     }
 
+    async fn clear_runtime_state(&self) {
+        self.loaded_threads.lock().await.clear();
+        self.running_threads.write().await.clear();
+        self.applied_models.write().await.clear();
+        self.applied_permissions.write().await.clear();
+    }
+
+    #[cfg(windows)]
+    async fn follow_desktop_link(&self) {
+        if env::var_os("CODEX_BIN").is_some() || self.bus.connections.mode(AGENT_ID) == "cli" {
+            return;
+        }
+        let active = link::active_socket();
+        {
+            let mut current = self.rpc.write().await;
+            let previous = current.as_ref().and_then(|c| c.linked_socket.as_ref());
+            if previous == active.as_ref() {
+                return;
+            }
+            if previous.is_some() {
+                // The desktop owner has exited. Do not leave a dead proxy in front of the normal CLI.
+                *current = None;
+                self.clear_runtime_state().await;
+            }
+        }
+        let Some(socket) = active else { return };
+        if !self.running_threads.read().await.is_empty() { return; }
+        let Some(exe) = desktop_server().await else { return };
+        let Ok(hub) = env::current_exe() else { return };
+        let mut cmd = Command::new(hub.with_file_name("roam-codex-link.exe"));
+        cmd.arg("--roam-client").arg(exe);
+        let Ok(mut shared) = CodexRpcClient::start(cmd, self.notif_tx.clone()).await else { return };
+        let mut current = self.rpc.write().await;
+        if current.as_ref().is_some_and(|c| Arc::strong_count(c) > 1)
+            || !self.running_threads.read().await.is_empty()
+            || link::active_socket().as_ref() != Some(&socket)
+        {
+            return;
+        }
+        let Some(client) = Arc::get_mut(&mut shared) else { return };
+        client.linked_socket = Some(socket);
+        self.clear_runtime_state().await;
+        *current = Some(shared);
+    }
+
     async fn poll_once(&self) {
+        #[cfg(windows)]
+        self.follow_desktop_link().await;
         let Ok(fresh_sessions) = self.list_sessions_internal().await else {
             return;
         };
