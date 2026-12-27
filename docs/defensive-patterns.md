@@ -41,6 +41,6 @@
     - **要求**：遵守[接口边界](../AGENTS.md)。[Antigravity 本机 RPC](../.agents/notes/implemented/architecture/2026-12-26-antigravity-local-connect.md) 必须限定回环地址，禁用代理和重定向。发送结果不明时禁止自动重试或另建对话。
     - **自动发现**：按[进程与版本校验规则](../.agents/notes/implemented/architecture/2026-12-26-antigravity-discovery.md)匹配同一实例的端口和令牌。校验失败时不得沿用旧令牌。
     - **验证后台环境**：通过 Windows 静默启动入口和测试终端分别验证 OpenCode，持续观察至少一分钟，检查后续列表刷新及手机状态。勿对写入操作做盲重试。见[复盘 0008](postmortem/0008-opencode-background-sync.md)。
-    - **只读与隔离**：读取 Codex 选项用 `thread/read`，不要在查询时申请写入权。验证第三方 CLI 时先用隔离配置和过期的模拟记录检查启动副作用。Claude Code 子进程须覆盖本次启动的历史保留期。见复盘 [0006](postmortem/0006-session-options-writer.md) 和 [0007](postmortem/0007-cli-retention.md)。
+    - **只读与隔离**：读取 Codex 选项用 `thread/read`，不要在查询时申请写入权。仅在恢复同一 ID 明确返回写入冲突时[入队](postmortem/0009-codex-active-writer.md)。提交结果不明时禁止自动重发。验证第三方 CLI 时先用隔离配置和过期的模拟记录检查启动副作用。Claude Code 子进程须覆盖本次启动的历史保留期。见复盘 [0006](postmortem/0006-session-options-writer.md) 和 [0007](postmortem/0007-cli-retention.md)。
 11. **严禁顺手格式化无关代码**
     - **要求**：遵守用户全局铁律，提交的 Diff 只包含完成当前任务所需的最小行集合，禁止执行全局 `dart format` / `cargo fmt` 改动无关代码。

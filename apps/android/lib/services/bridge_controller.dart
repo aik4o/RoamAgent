@@ -901,7 +901,12 @@ class BridgeController extends ChangeNotifier {
     final sid = _subscribedSessionId;
     if (agentId == null || sid == null || _hostConfig == null) return;
     try {
+      final gen = _connectGen;
       final page = await client.fetchMessagesPage(agentId, sid, limit: _lastOpenedLimit);
+      if (_manualDisconnect || gen != _connectGen ||
+          agentId != _subscribedAgentId || sid != _subscribedSessionId) {
+        return;
+      }
       final existing = _messagesBySession[sid];
       if (existing == null || existing.isEmpty) {
         _messagesBySession[sid] = page.messages;
@@ -1082,6 +1087,7 @@ class BridgeController extends ChangeNotifier {
       });
       _subscribedAgentId = null;
       _subscribedSessionId = null;
+      _queueWatch++;
     }
   }
 
@@ -1121,9 +1127,62 @@ class BridgeController extends ChangeNotifier {
     _appendCommittedMessage(session.id, detail);
   }
 
-  Future<BridgeSessionSummary?> sendMessage(BridgeSessionSummary session, String text,
-      {List<PickedChatFile> files = const []}) async {
-    final continued = await client.sendMessage(session.agentId, session.id, text, files: files);
+  // The owning desktop sends no streaming events to our app-server. Its
+  // thread/list timestamp can also stay unchanged after a queued turn.
+  int _queueWatch = 0;
+
+  Future<void> _followQueuedTurn(String sid, String text, int gen, int watch) async {
+    bool active() => !_manualDisconnect && _connectGen == gen && watch == _queueWatch &&
+        _subscribedSessionId == sid && _subscribedAgentId == 'codex';
+    final before = _messagesBySession[sid]?.lastOrNull;
+    for (var i = 0; i < 42 && active(); i++) {
+      await Future<void>.delayed(Duration(seconds: i < 6 ? 3 : 10));
+      if (!active()) return;
+      await _refreshActiveSessionMessages();
+      if (!active()) return;
+      final messages = _messagesBySession[sid] ?? const <BridgeMessage>[];
+      final latest = messages.lastOrNull;
+      final user = messages.reversed.where((m) => m.role == 'user').firstOrNull;
+      // An earlier turn can finish while our message is still in the queue.
+      if (user != null && user.blocks.any((b) => b.text.startsWith(text.trim())) &&
+          latest != null && latest.role == 'assistant' &&
+          latest.blocks.any((b) => b.type == 'text') &&
+          (latest.time != before?.time || latest.seq != before?.seq)) {
+        return;
+      }
+    }
+  }
+
+  Future<BridgeSessionSummary?> sendMessage(BridgeSessionSummary session, String text, {
+    List<PickedChatFile> files = const [],
+    Future<bool> Function()? confirmDesktopSettings,
+    VoidCallback? onQueued,
+  }) async {
+    final gen = _connectGen;
+    final host = _hostConfig?.id;
+    bool active() => !_manualDisconnect && gen == _connectGen && host == _hostConfig?.id &&
+        _subscribedAgentId == session.agentId && _subscribedSessionId == session.id;
+    Future<BridgeSessionSummary?> send(bool confirmed) => client.sendMessage(
+      session.agentId, session.id, text, files: files,
+      confirmDesktopSettings: confirmed,
+      onQueued: () {
+        if (!active()) return;
+        unawaited(_followQueuedTurn(session.id, text, gen, ++_queueWatch));
+        onQueued?.call();
+      },
+    );
+    BridgeSessionSummary? continued;
+    try {
+      continued = await send(false);
+    } on BridgeApiException catch (e) {
+      if (e.statusCode != 412 || session.agentId != 'codex' ||
+          !client.hasE2ee || confirmDesktopSettings == null || !active()) {
+        rethrow;
+      }
+      if (!await confirmDesktopSettings()) throw StateError('已取消排队，草稿已保留');
+      if (!active()) throw StateError('主机或对话已切换，未发送');
+      continued = await send(true);
+    }
     if (continued != null) {
       _upsertSession(continued);
     }

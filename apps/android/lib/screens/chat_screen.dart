@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import '../models/bridge_models.dart';
 import '../services/bridge_controller.dart';
+import 'codex_queue.dart';
 
 class ChatScreen extends StatefulWidget {
   final BridgeController controller;
@@ -65,7 +66,11 @@ class _ChatScreenState extends State<ChatScreen> {
     _input.clear();
     setState(() => _sending = true);
     try {
-      await widget.controller.sendMessage(widget.session, text);
+      await widget.controller.sendMessage(
+        widget.session, text,
+        confirmDesktopSettings: () async => mounted && await confirmCodexQueue(context),
+        onQueued: () { if (mounted) showCodexQueued(context); },
+      );
       WidgetsBinding.instance.addPostFrameCallback((_) => _jumpToBottom());
     } catch (e) {
       _input.text = text;

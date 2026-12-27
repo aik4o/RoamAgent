@@ -221,6 +221,8 @@ impl HubBus {
 
         match tokio::time::timeout(timeout, resp_rx).await {
             Ok(Ok(Ok(val))) => Ok(val),
+            Ok(Ok(Err(msg))) if agent_id == "codex" && msg == "CODEX_QUEUE_CONFIRM_SETTINGS" =>
+                Err((412, "原 Codex 对话正在使用中，排队发送需确认沿用原客户端的模型、思考强度和权限。".into())),
             Ok(Ok(Err(msg))) if agent_id == "codex" && msg.contains("already has an active writer") =>
                 Err((409, "该对话正在由另一个 Codex 客户端使用，请先在原客户端释放此对话再发送。".into())),
             Ok(Ok(Err(msg))) => Err((500, msg)),

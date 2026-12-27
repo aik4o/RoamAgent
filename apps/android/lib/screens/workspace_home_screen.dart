@@ -8,6 +8,7 @@ import '../models/session_options.dart';
 import '../models/chat_file.dart';
 import 'chat_files.dart';
 import 'conversation_controls.dart';
+import 'codex_queue.dart';
 import 'slash_commands.dart';
 import '../services/app_settings.dart';
 import '../services/bridge_controller.dart';
@@ -783,7 +784,11 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
         if (widget.controller.hostConfig?.id != hostId || _activeSessionId != session.id) {
           throw StateError('目标对话已变化，未发送');
         }
-        final continued = await widget.controller.sendMessage(session, text, files: files);
+        final continued = await widget.controller.sendMessage(
+          session, text, files: files,
+          confirmDesktopSettings: () async => mounted && await confirmCodexQueue(context),
+          onQueued: () { if (mounted) showCodexQueued(context); },
+        );
         if (identical(_fileDrafts[restoreKey], files)) _fileDrafts.remove(restoreKey);
         if (continued != null && mounted) {
           setState(() {

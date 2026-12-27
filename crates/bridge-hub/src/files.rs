@@ -411,7 +411,11 @@ fn stage(dir: PathBuf, body: Value) -> Result<Value, Failure> {
         text.push_str(&markdown(&path).ok_or_else(invalid)?);
         items.push(json!({"name":name,"path":path,"data":data,"mediaType":media(&bytes)}));
     }
-    Ok(json!({"text":text,"files":items}))
+    let mut args = json!({"text":text,"files":items});
+    if body["confirmDesktopSettings"] == true {
+        args["confirmDesktopSettings"] = Value::Bool(true);
+    }
+    Ok(args)
 }
 
 pub async fn send(bus: &HubBus, agent: &str, sid: &str, body: Value) -> Result<Value, Failure> {

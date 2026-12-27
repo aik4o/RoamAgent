@@ -658,25 +658,41 @@ class BridgeClient {
     String text, {
     String mode = 'queue',
     List<PickedChatFile> files = const [],
+    bool confirmDesktopSettings = false,
+    void Function()? onQueued,
   }) async {
+    if (confirmDesktopSettings && (!hasE2ee || agentId != 'codex')) {
+      throw const BridgeApiException(403, '原对话排队确认需要 Codex 和加密连接');
+    }
+    final generation = _generation;
+    if (files.isNotEmpty) await requireAttachments(agentId);
+    if (!identical(generation, _generation)) throw StateError('主机已切换，未发送');
+    final route = files.isEmpty ? 'messages' : 'attachments';
+    final res = await _requestJson(
+      'POST',
+      '/api/v1/agents/${Uri.encodeComponent(agentId)}/sessions/${Uri.encodeComponent(sessionId)}/$route',
+      body: {
+        'text': text,
+        if (files.isEmpty) 'mode': mode,
+        if (files.isNotEmpty) 'files': files.map((file) => file.encode()).toList(),
+        if (confirmDesktopSettings) 'confirmDesktopSettings': true,
+      },
+      timeout: Duration(seconds: files.isEmpty ? 25 : 90),
+    );
+    if (agentId == 'codex' && res['queued'] == true) {
+      final queueId = res['queueId'];
+      if (res['accepted'] != true || queueId is! String || queueId.isEmpty) {
+        throw const BridgeApiException(502, '未确认排队结果，请先查看原对话，避免重复发送');
+      }
+      onQueued?.call();
+      return null;
+    }
     if (files.isNotEmpty) {
-      await requireAttachments(agentId);
-      final receipt = await _requestJson(
-        'POST',
-        '/api/v1/agents/${Uri.encodeComponent(agentId)}/sessions/${Uri.encodeComponent(sessionId)}/attachments',
-        body: {'text': text, 'files': files.map((file) => file.encode()).toList()},
-        timeout: const Duration(seconds: 90),
-      );
-      if (receipt['ok'] != true && receipt['accepted'] != true) {
+      if (res['ok'] != true && res['accepted'] != true) {
         throw const BridgeApiException(502, '附件发送结果不明，请先查看原对话');
       }
       return null;
     }
-    final res = await _requestJson(
-      'POST',
-      '/api/v1/agents/${Uri.encodeComponent(agentId)}/sessions/${Uri.encodeComponent(sessionId)}/messages',
-      body: {'text': text, 'mode': mode},
-    );
     final cont = res['session'];
     if (cont is Map<String, dynamic>) {
       return BridgeSessionSummary.fromJson(cont);

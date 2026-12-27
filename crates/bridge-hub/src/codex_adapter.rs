@@ -18,6 +18,7 @@ use tokio::sync::{mpsc, oneshot, Mutex, RwLock};
 use crate::adapter_bus::HubBus;
 
 mod options;
+mod queue;
 
 const AGENT_ID: &str = "codex";
 const PREVIEW_MAX_CHARS: usize = 600;
@@ -171,6 +172,7 @@ impl CodexRpcClient {
             .call(
                 "initialize",
                 json!({
+                    "capabilities": {"experimentalApi":true},
                     "clientInfo": {
                         "name": "agent-bridge",
                         "version": "0.1.0"
@@ -876,6 +878,9 @@ impl CodexAdapterState {
             Err(err) if err.contains("exited") || err.contains("closed") => {
                 *self.rpc.write().await = None;
                 self.loaded_threads.lock().await.clear();
+                if method == "turn/start" {
+                    return Err("Codex 未确认发送，请查看原对话，避免重复发送".into());
+                }
                 let client2 = self.ensure_rpc().await?;
                 client2.call(method, params).await
             }
@@ -1236,7 +1241,7 @@ impl CodexAdapterState {
                 }
 
                 if let Some(prompt) = initial_prompt {
-                    let _ = self.send_message_internal(&tid, &prompt, &[]).await;
+                    let _ = self.send_message_internal(&tid, &prompt, &[], false).await;
                 }
 
                 let overrides = self.workspace_overrides.read().await.clone();
@@ -1376,8 +1381,9 @@ impl CodexAdapterState {
                     .and_then(|v| v.as_str())
                     .ok_or_else(|| "Missing text".to_string())?;
                 let files = if method == "sendAttachments" { params["files"].as_array().map(Vec::as_slice) } else { None };
-                self.send_message_internal(sid, text, files.unwrap_or_default()).await?;
-                Ok(json!({ "accepted": true }))
+                self.send_message_internal(
+                    sid, text, files.unwrap_or_default(), params["confirmDesktopSettings"] == true,
+                ).await
             }
             "cancelSession" => {
                 let sid = params
@@ -1398,16 +1404,30 @@ impl CodexAdapterState {
         }
     }
 
-    async fn send_message_internal(&self, thread_id: &str, text: &str, files: &[Value]) -> Result<(), String> {
+    async fn send_message_internal(
+        &self, thread_id: &str, text: &str, files: &[Value], confirm_desktop_settings: bool,
+    ) -> Result<Value, String> {
+        let mut input = vec![json!({"type":"text","text":text})];
+        for f in files.iter().filter(|f| f["mediaType"].is_string()) {
+            input.push(json!({"type":"localImage","path":f["path"]}));
+        }
         let already_loaded = self.loaded_threads.lock().await.contains(thread_id);
         if !already_loaded {
-            let _ = self
-                .rpc_call("thread/resume", json!({ "threadId": thread_id }))
-                .await?;
+            match self.rpc_call("thread/resume", json!({ "threadId": thread_id })).await {
+                Err(e) if queue::writer_conflict(thread_id, &e) => {
+                    return self.queue_for_writer(thread_id, input, confirm_desktop_settings).await;
+                }
+                Err(e) => return Err(e),
+                Ok(_) => {}
+            }
             self.loaded_threads
                 .lock()
                 .await
                 .insert(thread_id.to_string());
+        }
+
+        if confirm_desktop_settings {
+            return Err("原客户端已释放对话，未发送。请核对手机选择的模型和权限后重新发送".into());
         }
 
         // Emit immediate user message to subscribed mobile clients
@@ -1443,10 +1463,6 @@ impl CodexAdapterState {
             )
             .await;
 
-        let mut input = vec![json!({"type":"text","text":text})];
-        for f in files.iter().filter(|f| f["mediaType"].is_string()) {
-            input.push(json!({"type":"localImage","path":f["path"]}));
-        }
         let mut turn = json!({"threadId": thread_id, "input": input});
         let selection = self.selections.read().await.get(thread_id).cloned();
         if let Some(s) = &selection {
@@ -1460,7 +1476,7 @@ impl CodexAdapterState {
                 pending.remove(thread_id);
             }
         }
-        Ok(())
+        Ok(json!({"accepted":true}))
     }
 
     async fn handle_notification(&self, method: &str, params: Value) {
