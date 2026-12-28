@@ -35,4 +35,4 @@ Status: implemented
 
 ## Verification
 
-入口迁移后，Flutter 3.38.5 静态检查和 20 项相关测试通过。[交互测试](../../../../apps/android/test/drawer_agent_test.dart)核对详情按需加载、权限直达和跨 Agent 草稿隔离，[详情测试](../../../../apps/android/test/conversation_controls_test.dart)覆盖窄屏长标题和设置禁用状态。使用模拟主机，未在真机联调。
+入口迁移后，Flutter 3.38.5 静态检查和 20 项相关测试通过。[交互测试](../../../../apps/android/test/drawer_agent_test.dart)核对详情按需加载、权限直达和跨 Agent 草稿隔离，[详情测试](../../../../apps/android/test/conversation_controls_test.dart)覆盖窄屏长标题和设置禁用状态。[v0.1.118 真机验证](../bug-fix/2026-12-28-mobile-reconnect.md)中，点 Codex 新对话标题后，“模型与思考强度”和“对话权限”均能打开设置面板。未应用选项或发送消息。

@@ -29,7 +29,7 @@ Status: implemented
 
 ## Verification
 
-分栏图标调整后，[窄屏测试](../../../../apps/android/test/drawer_agent_test.dart)通过，覆盖顶栏移除新建按钮、左侧栏新建对话和不支持侧聊时隐藏右侧入口。360 逻辑像素宽的 Flutter 预览中，浅色和深色主题下均能看清右侧实心栏，进入侧聊后图标高亮。此次未在真机复测。
+分栏图标调整后，[窄屏测试](../../../../apps/android/test/drawer_agent_test.dart)通过，覆盖顶栏移除新建按钮、左侧栏新建对话和不支持侧聊时隐藏右侧入口。360 逻辑像素宽的 Flutter 预览中，浅色和深色主题下均能看清右侧实心栏，进入侧聊后图标高亮。[v0.1.118 真机验证](../bug-fix/2026-12-28-mobile-reconnect.md)中，Codex 新对话页右上角仅显示右侧填实的分栏图标，点按可打开和关闭侧聊面板。未新建侧聊或在真机切换反重力主对话。
 
 [手机测试](../../../../apps/android/test/drawer_agent_test.dart)覆盖左栏收起、顶部入口、左滑聊天页、切换主对话与侧聊、独立草稿、旧 Hub 及二级页返回。[适配器测试](../../../../crates/bridge-hub/src/antigravity_adapter.rs)覆盖未加载的历史、无效关联、重复 ID、归档、禁止嵌套、创建回读与消息目标。
 
