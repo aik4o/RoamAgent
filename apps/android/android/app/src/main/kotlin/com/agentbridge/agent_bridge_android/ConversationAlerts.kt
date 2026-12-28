@@ -6,6 +6,7 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.os.Build
@@ -15,6 +16,10 @@ import java.security.MessageDigest
 private const val ALERTS = "conversation_events"
 private const val CONNECTION = "desktop_connection"
 private const val TARGET = "conversation_target"
+
+private fun launcher(context: Context) =
+    Intent.makeMainActivity(ComponentName(context, MainActivity::class.java)).addFlags(
+        Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
 
 object ConversationAlerts {
     @Suppress("DEPRECATION")
@@ -38,7 +43,10 @@ object ConversationAlerts {
         }
         val key = MessageDigest.getInstance("SHA-256").digest(target.toByteArray())
             .joinToString("") { "%02x".format(it) }
+        // Reusing a task rooted at the previous tap can merely bring it to the
+        // front without delivering the next target. Keep this entry transient.
         val open = Intent(context, ConversationEntry::class.java)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_MULTIPLE_TASK)
             .setAction("conversation.$key").putExtra(TARGET, target)
         val tap = PendingIntent.getActivity(context, 0, open,
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
@@ -85,8 +93,7 @@ class ConversationEntry : Activity() {
         super.onCreate(state)
         if (state == null) {
             pending = intent.getStringExtra(TARGET)
-            startActivity(Intent(this, MainActivity::class.java)
-                .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP))
+            startActivity(launcher(this))
         }
         finish()
     }
@@ -100,9 +107,7 @@ class ConnectionService : Service() {
             getSystemService(NotificationManager::class.java).createNotificationChannel(
                 NotificationChannel(CONNECTION, "后台持续连接", NotificationManager.IMPORTANCE_LOW))
         }
-        val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java)
-            .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP),
-            PendingIntent.FLAG_IMMUTABLE)
+        val open = PendingIntent.getActivity(this, 0, launcher(this), PendingIntent.FLAG_IMMUTABLE)
         val notification = ConversationAlerts.builder(this, CONNECTION)
             .setSmallIcon(R.drawable.ic_conversation)
             .setContentTitle("后台持续连接已开启")

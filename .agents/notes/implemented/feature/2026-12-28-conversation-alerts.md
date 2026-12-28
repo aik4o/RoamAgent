@@ -24,4 +24,6 @@ Status: implemented
 
 ## Verification
 
-`cargo test --locked --workspace` 通过 51 项，`flutter analyze --no-pub` 通过，`flutter test --no-pub --reporter expanded` 通过 75 项。覆盖历史及半行过滤、事件内容最小化、中断优先、重复事件、跨主机和同编号 Agent 路由、失效目标及切换草稿。原生通知和前台服务通过本地 Kotlin 编译。系统弹窗、冷启动和后台行为仍需实机验证。
+`cargo test --locked --workspace` 通过 51 项，`flutter analyze --no-pub` 通过，`flutter test --no-pub --reporter expanded` 通过 75 项。覆盖历史及半行过滤、事件内容最小化、中断优先、重复事件、跨主机和同编号 Agent 路由、失效目标及切换草稿。原生通知和前台服务通过本地 Kotlin 编译。
+
+Android 10 模拟器用 v0.1.120 正式包及独立 Hub 加密配对。完成、中断、进程回收后点击提问通知都打开对应对话和消息。连续操作时审批通知曾只回到设置页，见[复盘 0013](../../../../docs/postmortem/0013-notification-task.md)。因此私有入口使用独立临时任务，按启动器路径复用主页面。修正后用相同原生代码在模拟器上验证三次连续点击，回收进程后再连续点击两次，目标正确且只有一个主页面。未覆盖 Android 13 以上的权限弹窗和厂商后台策略。
