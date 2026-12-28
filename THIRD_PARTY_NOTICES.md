@@ -30,5 +30,6 @@ This project incorporates or integrates with the following open-source projects 
 
 ## Core Runtime & UI Frameworks
 - **Rust / Tokio / Axum / Rusqlite** (MIT / Apache-2.0): Local multi-agent Rust Hub, WebSocket gateway, and SQLite reader.
+- **miniz_oxide / adler2** (MIT / Apache-2.0) provide zlib compression for the initial encrypted session list.
 - **Flutter / mobile_scanner / flutter_markdown_plus / web_socket_channel** (BSD-3-Clause / MIT): Cross-platform mobile client, QR scanning, and Markdown rendering.
 - **OpenAI Codex CLI (`codex app-server`)**: Official local JSON-RPC protocol for Codex Desktop thread/project synchronization.

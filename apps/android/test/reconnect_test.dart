@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:agent_bridge_android/models/bridge_models.dart';
@@ -56,9 +57,23 @@ class _Handshake implements E2eeWsClientState {
   Future<bool> completeServerHandshake(String rawFrame) async => rawFrame == 'verified';
 
   @override
-  Future<String?> openIncoming(String rawFrame) async => rawFrame == 'encrypted-list'
-      ? '{"type":"snapshot","snapshot":{"sessions":[{"id":"one","agentId":"codex"}]}}'
-      : null;
+  Future<String?> openIncoming(String rawFrame) async {
+    if (rawFrame == 'encrypted-list') {
+      return '{"type":"snapshot","snapshot":{"sessions":[{"id":"one","agentId":"codex"}]}}';
+    }
+    if (rawFrame == 'encrypted-zlib') {
+      return jsonEncode({
+        'type': 'snapshot',
+        'snapshotZlib': base64Encode(zlib.encode(utf8.encode(jsonEncode({
+          'features': ['attachments'],
+          'sessions': [
+            for (var i = 0; i < 315; i++) {'id': '$i', 'agentId': 'codex', 'title': '对话 $i'},
+          ],
+        })))),
+      });
+    }
+    return null;
+  }
 
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
@@ -95,6 +110,57 @@ class _Client extends BridgeClient {
 
 void main() {
   setUp(() => SharedPreferences.setMockInitialValues({}));
+
+  testWidgets('verified compressed snapshot populates the entire live list', (tester) async {
+    final api = _Client();
+    final c = BridgeController(client: api);
+    final pending = c.connectToSavedHost(_host.copyWith(relaySecret: 'test', endpoints: []));
+    await tester.pump();
+    api.sockets.single.input
+      ..add('verified')
+      ..add('encrypted-zlib');
+    await pending;
+    await tester.pump();
+    expect(c.sessions, hasLength(315));
+    expect(c.sessions.last.title, '对话 314');
+    expect(api.supports('attachments'), isTrue);
+    await tester.pump(const Duration(seconds: 5));
+    expect(c.sessions, hasLength(315));
+    c.dispose();
+  });
+
+  test('compressed snapshots reject plaintext, mixed payloads and oversized output', () {
+    final data = base64Encode(zlib.encode(utf8.encode('{}')));
+    expect(() => BridgeClient.decodeSnapshot({'snapshotZlib': data}, encrypted: false), throwsFormatException);
+    expect(() => BridgeClient.decodeSnapshot({'snapshotZlib': data, 'snapshot': {}}, encrypted: true),
+        throwsFormatException);
+    expect(() => BridgeClient.decodeSnapshot({'snapshotZlib': 'not-zlib!'}, encrypted: true), throwsFormatException);
+    final oversized = base64Encode(zlib.encode(utf8.encode('{"title":"${'a' * (8 * 1024 * 1024)}"}')));
+    expect(() => BridgeClient.decodeSnapshot({'snapshotZlib': oversized}, encrypted: true), throwsFormatException);
+  });
+
+  testWidgets('cold restore leaves saved hosts alone and waits for a live list', (tester) async {
+    const key = 'agent_bridge_saved_hosts_v2';
+    final host = _host.copyWith(relaySecret: 'test', endpoints: []);
+    final saved = ' ${jsonEncode([host.toJson()])} ';
+    SharedPreferences.setMockInitialValues({key: saved});
+    final prefs = await SharedPreferences.getInstance();
+    final api = _Client();
+    final c = BridgeController(client: api);
+    await c.restoreSavedHost(autoConnect: false);
+    expect(prefs.getString(key), saved);
+    final pending = c.restoreSavedHost();
+    await tester.pump();
+    api.sockets.single.input.add('verified');
+    await pending;
+    expect(c.sessions, isEmpty);
+    api.sockets.single.input.add('encrypted-list');
+    await tester.pump();
+    expect(c.sessions.single.id, 'one');
+    expect(prefs.getKeys(), {key, 'agent_bridge_last_host_id_v2'});
+    expect(jsonDecode(prefs.getString(key)!), [c.hostConfig!.toJson()]);
+    c.dispose();
+  });
 
   testWidgets('saved E2EE route loads the list over one verified socket without a health request', (tester) async {
     final probes = <String>[];

@@ -218,12 +218,14 @@ class BridgeController extends ChangeNotifier {
           loaded.insert(0, legacyCfg);
         }
       } catch (_) {}
-      await prefs.remove(_legacyStorageKey);
     }
 
     loaded.sort((a, b) => b.lastConnectedAt.compareTo(a.lastConnectedAt));
     _savedHosts = loaded;
-    await _persistSavedHosts(prefs);
+    if (legacyRaw != null && legacyRaw.isNotEmpty) {
+      await _persistSavedHosts(prefs);
+      await prefs.remove(_legacyStorageKey);
+    }
 
     if (loaded.isEmpty) {
       notifyListeners();
@@ -279,10 +281,8 @@ class BridgeController extends ChangeNotifier {
     );
     _hostConfig = updated;
     client.setConfig(updated);
-    final gen = _connectGen;
-    await _upsertSavedHost(updated);
-    if (gen != _connectGen) return;
-    await connect();
+    // Disk writes must not postpone the first network packet.
+    await Future.wait([_upsertSavedHost(updated), connect()]);
   }
 
   Future<void> removeSavedHost(String hostId) async {
@@ -630,7 +630,7 @@ class BridgeController extends ChangeNotifier {
             save();
           }
         case 'snapshot':
-          _applySnapshot(map['snapshot'] as Map<String, dynamic>);
+          _applySnapshot(BridgeClient.decodeSnapshot(map, encrypted: _wsE2ee != null));
           final active = _sessions.where((s) => s.id == _activeSessionId).firstOrNull;
           final parent = _sessions.where((s) => s.agentId == active?.agentId &&
               s.id == active?.attachedToThreadId).firstOrNull;

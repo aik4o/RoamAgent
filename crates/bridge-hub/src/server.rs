@@ -1540,6 +1540,7 @@ async fn post_approval(
 struct WsTokenQuery {
     token: Option<String>,
     e2ee: Option<String>,
+    snapshot: Option<String>,
     kid: Option<String>,
     ts: Option<i64>,
     nonce: Option<String>,
@@ -1552,6 +1553,7 @@ struct E2eeWsSession {
     k_c2s: [u8; 32],
     k_s2c: [u8; 32],
     handshake_frame: String,
+    compress_snapshot: bool,
 }
 
 fn negotiate_e2ee_ws(
@@ -1595,6 +1597,7 @@ fn negotiate_e2ee_ws(
             k_c2s,
             k_s2c,
             handshake_frame,
+            compress_snapshot: query.snapshot.as_deref() == Some("zlib"),
         },
     ))
 }
@@ -1640,6 +1643,24 @@ async fn ws_mobile_stream(
     ws.on_upgrade(move |socket| handle_mobile_ws(socket, state, device_id, None))
 }
 
+// Only the initial list is eligible. Never share a compression context with
+// hello (pairing material), approval prompts, messages, or other clients.
+fn initial_snapshot_frame(snap: &bridge_protocol::HubSnapshot, compress: bool) -> String {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+
+    let body = serde_json::to_string(snap).expect("serializable HubSnapshot");
+    if compress
+        && snap.pending_approvals.is_empty()
+        && (4096..=8 * 1024 * 1024).contains(&body.len())
+    {
+        let packed = miniz_oxide::deflate::compress_to_vec_zlib(body.as_bytes(), 1);
+        if packed.len() * 4 < body.len() * 3 {
+            return json!({"type": "snapshot", "snapshotZlib": STANDARD.encode(packed)}).to_string();
+        }
+    }
+    format!(r#"{{"type":"snapshot","snapshot":{body}}}"#)
+}
+
 async fn handle_mobile_ws(
     socket: WebSocket,
     state: AppState,
@@ -1650,6 +1671,7 @@ async fn handle_mobile_ws(
     let (tx, mut rx) = mpsc::unbounded_channel::<String>();
 
     let is_e2ee = e2ee_session.is_some();
+    let compress_snapshot = e2ee_session.as_ref().is_some_and(|s| s.compress_snapshot);
     let reader_e2ee = e2ee_session.as_ref().map(|s| (s.kid.clone(), s.k_c2s));
     let writer_e2ee = e2ee_session.map(|s| (s.kid, s.k_s2c, s.handshake_frame));
 
@@ -1697,7 +1719,12 @@ async fn handle_mobile_ws(
     let snap_tx = tx.clone();
     tokio::spawn(async move {
         if let Ok(snap) = snap_bus.build_snapshot().await {
-            let _ = snap_tx.send(json!({ "type": "snapshot", "snapshot": snap }).to_string());
+            let frame = tokio::task::spawn_blocking(move || {
+                initial_snapshot_frame(&snap, compress_snapshot)
+            }).await;
+            if let Ok(frame) = frame {
+                let _ = snap_tx.send(frame);
+            }
         }
     });
 
@@ -1835,4 +1862,61 @@ async fn handle_adapter_ws(socket: WebSocket, state: AppState, cli: bool) {
         state.bus.detach(&aid,Some(&tx)).await;
     }
     writer.abort();
+}
+
+#[cfg(test)]
+mod snapshot_tests {
+    use super::*;
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use bridge_protocol::{BridgeSessionSummary, HubSnapshot, PendingApproval};
+
+    #[test]
+    fn compressed_initial_list_is_lossless_and_opt_in() {
+        let mut snap = HubSnapshot {
+            host_name: "PC".into(),
+            hub_version: Some("test".into()),
+            features: Some(vec!["attachments".into()]),
+            agents: vec![],
+            workspaces: vec![],
+            sessions: vec![],
+            pending_approvals: vec![],
+        };
+        let frame = |s: &HubSnapshot, enabled| {
+            serde_json::from_str::<Value>(&initial_snapshot_frame(s, enabled)).unwrap()
+        };
+        assert_eq!(frame(&snap, true), frame(&snap, false));
+        snap.sessions = (0..315).map(|i| BridgeSessionSummary {
+            id: i.to_string(),
+            agent_id: "codex".into(),
+            workspace_id: Some("work".into()),
+            title: format!("实时对话 {i}"),
+            cwd: None,
+            updated_at: i,
+            running: i == 1,
+            blank: false,
+            archived: false,
+            pinned: i == 0,
+            model: None,
+        }).collect();
+        let legacy = frame(&snap, false);
+        assert_eq!(legacy, json!({"type":"snapshot", "snapshot":snap}));
+        let encoded = frame(&snap, true);
+        assert_eq!(encoded["type"], "snapshot");
+        assert!(encoded.get("snapshot").is_none());
+        assert!(encoded.to_string().len() < legacy.to_string().len() / 2);
+        let bytes = STANDARD.decode(encoded["snapshotZlib"].as_str().unwrap()).unwrap();
+        let raw = miniz_oxide::inflate::decompress_to_vec_zlib(&bytes).unwrap();
+        assert_eq!(serde_json::from_slice::<HubSnapshot>(&raw).unwrap(), snap);
+
+        snap.pending_approvals.push(PendingApproval {
+            request_id: "one".into(),
+            agent_id: "codex".into(),
+            session_id: "1".into(),
+            tool_name: "example".into(),
+            call_id: None,
+            reason: Some("confirm".into()),
+            created_at: 1,
+        });
+        assert_eq!(frame(&snap, true), frame(&snap, false));
+    }
 }

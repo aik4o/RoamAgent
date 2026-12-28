@@ -1,8 +1,9 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:io' show HandshakeException;
+import 'dart:io' show HandshakeException, HttpClient, zlib;
 import 'dart:typed_data';
 import 'package:http/http.dart' as http;
+import 'package:http/io_client.dart';
 import 'package:web_socket_channel/io.dart';
 import 'package:web_socket_channel/web_socket_channel.dart';
 import '../models/bridge_models.dart';
@@ -11,6 +12,23 @@ import '../models/session_options.dart';
 import 'e2ee_v2.dart';
 
 typedef BridgeSocket = (WebSocketChannel, E2eeWsClientState?);
+
+// Limit the expanded data while inflating, before allocating a JSON string.
+class _SnapshotBytes implements Sink<List<int>> {
+  static const maxSize = 8 * 1024 * 1024;
+  final bytes = BytesBuilder(copy: false);
+
+  @override
+  void add(List<int> chunk) {
+    if (bytes.length + chunk.length > maxSize) {
+      throw const FormatException('Snapshot too large');
+    }
+    bytes.add(chunk);
+  }
+
+  @override
+  void close() {}
+}
 
 class BridgeApiException implements Exception {
   final int statusCode;
@@ -29,7 +47,9 @@ class BridgeClient {
     'User-Agent': 'AgentBridgeMobile/1.0',
   };
 
-  final http.Client _http;
+  // An upgrade following pairing or a fallback probe can reuse its live TLS socket.
+  late final HttpClient _transport = HttpClient();
+  late final http.Client _http;
   PairedHostConfig? _config;
   String? _hubVersion;
   String? get hubVersion => _hubVersion;
@@ -69,7 +89,9 @@ class BridgeClient {
     throw const BridgeApiException(404, '这台电脑暂不支持附件，请更新 Windows Hub。仍可发送文字。');
   }
 
-  BridgeClient({http.Client? httpClient}) : _http = httpClient ?? http.Client();
+  BridgeClient({http.Client? httpClient}) {
+    _http = httpClient ?? IOClient(_transport);
+  }
 
   PairedHostConfig? get config => _config;
 
@@ -414,6 +436,7 @@ class BridgeClient {
         path: '/ws/v1/stream',
         queryParameters: {
           'e2ee': '2',
+          'snapshot': 'zlib',
           'kid': kid,
           'ts': ts.toString(),
           'nonce': nonce,
@@ -430,7 +453,7 @@ class BridgeClient {
         wsAuthKey: wsAuthKey,
         clientKeyPair: clientKp,
       );
-      return (IOWebSocketChannel.connect(wsUri, headers: _tunnelHeaders), state);
+      return (IOWebSocketChannel.connect(wsUri, headers: _tunnelHeaders, customClient: _transport), state);
     }
     final wsUri = base.replace(
       scheme: wsScheme,
@@ -438,6 +461,19 @@ class BridgeClient {
       queryParameters: {'token': cfg.token},
     );
     return (IOWebSocketChannel.connect(wsUri, headers: _tunnelHeaders), null);
+  }
+
+  static Map<String, dynamic> decodeSnapshot(Map<String, dynamic> frame, {required bool encrypted}) {
+    if (!frame.containsKey('snapshotZlib')) return frame['snapshot'] as Map<String, dynamic>;
+    final data = frame['snapshotZlib'];
+    if (!encrypted || data is! String || data.length > _SnapshotBytes.maxSize || frame.containsKey('snapshot')) {
+      throw const FormatException('Invalid compressed snapshot');
+    }
+    final output = _SnapshotBytes();
+    zlib.decoder.startChunkedConversion(output)
+      ..add(base64Decode(data))
+      ..close();
+    return jsonDecode(utf8.decode(output.bytes.takeBytes())) as Map<String, dynamic>;
   }
 
   Future<Map<String, dynamic>> fetchSnapshot() async {
