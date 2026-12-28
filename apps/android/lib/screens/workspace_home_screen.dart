@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_markdown_plus/flutter_markdown_plus.dart';
 import '../models/bridge_models.dart';
+import '../models/project_list.dart';
 import '../models/session_options.dart';
 import '../models/chat_file.dart';
 import 'chat_files.dart';
@@ -844,9 +845,9 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
 
   Future<void> _showProjectPicker() async {
     final targetAgent = _effectiveAgentId;
-    final workspaces = widget.controller.workspaces
-        .where((w) => w.agentId == targetAgent)
-        .toList();
+    final projects = ProjectList(widget.controller.workspaces, widget.controller.sessions,
+        agentId: targetAgent);
+    final workspaces = [for (final key in projects.keys) projects.byKey[key]!];
 
     final currentWsId = _selectedWorkspace?.id;
     final agentLabel = _shortAgentName(targetAgent);
@@ -2414,43 +2415,37 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
     final c = widget.controller;
     final scheme = Theme.of(context).colorScheme;
 
-    final filteredWorkspaces = c.workspaces.where((w) {
-      if (_drawerAgentFilter != null && w.agentId != _drawerAgentFilter) {
-        return false;
-      }
-      return true;
-    }).toList();
-
-    final filteredSessions = c.sessions.where((s) {
-      if (s.attachedToThreadId != null) return false;
-      if (_drawerAgentFilter != null && s.agentId != _drawerAgentFilter) {
-        return false;
-      }
-      if (_drawerQuery.isNotEmpty) {
-        final q = _drawerQuery.toLowerCase();
-        return s.title.toLowerCase().contains(q) || (s.cwd?.toLowerCase().contains(q) ?? false);
-      }
-      return true;
-    }).toList();
-
-    final wsMap = {for (final w in filteredWorkspaces) '${w.agentId}::${w.id}': w};
-    final allWsMap = {for (final w in c.workspaces) '${w.agentId}::${w.id}': w};
+    final projects = ProjectList(c.workspaces, c.sessions, agentId: _drawerAgentFilter);
+    final wsMap = projects.byKey;
+    final query = _drawerQuery.toLowerCase();
+    final isRecentSort = widget.settings.sidebarSortMode == 'recent';
+    final matchingProjects = <String>{
+      if (query.isNotEmpty && !isRecentSort)
+        for (final entry in wsMap.entries)
+          if (entry.value.title.toLowerCase().contains(query) ||
+              entry.value.path.toLowerCase().contains(query)) entry.key,
+    };
+    final filteredSessions = <BridgeSessionSummary>[];
     final grouped = <String, List<BridgeSessionSummary>>{};
-    for (final s in filteredSessions) {
-      final wsKey = s.workspaceId != null ? '${s.agentId}::${s.workspaceId}' : null;
-      final key = (wsKey != null && wsMap.containsKey(wsKey)) ? wsKey : '__other__';
+    for (final s in c.sessions) {
+      if (s.attachedToThreadId != null || s.archived) continue;
+      if (_drawerAgentFilter != null && s.agentId != _drawerAgentFilter) continue;
+      final key = projects.keyOf(s) ?? '__other__';
+      if (query.isNotEmpty && !matchingProjects.contains(key) &&
+          !s.title.toLowerCase().contains(query) &&
+          !(s.cwd?.toLowerCase().contains(query) ?? false)) {
+        continue;
+      }
+      filteredSessions.add(s);
       grouped.putIfAbsent(key, () => []).add(s);
     }
-
     final orderedKeys = <String>[
-      for (final w in filteredWorkspaces)
-        if (_drawerQuery.isEmpty || (grouped['${w.agentId}::${w.id}']?.isNotEmpty ?? false))
-          '${w.agentId}::${w.id}',
-      if (grouped['__other__']?.isNotEmpty ?? false) '__other__',
+      for (final key in projects.keys)
+        if (query.isEmpty || matchingProjects.contains(key) || grouped.containsKey(key)) key,
+      if (grouped.containsKey('__other__')) '__other__',
     ];
 
     final showAgentBadge = _drawerAgentFilter == null && c.agents.length > 1;
-    final isRecentSort = widget.settings.sidebarSortMode == 'recent';
     final recentSessions = isRecentSort
         ? ([...filteredSessions]..sort((a, b) => b.updatedAt.compareTo(a.updatedAt)))
         : const <BridgeSessionSummary>[];
@@ -2598,7 +2593,7 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
                       onChanged: (v) => setState(() => _drawerQuery = v.trim()),
                       decoration: InputDecoration(
                         prefixIcon: const Icon(Icons.search_rounded, size: 18),
-                        hintText: '搜索会话',
+                        hintText: isRecentSort ? '搜索会话' : '搜索项目或会话',
                         hintMaxLines: 1,
                         isDense: true,
                         filled: true,
@@ -2650,11 +2645,8 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
                             itemCount: recentSessions.length,
                             itemBuilder: (context, idx) {
                               final session = recentSessions[idx];
-                              final wsKey = session.workspaceId != null
-                                  ? '${session.agentId}::${session.workspaceId}'
-                                  : null;
-                              final ws = wsKey != null ? allWsMap[wsKey] : null;
-                              final projectLabel = ws?.title ?? '未分组';
+                              final ws = wsMap[projects.keyOf(session)];
+                              final projectLabel = ws == null ? '未分组' : projects.label(ws);
                               return _buildSidebarSessionTile(
                                 context,
                                 session: session,
@@ -2743,7 +2735,7 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
                                               ),
                                             Expanded(
                                               child: Text(
-                                                ws?.title ?? '未分组对话',
+                                                ws == null ? '未分组对话' : projects.label(ws),
                                                 maxLines: 1,
                                                 overflow: TextOverflow.ellipsis,
                                                 style: TextStyle(
@@ -3187,7 +3179,7 @@ class _SidebarSortToggle extends StatelessWidget {
         children: [
           _buildSegment(
             context,
-            label: '按项目',
+            label: '项目 · 最近更新',
             icon: Icons.folder_outlined,
             selected: !isRecent,
             onTap: () => onSelect('project'),

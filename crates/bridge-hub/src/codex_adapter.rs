@@ -18,6 +18,7 @@ use tokio::sync::{mpsc, oneshot, Mutex, RwLock};
 use crate::adapter_bus::HubBus;
 
 mod options;
+mod projects;
 mod queue;
 mod side_chats;
 
@@ -36,6 +37,7 @@ struct CodexLocalProject {
 #[derive(Debug, Default)]
 struct CodexGlobalState {
     projects: Vec<CodexLocalProject>,
+    native_projects: HashMap<String, String>,
     thread_to_project: HashMap<String, String>,
     pinned_threads: HashSet<String>,
 }
@@ -256,6 +258,7 @@ struct CodexAdapterState {
     applied_permissions: RwLock<HashMap<String, String>>,
     workspace_overrides: RwLock<HashMap<String, String>>,
     followed_sessions: RwLock<HashSet<String>>,
+    native_project_cache: RwLock<Vec<CodexLocalProject>>,
     last_workspaces: RwLock<HashMap<String, BridgeWorkspace>>,
     last_sessions: RwLock<HashMap<String, BridgeSessionSummary>>,
     side_chats: RwLock<HashMap<String, (String, BridgeSessionSummary)>>,
@@ -275,8 +278,8 @@ fn codex_home_dir() -> Option<PathBuf> {
 }
 
 fn normalize_path_key(p: &str) -> String {
-    p.trim()
-        .replace('/', "\\")
+    let path = p.trim().replace('/', "\\");
+    path.strip_prefix(r"\\?\").unwrap_or(&path)
         .trim_end_matches('\\')
         .to_lowercase()
 }
@@ -532,10 +535,14 @@ fn save_codex_local_project(
 
 fn match_workspace_id(
     thread_id: &str,
+    project_id: Option<&str>,
     cwd: Option<&str>,
     state: &CodexGlobalState,
     overrides: &HashMap<String, String>,
 ) -> Option<String> {
+    if let Some(id) = project_id.and_then(|id| state.native_projects.get(id)) {
+        return Some(id.clone());
+    }
     if let Some(ov) = overrides.get(thread_id) {
         return Some(ov.clone());
     }
@@ -548,17 +555,18 @@ fn match_workspace_id(
     if cwd_norm.is_empty() {
         return None;
     }
+    let mut best = None;
+    let mut longest = 0;
     for proj in &state.projects {
         for rp in &proj.root_paths {
-            let rp_norm = normalize_path_key(rp);
-            if !rp_norm.is_empty()
-                && (cwd_norm == rp_norm || cwd_norm.starts_with(&format!("{rp_norm}\\")))
-            {
-                return Some(proj.id.clone());
+            let root = normalize_path_key(rp);
+            if root.len() > longest && (cwd_norm == root || cwd_norm.starts_with(&format!("{root}\\"))) {
+                best = Some(proj.id.clone());
+                longest = root.len();
             }
         }
     }
-    None
+    best
 }
 
 fn truncate_preview(text: &str, max_chars: usize) -> (String, bool, usize) {
@@ -637,7 +645,7 @@ fn thread_value_to_summary(
     let running = running_set.contains(&id)
         || matches!(status_type, "running" | "inProgress" | "active");
 
-    let workspace_id = match_workspace_id(&id, cwd.as_deref(), gstate, overrides);
+    let workspace_id = match_workspace_id(&id, t["projectId"].as_str(), cwd.as_deref(), gstate, overrides);
     let pinned = gstate.pinned_threads.contains(&id);
     let model = t.get("model").and_then(|v| v.as_str()).map(String::from);
 
@@ -897,25 +905,21 @@ impl CodexAdapterState {
         }
     }
 
-    async fn list_sessions_internal(&self) -> Result<Vec<BridgeSessionSummary>, String> {
-        let gstate = load_codex_global_state();
-        // A busy desktop can fill the entire first page before any CLI thread appears.
+    async fn project_snapshot(&self) -> Result<(Vec<BridgeWorkspace>, Vec<BridgeSessionSummary>), String> {
         let mode = self.bus.connections.mode(AGENT_ID);
-        let desktop = self.rpc_call("thread/list", json!({
-            "limit":100, "archived":false, "sourceKinds":["vscode","appServer"]
-        }));
+        let gstate = self.project_state().await;
+        let desktop = self.thread_pages(&["vscode", "appServer"]);
         let (desktop, terminal) = if mode == "desktop" {
-            (desktop.await?, Value::Null)
+            (desktop.await?, Vec::new())
         } else {
-            let cli = self.rpc_call("thread/list", json!({"limit":100,"archived":false,"sourceKinds":["cli","exec"]}));
-            tokio::try_join!(desktop, cli)?
+            tokio::try_join!(desktop, self.thread_pages(&["cli", "exec"]))?
         };
         let overrides = self.workspace_overrides.read().await.clone();
         let running = self.running_threads.read().await.clone();
 
         let mut sessions = Vec::new();
         let mut seen = HashSet::new();
-        for item in [desktop, terminal].iter().flat_map(|v|v["data"].as_array()).flatten() {
+        for item in desktop.iter().chain(&terminal) {
             if item["attachedToThreadId"].is_string() || !thread_visible(&mode, item) {
                 continue;
             }
@@ -928,14 +932,14 @@ impl CodexAdapterState {
                 .cmp(&a.pinned)
                 .then_with(|| b.updated_at.cmp(&a.updated_at))
         });
-        Ok(sessions)
+        let workspaces = Self::list_workspaces_with_sessions(gstate, &sessions);
+        Ok((workspaces, sessions))
     }
 
     fn list_workspaces_with_sessions(
-        &self,
+        gstate: CodexGlobalState,
         sessions: &[BridgeSessionSummary],
     ) -> Vec<BridgeWorkspace> {
-        let gstate = load_codex_global_state();
         let mut by_ws: HashMap<String, Vec<String>> = HashMap::new();
         for s in sessions {
             if let Some(wid) = &s.workspace_id {
@@ -961,16 +965,10 @@ impl CodexAdapterState {
             .collect()
     }
 
-    async fn list_workspaces_internal(&self) -> Result<Vec<BridgeWorkspace>, String> {
-        let sessions = self.list_sessions_internal().await.unwrap_or_default();
-        Ok(self.list_workspaces_with_sessions(&sessions))
-    }
-
     async fn poll_once(&self) {
-        let Ok(fresh_sessions) = self.list_sessions_internal().await else {
+        let Ok((fresh_ws, fresh_sessions)) = self.project_snapshot().await else {
             return;
         };
-        let fresh_ws = self.list_workspaces_with_sessions(&fresh_sessions);
         {
             let mut prev_ws = self.last_workspaces.write().await;
             let mut seen_ws = HashSet::new();
@@ -1150,7 +1148,7 @@ impl CodexAdapterState {
                     cached.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| a.title.cmp(&b.title)));
                     cached
                 } else {
-                    self.list_workspaces_internal().await?
+                    self.project_snapshot().await?.0
                 };
                 serde_json::to_value(ws).map_err(|e| e.to_string())
             }
@@ -1161,7 +1159,7 @@ impl CodexAdapterState {
                     cached.sort_by(|a, b| b.pinned.cmp(&a.pinned).then_with(|| b.updated_at.cmp(&a.updated_at)));
                     cached
                 } else {
-                    self.list_sessions_internal().await?
+                    self.project_snapshot().await?.1
                 };
                 serde_json::to_value(ss).map_err(|e| e.to_string())
             }
@@ -1219,7 +1217,7 @@ impl CodexAdapterState {
                     .filter(|s| !s.is_empty())
                     .map(String::from);
 
-                let gstate = load_codex_global_state();
+                let gstate = self.project_state().await;
                 let cwd = explicit_cwd.or_else(|| {
                     workspace_id.as_ref().and_then(|wid| {
                         gstate
@@ -1231,6 +1229,13 @@ impl CodexAdapterState {
                 });
 
                 let mut start_params = serde_json::Map::new();
+                if let Some(wid) = &workspace_id {
+                    if let Some((native, _)) = gstate.native_projects.iter().find(|(_, id)| *id == wid) {
+                        start_params.insert("projectId".into(), json!(native));
+                    } else if cwd.is_none() {
+                        return Err("找不到所选项目，请刷新项目列表".into());
+                    }
+                }
                 if let Some(c) = &cwd {
                     start_params.insert("cwd".into(), json!(c));
                 }
@@ -1749,6 +1754,7 @@ pub fn spawn_codex_adapter(bus: Arc<HubBus>) -> tokio::task::JoinHandle<()> {
             applied_permissions: RwLock::default(),
             workspace_overrides: RwLock::new(HashMap::new()),
             followed_sessions: RwLock::new(HashSet::new()),
+            native_project_cache: RwLock::default(),
             last_workspaces: RwLock::new(HashMap::new()),
             last_sessions: RwLock::new(HashMap::new()),
             side_chats: RwLock::default(),
@@ -1757,8 +1763,7 @@ pub fn spawn_codex_adapter(bus: Arc<HubBus>) -> tokio::task::JoinHandle<()> {
         });
 
         // Pre-populate initial workspace & session maps so background poller only broadcasts real diffs
-        if let Ok(initial) = state.list_sessions_internal().await {
-            let initial_ws = state.list_workspaces_with_sessions(&initial);
+        if let Ok((initial_ws, initial)) = state.project_snapshot().await {
             {
                 let mut ws_map = state.last_workspaces.write().await;
                 for w in initial_ws {

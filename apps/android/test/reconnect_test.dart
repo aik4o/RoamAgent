@@ -89,6 +89,19 @@ class _Client extends BridgeClient {
 void main() {
   setUp(() => SharedPreferences.setMockInitialValues({}));
 
+  testWidgets('workspace order from one agent preserves other agents with identical IDs', (tester) async {
+    final api = _Client();
+    final c = BridgeController(client: api);
+    await c.connectToSavedHost(_host);
+    api.sockets.single.input.add('{"type":"snapshot","snapshot":{"workspaces":['
+        '{"id":"same","agentId":"codex"},{"id":"same","agentId":"other"}]}}');
+    await tester.pump();
+    api.sockets.single.input.add('{"type":"workspace.order","agentId":"other","workspaceIds":["same"]}');
+    await tester.pump();
+    expect(c.workspaces.map((w) => w.agentId), unorderedEquals(['codex', 'other']));
+    c.dispose();
+  });
+
   testWidgets('resume during startup shares the same pending connection', (tester) async {
     final gate = Completer<void>();
     var probes = 0;

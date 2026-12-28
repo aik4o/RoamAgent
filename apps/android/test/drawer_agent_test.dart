@@ -3,6 +3,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:agent_bridge_android/models/bridge_models.dart';
+import 'package:agent_bridge_android/models/project_list.dart';
 import 'package:agent_bridge_android/models/session_options.dart';
 import 'package:agent_bridge_android/screens/workspace_home_screen.dart';
 import 'package:agent_bridge_android/screens/settings_screen.dart';
@@ -110,6 +111,72 @@ class _Host extends BridgeController {
 }
 
 void main() {
+  test('project order follows latest main conversation, keeping scoped IDs and empty projects', () {
+    final workspaces = [
+      for (final (agent, id, title, time) in [
+        ('codex', 'empty', 'Empty', '2026-12-01T00:00:00Z'),
+        ('codex', 'older', 'Work', '1699000000000'),
+        ('codex', 'work', 'Work', '1700000000000'),
+        ('other', 'work', 'Other', ''),
+        ('codex', 'empty2', 'Empty2', '1699000000'),
+      ])
+        BridgeWorkspace.fromJson({
+          'id': id, 'agentId': agent, 'title': title, 'updatedAt': time,
+          'path': '/projects/$id', if (id == 'work') 'sessionIds': ['s'],
+        }),
+    ];
+    final sessions = [
+      for (final (id, agent, ws, time) in [
+        ('pinned', 'codex', 'work', 1),
+        ('s', 'other', null, 3),
+        ('new', 'codex', 'work', 4),
+        ('older', 'codex', 'older', 2),
+        ('side', 'codex', 'older', 5),
+        ('archived', 'codex', 'empty', 6),
+      ])
+        BridgeSessionSummary.fromJson({
+          'id': id, 'agentId': agent, 'workspaceId': ws, 'updatedAt': time,
+          'pinned': id == 'pinned', 'archived': id == 'archived',
+          if (id == 'side') 'attachedToThreadId': 'older',
+        }),
+    ];
+    final order = ProjectList(workspaces, sessions);
+    expect(order.keys, ['codex::work', 'other::work', 'codex::older', 'codex::empty', 'codex::empty2']);
+    expect(order.label(workspaces[1]), contains('/projects/older'));
+    sessions[3] = sessions[3].copyWith(updatedAt: 7);
+    final refreshed = ProjectList(workspaces.reversed, sessions, agentId: 'codex');
+    expect(refreshed.keys, ['codex::older', 'codex::work', 'codex::empty', 'codex::empty2']);
+  });
+
+  testWidgets('project view can find an empty project by name', (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+      const MethodChannel('agent_bridge/device'), (call) async => null,
+    );
+    final settings = AppSettings();
+    await settings.load();
+    final controller = _Host(_Choices());
+    await tester.pumpWidget(MaterialApp(
+      home: WorkspaceHomeScreen(controller: controller, settings: settings),
+    ));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('项目与对话列表'));
+    await tester.pumpAndSettle();
+    expect(find.text('项目 · 最近更新'), findsOneWidget);
+    Finder inDrawer(String text) => find.descendant(of: find.byType(ListView), matching: find.text(text));
+    expect(inDrawer('codex project'), findsOneWidget);
+    final search = find.byWidgetPredicate(
+      (w) => w is TextField && w.decoration?.hintText == '搜索项目或会话',
+    );
+    await tester.enterText(search, 'deepseek');
+    await tester.pumpAndSettle();
+    expect(inDrawer('deepseek-harness project'), findsOneWidget);
+    expect(inDrawer('codex project'), findsNothing);
+    await tester.pumpWidget(const SizedBox.shrink());
+    controller.dispose();
+    settings.dispose();
+  });
+
   testWidgets('Agent connection and default are on a separate settings page', (tester) async {
     SharedPreferences.setMockInitialValues({});
     tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(

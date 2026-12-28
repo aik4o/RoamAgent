@@ -642,15 +642,15 @@ class BridgeController extends ChangeNotifier {
               .toList();
           notifyListeners();
         case 'workspace.order':
-          final order = (map['workspaceIds'] as List? ?? const []).map((e) => e.toString()).toList();
-          final byId = {for (final w in _workspaces) w.id: w};
-          final sorted = <BridgeWorkspace>[
+          final agentId = map['agentId']?.toString();
+          final order = (map['workspaceIds'] as List? ?? const []).map((e) => e.toString()).toSet();
+          bool affected(BridgeWorkspace w) => agentId == null || w.agentId == agentId;
+          _workspaces = [
             for (final id in order)
-              if (byId.containsKey(id)) byId[id]!,
+              ..._workspaces.where((w) => affected(w) && w.id == id),
             for (final w in _workspaces)
-              if (!order.contains(w.id)) w,
+              if (!affected(w) || !order.contains(w.id)) w,
           ];
-          _workspaces = sorted;
           notifyListeners();
         case 'session.upsert':
           _upsertSession(BridgeSessionSummary.fromJson(map['session'] as Map<String, dynamic>));

@@ -16,3 +16,4 @@
 | [0008](0008-opencode-background-sync.md) | OpenCode 后台列举超时 | 区分自动代理与用户设置，验证连续同步 |
 | [0010](0010-release-rate-limit.md) | GitHub 匿名 API 限流阻断查更新 | 两端按固定地址读清单并校验指定版本的安装包 |
 | [0011](0011-mobile-reconnect.md) | 手机启动或恢复后反复重连 | 合并建连，分开处理心跳超时和刷新失败，隔离旧连接回调 |
+| [0012](0012-project-recency.md) | 项目缺失和排序失真 | 分页核对项目和对话，按最新普通对话排序 |
