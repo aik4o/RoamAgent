@@ -1,10 +1,18 @@
 use super::*;
 
+mod local_fork;
+
+fn version(init: &Value) -> Option<&str> {
+    Some(init["userAgent"].as_str()?.split_whitespace().next()?.split_once('/')?.1)
+}
+
+pub(super) fn local_fork_supported(init: &Value) -> bool {
+    version(init).is_some_and(|v| v.starts_with("0.180."))
+}
+
 // Older runtimes can silently ignore attachToSource and create an ordinary fork.
 pub(super) fn supported(init: &Value) -> bool {
-    let Some((_, version)) = init["userAgent"].as_str()
-        .and_then(|s| s.split_whitespace().next())
-        .and_then(|s| s.split_once('/')) else { return false };
+    let Some(version) = version(init) else { return false };
     let mut parts = version.split('.');
     let (Some(major), Some(minor), Some(patch)) = (parts.next(), parts.next(), parts.next()) else {
         return false;
@@ -49,10 +57,11 @@ impl CodexAdapterState {
         }
         let mode = self.bus.connections.mode(AGENT_ID);
         let mut rows = Vec::new();
+        let mut loaded = false;
         if create {
             let meta = client.call("thread/read", json!({"threadId":parent,"includeTurns":false})).await?;
             let t = &meta["thread"];
-            if t["id"] != parent || !t["attachedToThreadId"].is_null()
+            if t["id"] != parent || t["archived"] == true || !t["attachedToThreadId"].is_null()
                 || t["historyMode"] != "paginated" || !thread_visible(&mode, t)
             {
                 return Err("此对话不支持新建侧边聊天，请选择支持分页历史的 Codex 主对话".into());
@@ -65,13 +74,17 @@ impl CodexAdapterState {
                 args["config"] = json!({"model_reasoning_effort":effort});
             }
             // Never retry a fork after losing its receipt.
-            let fork = client.call("thread/fork", args).await.map_err(|e| {
-                if queue::writer_conflict(parent, &e) {
-                    "电脑上的 Codex 正在管理主对话。请在电脑里新建侧边聊天，再回手机刷新。".to_string()
-                } else {
-                    "未确认新建结果，请先刷新侧边聊天，避免重复创建".to_string()
+            let fork = match client.call("thread/fork", args.clone()).await {
+                Ok(fork) => {
+                    loaded = true;
+                    fork
                 }
-            })?;
+                Err(e) if local_fork::rejected(parent, &e) => {
+                    let _creating = self.side_creation.write().await;
+                    local_fork::create(&client, t, args, &mode).await?
+                }
+                Err(_) => return Err("未确认新建结果，请先刷新侧边聊天，避免重复创建".into()),
+            };
             if !attached(parent, &fork["thread"], &mode) {
                 return Err("无法核对新建侧边聊天的归属，请刷新".into());
             }
@@ -112,7 +125,9 @@ impl CodexAdapterState {
         drop(overrides);
         if create {
             let side = sessions.first().ok_or("未收到侧边聊天")?;
-            self.loaded_threads.lock().await.insert(side.id.clone());
+            if loaded {
+                self.loaded_threads.lock().await.insert(side.id.clone());
+            }
         }
         let main = self.last_sessions.read().await;
         if !main.contains_key(parent) || mode != self.bus.connections.mode(AGENT_ID) {

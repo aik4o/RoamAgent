@@ -65,6 +65,7 @@ async fn desktop_server() -> Option<PathBuf> {
 
 struct CodexRpcClient {
     persistent_side_chats: bool,
+    local_side_fork: bool,
     stdin: Mutex<ChildStdin>,
     pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>,
     next_id: AtomicU64,
@@ -166,6 +167,7 @@ impl CodexRpcClient {
 
         let mut client = Self {
             persistent_side_chats: false,
+            local_side_fork: false,
             stdin: Mutex::new(stdin),
             pending,
             next_id: AtomicU64::new(1),
@@ -186,6 +188,7 @@ impl CodexRpcClient {
             )
             .await?;
         client.persistent_side_chats = side_chats::supported(&init);
+        client.local_side_fork = side_chats::local_fork_supported(&init);
         client.notify("initialized", json!({})).await?;
 
         Ok(Arc::new(client))
@@ -262,6 +265,7 @@ struct CodexAdapterState {
     last_workspaces: RwLock<HashMap<String, BridgeWorkspace>>,
     last_sessions: RwLock<HashMap<String, BridgeSessionSummary>>,
     side_chats: RwLock<HashMap<String, (String, BridgeSessionSummary)>>,
+    side_creation: RwLock<()>,
     /// Per-thread synthetic seq counter for live committed messages
     live_seq: Mutex<HashMap<String, i64>>,
     notif_tx: mpsc::UnboundedSender<(String, Value)>,
@@ -908,12 +912,15 @@ impl CodexAdapterState {
     async fn project_snapshot(&self, alerts: Option<&mut crate::conversation_alerts::AlertLog>) -> Result<(Vec<BridgeWorkspace>, Vec<BridgeSessionSummary>), String> {
         let mode = self.bus.connections.mode(AGENT_ID);
         let gstate = self.project_state().await;
+        // A new local fork is ordinary until Codex's two attachment records agree.
+        let snapshot = self.side_creation.read().await;
         let desktop = self.thread_pages(&["vscode", "appServer"]);
         let (desktop, terminal) = if mode == "desktop" {
             (desktop.await?, Vec::new())
         } else {
             tokio::try_join!(desktop, self.thread_pages(&["cli", "exec"]))?
         };
+        drop(snapshot);
         let overrides = self.workspace_overrides.read().await.clone();
         let running = self.running_threads.read().await.clone();
 
@@ -1782,6 +1789,7 @@ pub fn spawn_codex_adapter(bus: Arc<HubBus>) -> tokio::task::JoinHandle<()> {
             last_workspaces: RwLock::new(HashMap::new()),
             last_sessions: RwLock::new(HashMap::new()),
             side_chats: RwLock::default(),
+            side_creation: RwLock::default(),
             live_seq: Mutex::new(HashMap::new()),
             notif_tx,
         });
