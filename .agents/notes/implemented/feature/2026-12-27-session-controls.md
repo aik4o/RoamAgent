@@ -8,6 +8,8 @@ Status: implemented
 
 ## Decision
 
+点聊天页标题，在[对话详情](../../../../apps/android/lib/screens/conversation_controls.dart)中选择“模型与思考强度”或“对话权限”。新对话在对应行显示首条消息待用的选项。打开详情只读本地信息，点选设置后才向主机查询。`/model` 与 `/permissions` 仍可直达相应选项。
+
 [手机设置面板](../../../../apps/android/lib/screens/session_options_sheet.dart)以主机、Agent 和对话为边界，读取[主机选项](../../../../docs/architecture.md)，改权限前展示目标和范围。新对话先取得真实 ID，再应用选项。任一步失败均中止首次发送，用户可核对并重试。
 
 - [Codex](../../../../crates/bridge-hub/src/codex_adapter/options.rs) 从 `model/list` 读取每个模型的强度和默认档，按最新目录核验请求。通过 `thread/read` 读取对话设置。已加载的空闲对话优先[向写入端同步](../bug-fix/2026-12-27-codex-owner-settings.md)。暂存选项在 `turn/start` 确认后消费，保留并发选择的新值。受限预设拒绝沙箱外操作。
@@ -18,6 +20,7 @@ Status: implemented
 
 ## Alternatives considered
 
+- 让设置按钮常驻顶栏会挤占对话标题。直接在详情展开完整模型目录又会增加查看主机和项目时的请求。
 - 把持续当成互斥的强度会丢失用户原选的高。给 Codex 额外拼一个持续字段没有运行时支持，无法让两个推理值同时生效。
 - 每档强度平铺一行会淹没其他模型。仅删除名称后缀则无法正确路由。不同模型支持的档位不同，手机不生成目录之外的选项。
 
@@ -26,4 +29,10 @@ Status: implemented
 
 ## Consequences
 
+顶栏少一个按钮。点按选模多一步，对话权限可从详情直接进入对应选项卡。
+
 手机可同时选择高、持续和 Fast。持续开启期间由 Codex 决定实际推理行为，关闭后才恢复高。当前 `thread/read` 不返回服务等级，Fast 回显依赖 Hub 记录的最近一次成功提交。Hub 重启会清除这些记忆、尚未交给 Codex 的选项和反重力的选模记录。旧 Hub 只支持将持续作为唯一推理值发送，不能回读基础强度或选择 Fast。反重力未指定选项时仍可在创建时附带首条消息。桌面端更新可能改变未公开接口，模型和权限读取独立报告错误。对话设置需要配套的手机、Hub 与 DeepSeek Harness 插件。
+
+## Verification
+
+入口迁移后，Flutter 3.38.5 静态检查和 20 项相关测试通过。[交互测试](../../../../apps/android/test/drawer_agent_test.dart)核对详情按需加载、权限直达和跨 Agent 草稿隔离，[详情测试](../../../../apps/android/test/conversation_controls_test.dart)覆盖窄屏长标题和设置禁用状态。使用模拟主机，未在真机联调。

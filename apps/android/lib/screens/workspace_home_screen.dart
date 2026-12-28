@@ -682,6 +682,13 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
     }
   }
 
+  bool get _canEditOptions {
+    final session = _activeSession;
+    final controller = widget.controller;
+    return controller.agents.isNotEmpty && !_sending && !_loadingSession &&
+        (session == null || !controller.isSessionRunning(session));
+  }
+
   Future<void> _showSessionOptions({OptionKind initial = OptionKind.model}) async {
     final controller = widget.controller;
     final host = controller.hostConfig;
@@ -1507,13 +1514,14 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
 
     final activeApprovals = active != null ? c.approvalsFor(active.id) : c.pendingApprovals;
     final activeRunning = active != null && c.isSessionRunning(active);
+    final inSideChat = active?.attachedToThreadId != null;
     final hasBgRunning = c.runningSessionCount > (activeRunning ? 1 : 0);
     final hasUnread = c.unreadSessionCount > 0;
 
     final mainScaffold = Scaffold(
       key: _chatScaffold,
       endDrawerEnableOpenDragGesture: false,
-      endDrawer: Drawer(
+      endDrawer: !_hasSideChats ? null : Drawer(
         width: drawerWidth,
         child: SafeArea(child: _sideChatPanel(context)),
       ),
@@ -1538,6 +1546,8 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
             final current = _effectiveAgentId;
             final software = c.agents.where((a) => a.id == current).firstOrNull?.displayName;
             final host = c.hostConfig?.id;
+            final draftKey = _currentDraftKey();
+            final draft = active == null ? _draftOptions[draftKey] : null;
             final action = await showModalBottomSheet<String>(
               context: context,
               showDragHandle: true,
@@ -1550,11 +1560,20 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
                 project: selectedWs?.title,
                 path: active?.cwd ?? selectedWs?.path,
                 allowSwitch: c.agents.isNotEmpty,
+                allowOptions: _canEditOptions,
+                draftModel: draft?[OptionKind.model]?.label,
+                draftPermission: draft?[OptionKind.permission]?.label,
               ),
             );
             if (!mounted || host != c.hostConfig?.id || _activeSessionId != active?.id) return;
             if (action == 'agent') await _showAgentPicker();
             if (action == 'project') await _showProjectPicker();
+            if (action == 'model' || action == 'permission') {
+              if (draftKey != _currentDraftKey() || !_canEditOptions) return;
+              await _showSessionOptions(
+                initial: action == 'model' ? OptionKind.model : OptionKind.permission,
+              );
+            }
           },
           child: Row(
           children: [
@@ -1572,9 +1591,7 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Text(
-                    active?.attachedToThreadId != null && !active!.title.startsWith('侧边聊天')
-                        ? '侧聊 · ${active.title}'
-                        : active?.title ?? '新对话',
+                    active?.title ?? '新对话',
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
@@ -1596,33 +1613,18 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
         ),
         actions: [
           if (_hasSideChats)
-            Tooltip(
-              message: '侧边聊天',
-              child: TextButton(
-                style: TextButton.styleFrom(minimumSize: const Size(44, 44), padding: EdgeInsets.zero),
-                onPressed: _openSideChats,
-                child: const Text('侧聊'),
-              ),
+            IconButton(
+              tooltip: '侧边聊天',
+              isSelected: inSideChat,
+              color: inSideChat ? scheme.primary : null,
+              icon: const _SideChatIcon(),
+              onPressed: _openSideChats,
             ),
-          IconButton(
-            tooltip: '模型与对话权限',
-            icon: Badge(
-              isLabelVisible: active == null && (_draftOptions[_currentDraftKey()]?.isNotEmpty ?? false),
-              child: const Icon(Icons.tune_rounded),
-            ),
-            onPressed: c.agents.isEmpty || _sending || activeRunning || _loadingSession ? null : _showSessionOptions,
-          ),
           if (activeRunning)
             IconButton(
               tooltip: '停止生成',
               icon: const Icon(Icons.stop_circle_outlined),
               onPressed: () => c.cancelSession(active),
-            ),
-          if (active != null)
-            IconButton(
-              tooltip: '新对话',
-              icon: const Icon(Icons.add_comment_outlined),
-              onPressed: () => _startNewChat(),
             ),
         ],
       ),
@@ -3936,6 +3938,28 @@ class _CompactCollapsibleBlockState extends State<_CompactCollapsibleBlock> {
           ),
           if (_expanded) widget.child,
         ],
+      ),
+    );
+  }
+}
+
+class _SideChatIcon extends StatelessWidget {
+  const _SideChatIcon();
+
+  @override
+  Widget build(BuildContext context) {
+    final edge = BorderSide(color: IconTheme.of(context).color!, width: 1.6);
+    return Container(
+      width: 18,
+      height: 18,
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(2.5),
+        border: Border(
+          top: edge,
+          bottom: edge,
+          left: edge,
+          right: edge.copyWith(width: 6),
+        ),
       ),
     );
   }

@@ -38,20 +38,27 @@ class _Sink implements WebSocketSink {
 }
 
 class _Channel implements WebSocketChannel {
+  _Channel({Future<void>? ready}) : ready = ready ?? Future.value();
+
   final input = StreamController<dynamic>();
   @override
   final _Sink sink = _Sink();
   @override
   Stream<dynamic> get stream => input.stream;
   @override
-  Future<void> get ready => Future.value();
+  final Future<void> ready;
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
-class _RejectedHandshake implements E2eeWsClientState {
+class _Handshake implements E2eeWsClientState {
   @override
-  Future<bool> completeServerHandshake(String rawFrame) async => false;
+  Future<bool> completeServerHandshake(String rawFrame) async => rawFrame == 'verified';
+
+  @override
+  Future<String?> openIncoming(String rawFrame) async => rawFrame == 'encrypted-list'
+      ? '{"type":"snapshot","snapshot":{"sessions":[{"id":"one","agentId":"codex"}]}}'
+      : null;
 
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
@@ -64,7 +71,7 @@ class _Client extends BridgeClient {
   final sockets = <_Channel>[];
   final attempts = <String>[];
   bool rejectFirst = false;
-  bool requireHandshake = false;
+  Future<void>? firstReady;
 
   @override
   Future<List<String>> discoverEndpointsFromRelay(String relaySecret) async => _host.endpoints;
@@ -74,9 +81,9 @@ class _Client extends BridgeClient {
   Future<(WebSocketChannel, E2eeWsClientState?)> connectWebSocket() async {
     attempts.add(config!.activeEndpoint);
     if (rejectFirst && attempts.length == 1) throw StateError('upgrade failed');
-    final ch = _Channel();
+    final ch = _Channel(ready: attempts.length == 1 ? firstReady : null);
     sockets.add(ch);
-    return (ch, requireHandshake ? _RejectedHandshake() : null);
+    return (ch, hasE2ee ? _Handshake() : null);
   }
 
   @override
@@ -88,6 +95,102 @@ class _Client extends BridgeClient {
 
 void main() {
   setUp(() => SharedPreferences.setMockInitialValues({}));
+
+  testWidgets('saved E2EE route loads the list over one verified socket without a health request', (tester) async {
+    final probes = <String>[];
+    final api = _Client(probe: (req) async {
+      probes.add(req.url.host);
+      return http.Response('{"ok":true}', 200);
+    });
+    final c = BridgeController(client: api);
+    final pending = c.connectToSavedHost(_host.copyWith(relaySecret: 'test', endpoints: []));
+    await tester.pump();
+    expect(probes, isEmpty);
+    expect(api.attempts, [_host.activeEndpoint]);
+    expect(c.isWsConnected, isFalse);
+    final resumed = c.onAppResumed();
+    api.sockets.single.input
+      ..add('verified')
+      ..add('encrypted-list');
+    await Future.wait([pending, resumed]);
+    await tester.pump();
+    expect(api.sockets, hasLength(1));
+    expect(c.isWsConnected, isTrue);
+    expect(c.sessions.single.id, 'one');
+    c.dispose();
+  });
+
+  testWidgets('a faster LAN probe wins while the previous encrypted route is still opening', (tester) async {
+    final gate = Completer<void>();
+    final probes = <String>[];
+    final api = _Client(probe: (req) async {
+      probes.add(req.url.host);
+      return http.Response('{"ok":true}', 200);
+    })..firstReady = gate.future;
+    final c = BridgeController(client: api);
+    final pending = c.connectToSavedHost(_host.copyWith(relaySecret: 'test'));
+    await tester.pump();
+    expect(probes, ['lan.test']);
+    expect(api.attempts, _host.endpoints);
+    api.sockets.last.input.add('verified');
+    await pending;
+    gate.complete();
+    await tester.pump();
+    expect(api.sockets.first.sink.closed.isCompleted, isTrue);
+    expect(api.sockets.first.input.hasListener, isFalse);
+    expect(c.hostConfig?.activeEndpoint, _host.endpoints.last);
+    expect(c.isWsConnected, isTrue);
+    c.dispose();
+  });
+
+  testWidgets('an upgrade failure falls back in the same attempt without waiting for retry', (tester) async {
+    final api = _Client()..rejectFirst = true;
+    final c = BridgeController(client: api);
+    final pending = c.connectToSavedHost(_host.copyWith(relaySecret: 'test'));
+    await tester.pump();
+    expect(api.attempts, _host.endpoints);
+    api.sockets.single.input.add('verified');
+    await pending;
+    expect(c.isWsConnected, isTrue);
+    c.dispose();
+  });
+
+  testWidgets('a cancelled direct upgrade cannot attach a socket after disconnect', (tester) async {
+    final gate = Completer<void>();
+    final api = _Client()..firstReady = gate.future;
+    final c = BridgeController(client: api);
+    final pending = c.connectToSavedHost(_host.copyWith(relaySecret: 'test', endpoints: []));
+    await tester.pump();
+    await c.disconnect();
+    gate.complete();
+    await pending;
+    expect(api.sockets.single.sink.closed.isCompleted, isTrue);
+    expect(api.config, isNull);
+    expect(c.status, ConnectionStatus.disconnected);
+    c.dispose();
+  });
+
+  testWidgets('a stalled direct upgrade times out before encrypted USB fallback', (tester) async {
+    final gate = Completer<void>();
+    final api = _Client(probe: (req) async {
+      if (req.url.host == '127.0.0.1') return http.Response('{"ok":true}', 200);
+      return http.Response('', 503);
+    })..firstReady = gate.future;
+    final c = BridgeController(client: api);
+    final pending = c.connectToSavedHost(_host.copyWith(relaySecret: 'test'));
+    await tester.pump();
+    expect(api.attempts, [_host.activeEndpoint]);
+    await tester.pump(const Duration(milliseconds: 7500));
+    expect(api.attempts, [_host.activeEndpoint, 'http://127.0.0.1:19528']);
+    expect(api.sockets.first.sink.closed.isCompleted, isTrue);
+    expect(c.isWsConnected, isFalse);
+    api.sockets.last.input.add('verified');
+    await pending;
+    gate.complete();
+    await tester.pump();
+    expect(c.isWsConnected, isTrue);
+    c.dispose();
+  });
 
   testWidgets('workspace order from one agent preserves other agents with identical IDs', (tester) async {
     final api = _Client();
@@ -189,10 +292,10 @@ void main() {
     c.dispose();
   });
 
-  testWidgets('a slow connection requires an authenticated handshake before going online', (tester) async {
-    final api = _Client()..requireHandshake = true;
+  testWidgets('a direct upgrade requires an authenticated handshake before going online', (tester) async {
+    final api = _Client();
     final c = BridgeController(client: api);
-    final attempt = c.connectToSavedHost(_host);
+    final attempt = c.connectToSavedHost(_host.copyWith(relaySecret: 'test', endpoints: []));
     await tester.pump();
     expect(c.isWsConnected, isFalse);
     final socket = api.sockets.single;
@@ -259,6 +362,21 @@ void main() {
     expect(c.lastError, contains('HTTPS'));
     expect(c.lastError, isNot(contains('.test')));
     expect(api.sockets, isEmpty);
+    c.dispose();
+  });
+
+  testWidgets('a failed direct TLS upgrade closes the socket and hides the signed URL', (tester) async {
+    final gate = Completer<void>();
+    final api = _Client(probe: (_) async => http.Response('', 503))..firstReady = gate.future;
+    final c = BridgeController(client: api);
+    final pending = c.connectToSavedHost(_host.copyWith(relaySecret: 'test'));
+    await tester.pump();
+    gate.completeError(WebSocketChannelException.from(const HandshakeException('reset wss://primary.test')));
+    await pending;
+    expect(api.sockets.single.sink.closed.isCompleted, isTrue);
+    expect(c.lastError, contains('HTTPS'));
+    expect(c.lastError, isNot(contains('.test')));
+    expect(c.isWsConnected, isFalse);
     c.dispose();
   });
 }

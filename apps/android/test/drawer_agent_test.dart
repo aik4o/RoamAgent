@@ -46,6 +46,9 @@ class _Choices extends BridgeClient {
           'provider': agentId,
         },
       ],
+      'permissions': [
+        {'value': 'read-only', 'name': '只读'},
+      ],
     });
   }
 }
@@ -234,12 +237,19 @@ void main() {
     }
 
     final close = find.byTooltip('关闭侧边聊天');
+    final sideChats = find.byWidgetPredicate(
+      (widget) => widget is IconButton && widget.tooltip == '侧边聊天',
+    );
     final menu = find.byTooltip('项目与对话列表');
     final input = find.byType(EditableText);
     const center = Offset(215, 360);
     await tap(menu);
     await tap(find.text('Original conversation'));
-    await tap(find.text('侧聊'));
+    expect(find.text('侧聊'), findsNothing);
+    expect(find.byTooltip('新对话'), findsNothing);
+    expect(find.byIcon(Icons.add_comment_outlined), findsNothing);
+    expect(tester.widget<IconButton>(sideChats).isSelected, isFalse);
+    await tap(sideChats);
     expect(find.textContaining('更新 RoamAgent'), findsOneWidget);
     expect(client.sideCalls, isEmpty);
     await tap(close);
@@ -252,9 +262,11 @@ void main() {
     expect(client.sideCalls, ['codex/original/false']);
     await tap(find.text('existing side'));
     expect(close, findsNothing);
-    expect(find.text('侧聊 · existing side'), findsOneWidget);
-    await tap(find.text('侧聊'));
+    expect(find.text('existing side'), findsOneWidget);
+    expect(tester.widget<IconButton>(sideChats).isSelected, isTrue);
+    await tap(sideChats);
     await tap(find.text('返回主对话'));
+    expect(tester.widget<IconButton>(sideChats).isSelected, isFalse);
     expect(tester.widget<EditableText>(input).controller.text, 'unsent');
     await swipe(center, const Offset(-25, 0));
     expect(close, findsNothing);
@@ -264,10 +276,14 @@ void main() {
     expect(client.sideCalls.last, 'codex/original/false');
     expect(close, findsNothing);
     expect(find.text('最近对话'), findsNothing);
-    await tap(find.text('侧聊'));
+    await tap(sideChats);
     await tap(find.text('新建侧边聊天'));
     expect(client.sideCalls.last, 'codex/original/true');
-    expect(find.text('侧聊 · created side'), findsOneWidget);
+    expect(find.text('created side'), findsOneWidget);
+    expect(tester.widget<IconButton>(sideChats).isSelected, isTrue);
+    await tap(menu);
+    await tap(find.text('新对话'));
+    expect(find.widgetWithText(AppBar, '新对话'), findsOneWidget);
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pumpAndSettle();
     controller.dispose();
@@ -307,7 +323,7 @@ void main() {
     await tester.tapAt(const Offset(345, 380));
     await tester.pumpAndSettle();
     client.acceptSnapshot({'features': ['codex-side-chats']});
-    final button = find.text('侧聊');
+    final button = find.byTooltip('侧边聊天');
     await tap(button);
     expect(find.textContaining('更新 RoamAgent'), findsOneWidget);
     await tap(find.byTooltip('关闭侧边聊天'));
@@ -317,7 +333,8 @@ void main() {
     await tester.pumpAndSettle();
     expect(client.sideCalls, ['antigravity/original/false']);
     await tap(find.text('existing side'));
-    expect(find.text('侧聊 · existing side'), findsOneWidget);
+    expect(find.text('existing side'), findsOneWidget);
+    expect(find.byTooltip('新对话'), findsNothing);
     expect(tester.widget<EditableText>(input).controller.text, isEmpty);
     await tester.enterText(input, 'side draft');
     await tap(button);
@@ -334,7 +351,7 @@ void main() {
     await tap(button);
     await tap(find.text('新建侧边聊天'));
     expect(client.sideCalls.last, 'antigravity/original/true');
-    expect(find.text('侧聊 · created side'), findsOneWidget);
+    expect(find.text('created side'), findsOneWidget);
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pumpAndSettle();
     controller.dispose();
@@ -371,8 +388,16 @@ void main() {
         await tester.pumpAndSettle();
       }
 
+      final details = find.descendant(
+        of: find.byType(AppBar),
+        matching: find.byIcon(Icons.expand_more_rounded),
+      );
       Future<void> options(String expected, {bool select = false}) async {
-        await tap(find.byTooltip('模型与对话权限'));
+        final requests = client.targets.length;
+        await tap(details);
+        expect(find.text('对话详情'), findsOneWidget);
+        expect(client.targets, hasLength(requests));
+        await tap(find.text('模型与思考强度'));
         expect(client.targets.last, expected);
         if (select) await tap(find.text('gpt-6.3-astra'));
         expect(
@@ -385,9 +410,19 @@ void main() {
 
       final input = find.byType(EditableText);
       String draft() => tester.widget<EditableText>(input).controller.text;
+      expect(find.byIcon(Icons.tune_rounded), findsNothing);
       await tester.enterText(input, 'codex draft');
       await options('codex/null', select: true);
+      await tap(details);
+      expect(find.text('首条消息使用 · gpt-6.3-astra'), findsOneWidget);
+      await tap(find.text('对话权限'));
+      expect(client.targets.last, 'codex/null');
+      expect(find.text('只读'), findsOneWidget);
+      await tester.tapAt(const Offset(20, 20));
+      await tester.pumpAndSettle();
       await choose('DeepSeek');
+      expect(find.byTooltip('侧边聊天'), findsNothing);
+      expect(find.byType(EndDrawerButton), findsNothing);
       expect(draft(), isEmpty);
       await options('deepseek-harness/null');
       await tester.enterText(input, 'DSH draft');

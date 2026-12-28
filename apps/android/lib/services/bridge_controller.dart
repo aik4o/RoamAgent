@@ -358,11 +358,20 @@ class BridgeController extends ChangeNotifier {
 
   Future<void> _connect(PairedHostConfig cfg, int gen) async {
     PairedHostConfig? resolved;
+    BridgeSocket? upgraded;
     try {
-      resolved = await client.resolveReachableEndpoint(cfg, failedUpgrades: _failedUpgrades);
-      if (_manualDisconnect || gen != _connectGen) return;
+      client.setConfig(cfg);
+      resolved = await client.resolveReachableEndpoint(
+        cfg,
+        failedUpgrades: _failedUpgrades,
+        onUpgrade: (socket) => upgraded = socket,
+      );
+      if (_manualDisconnect || gen != _connectGen) {
+        if (upgraded != null) unawaited(BridgeClient.closeSocket(upgraded!.$1));
+        return;
+      }
       client.setConfig(resolved);
-      await _openWebSocket(gen, resolved);
+      await _openWebSocket(gen, resolved, upgraded);
     } catch (e) {
       if (_manualDisconnect || gen != _connectGen) return;
       if (resolved == null) {
@@ -375,8 +384,8 @@ class BridgeController extends ChangeNotifier {
     }
   }
 
-  Future<void> _openWebSocket(int gen, PairedHostConfig resolved) async {
-    final (ch, e2eeState) = await client.connectWebSocket();
+  Future<void> _openWebSocket(int gen, PairedHostConfig resolved, BridgeSocket? upgraded) async {
+    final (ch, e2eeState) = upgraded ?? await client.connectWebSocket();
     if (_manualDisconnect || gen != _connectGen) {
       unawaited(_releaseSocket(null, ch));
       return;
@@ -394,7 +403,7 @@ class BridgeController extends ChangeNotifier {
       _scheduleReconnect(gen);
     }
 
-    await ch.ready.timeout(const Duration(seconds: 12));
+    if (upgraded == null) await ch.ready.timeout(const Duration(seconds: 12));
     if (_manualDisconnect || gen != _connectGen) return;
     if (e2eeState == null) handshake.complete();
     _wsSub = ch.stream.listen(
@@ -546,9 +555,7 @@ class BridgeController extends ChangeNotifier {
     try {
       await sub?.cancel().timeout(const Duration(seconds: 1));
     } catch (_) {}
-    try {
-      await ch?.sink.close().timeout(const Duration(seconds: 1));
-    } catch (_) {}
+    if (ch != null) await BridgeClient.closeSocket(ch);
   }
 
   void _sendWs(Map<String, dynamic> payload) {

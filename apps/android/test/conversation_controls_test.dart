@@ -83,6 +83,7 @@ void main() {
                 software: 'Claude Code',
                 path: path,
                 allowSwitch: true,
+                allowOptions: false,
               ),
             ),
           ),
@@ -97,6 +98,12 @@ void main() {
       ]) {
         expect(find.text(text), findsOneWidget);
       }
+      for (final label in ['模型与思考强度', '对话权限']) {
+        final row = find.widgetWithText(ListTile, label);
+        await tester.ensureVisible(row);
+        expect(tester.widget<ListTile>(row).enabled, isFalse);
+      }
+      expect(find.text('切换'), findsNWidgets(2));
       expect(tester.takeException(), isNull);
     },
   );

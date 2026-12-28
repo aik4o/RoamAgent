@@ -57,10 +57,13 @@ class ConversationDetails extends StatelessWidget {
     this.project,
     this.path,
     required this.allowSwitch,
+    required this.allowOptions,
+    this.draftModel,
+    this.draftPermission,
   });
   final String title, host, software;
-  final String? project, path;
-  final bool allowSwitch;
+  final String? project, path, draftModel, draftPermission;
+  final bool allowSwitch, allowOptions;
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
@@ -109,6 +112,19 @@ class ConversationDetails extends StatelessWidget {
         ],
       ),
     );
+    Widget option(IconData icon, String label, String action, String? draft) =>
+        ListTile(
+          contentPadding: EdgeInsets.zero,
+          minLeadingWidth: 21,
+          horizontalTitleGap: 14,
+          leading: Icon(icon, size: 21),
+          iconColor: theme.colorScheme.primary,
+          title: Text(label),
+          subtitle: draft == null ? null : Text('首条消息使用 · $draft'),
+          trailing: const Icon(Icons.chevron_right_rounded),
+          enabled: allowOptions,
+          onTap: allowOptions ? () => Navigator.pop(context, action) : null,
+        );
     return SafeArea(
       top: false,
       child: SingleChildScrollView(
@@ -145,6 +161,9 @@ class ConversationDetails extends StatelessWidget {
               detail: path,
               action: 'project',
             ),
+            const Divider(height: 20),
+            option(Icons.auto_awesome_outlined, '模型与思考强度', 'model', draftModel),
+            option(Icons.shield_outlined, '对话权限', 'permission', draftPermission),
           ],
         ),
       ),

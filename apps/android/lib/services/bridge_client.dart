@@ -10,6 +10,8 @@ import '../models/chat_file.dart';
 import '../models/session_options.dart';
 import 'e2ee_v2.dart';
 
+typedef BridgeSocket = (WebSocketChannel, E2eeWsClientState?);
+
 class BridgeApiException implements Exception {
   final int statusCode;
   final String message;
@@ -264,8 +266,10 @@ class BridgeClient {
 
   Future<String?> _probeEndpointsParallel(
     List<String> candidates,
-    void Function() onTlsFailure,
-  ) async {
+    void Function() onTlsFailure, {
+    String? activeEndpoint,
+    void Function(BridgeSocket)? onUpgrade,
+  }) async {
     if (candidates.isEmpty) return null;
     final winner = Completer<String?>();
     var remaining = candidates.length;
@@ -274,6 +278,23 @@ class BridgeClient {
       () async {
         try {
           final timeout = Duration(milliseconds: ep.startsWith('https://') ? 7500 : 2500);
+          // A successful upgrade is itself a reachability check. Only the
+          // winning socket is handed to the controller for E2EE verification.
+          if (ep == activeEndpoint && onUpgrade != null) {
+            final socket = await connectWebSocket();
+            var handedOff = false;
+            try {
+              await socket.$1.ready.timeout(timeout);
+              if (!winner.isCompleted) {
+                onUpgrade(socket);
+                handedOff = true;
+                winner.complete(ep);
+              }
+            } finally {
+              if (!handedOff) unawaited(closeSocket(socket.$1));
+            }
+            return;
+          }
           final res = await _http
               .get(Uri.parse('$ep/api/v1/health'), headers: _tunnelHeaders)
               .timeout(timeout);
@@ -286,6 +307,8 @@ class BridgeClient {
           }
         } on HandshakeException {
           onTlsFailure();
+        } on WebSocketChannelException catch (e) {
+          if (e.inner is HandshakeException) onTlsFailure();
         } catch (_) {
           // Ignore unreachable or non-JSON splash endpoints
         } finally {
@@ -305,6 +328,7 @@ class BridgeClient {
   Future<PairedHostConfig> resolveReachableEndpoint(
     PairedHostConfig cfg, {
     Set<String> failedUpgrades = const {},
+    void Function(BridgeSocket)? onUpgrade,
   }) async {
     var tlsFailure = false;
     void markTlsFailure() => tlsFailure = true;
@@ -322,7 +346,12 @@ class BridgeClient {
     }
 
     var mergedEndpoints = [...cfg.endpoints];
-    String? reachable = await _probeEndpointsParallel(wirelessCandidates, markTlsFailure);
+    String? reachable = await _probeEndpointsParallel(
+      wirelessCandidates,
+      markTlsFailure,
+      activeEndpoint: cfg.activeEndpoint.replaceAll(RegExp(r'/+$'), ''),
+      onUpgrade: identical(cfg, _config) && hasE2ee ? onUpgrade : null,
+    );
 
     // If saved wireless endpoints failed (e.g. tunnel rotated or PC rebooted), query encrypted relay
     if (reachable == null && cfg.relaySecret.isNotEmpty) {
@@ -361,7 +390,13 @@ class BridgeClient {
     );
   }
 
-  Future<(WebSocketChannel, E2eeWsClientState?)> connectWebSocket() async {
+  static Future<void> closeSocket(WebSocketChannel ch) async {
+    try {
+      await ch.sink.close().timeout(const Duration(seconds: 1));
+    } catch (_) {}
+  }
+
+  Future<BridgeSocket> connectWebSocket() async {
     final cfg = _requireConfig();
     final base = Uri.parse(cfg.activeEndpoint);
     final wsScheme = base.scheme == 'https' ? 'wss' : 'ws';

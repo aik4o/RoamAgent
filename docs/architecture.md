@@ -50,8 +50,8 @@ flowchart LR
 - 对长音频按静音停顿切分为 ≤14 秒窗口分段识别并附带 CTC 重复崩塌保护，移除易产生卡顿重复的流式模型与外部 LLM 润色，不落盘任何语音文本日志。
 
 ### 5. Android 移动端（`apps/android`）
-- **通信与加密**：[`bridge_client.dart`](../apps/android/lib/services/bridge_client.dart)、[`e2ee_v2.dart`](../apps/android/lib/services/e2ee_v2.dart) 与 [`bridge_controller.dart`](../apps/android/lib/services/bridge_controller.dart) 负责多主机持久化、寻址重连和 E2EE v2 握手。无线失败后可用已转发的 USB 加密端口 19528。
-- [聊天与侧边栏](../apps/android/lib/screens/workspace_home_screen.dart)左滑或点顶部“侧聊”查看侧边聊天，右滑查看按最近更新排序的项目与最近对话。提供详情、分页、工具折叠、提问、草稿、附件和 `/` 命令。
+- **通信与加密**：[`bridge_client.dart`](../apps/android/lib/services/bridge_client.dart)、[`e2ee_v2.dart`](../apps/android/lib/services/e2ee_v2.dart) 与 [`bridge_controller.dart`](../apps/android/lib/services/bridge_controller.dart) 保存主机，直连上次的 E2EE v2 无线地址并探测备选。无线失败后可用已转发的 USB 加密端口 19528。
+- [聊天页](../apps/android/lib/screens/workspace_home_screen.dart)左滑或点分栏图标查看侧边聊天，右滑查看按最近更新排序的项目与对话。点标题进详情设置模型、思考强度和权限。支持分页、工具折叠、提问、草稿、附件和 `/` 命令。
 - [设置](../apps/android/lib/screens/settings_screen.dart)管理主机、线路和 ASR，二级页选择默认 Agent 和连接方式。[更新器](../apps/android/lib/services/app_updater.dart)检查 GitHub Release。
 
 ### 6. 版本发布与兼容

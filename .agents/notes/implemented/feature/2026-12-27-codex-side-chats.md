@@ -8,7 +8,7 @@ Status: implemented
 
 ## Decision
 
-[聊天页](../../../../apps/android/lib/screens/workspace_home_screen.dart)向左滑或点顶部“侧聊”打开右侧面板，向右滑保留项目列表。按[后续要求](2026-12-28-antigravity-side-chats.md)，左侧栏只保留项目和最近对话，在列表上左滑只收起左栏。没有主对话或主机不支持时给出提示。[右侧面板](../../../../apps/android/lib/screens/side_chats.dart)继续按加密配对和主机能力加载。打开或刷新时只查询所选主对话。点击切换沿用原对话的订阅、发送、草稿和设置流程。侧边聊天内可返回主对话，新建也始终以主对话为来源。
+[聊天页](../../../../apps/android/lib/screens/workspace_home_screen.dart)向左滑或点顶部分栏图标打开右侧面板，向右滑保留项目列表。按[后续要求](2026-12-28-antigravity-side-chats.md)，左侧栏只保留项目和最近对话，在列表上左滑只收起左栏。没有主对话或主机不支持时给出提示。[右侧面板](../../../../apps/android/lib/screens/side_chats.dart)继续按加密配对和主机能力加载。打开或刷新时只查询所选主对话。点击切换沿用原对话的订阅、发送、草稿和设置流程。侧边聊天内可返回主对话，新建也始终以主对话为来源。
 
 [Codex 适配器](../../../../crates/bridge-hub/src/codex_adapter/side_chats.rs)按 `attachedToThreadId` 分页，核对来源和主对话可见性，独立缓存，不更改普通快照。新建前检查运行时版本和分页历史，调用带 `attachToSource` 的 `thread/fork`，核对返回的归属。传入原生读回的模型和思考强度，避免运行时改用全局默认模型。不同对话不复制权限或根据手机缓存推测 Fast。创建回执丢失时不自动重试。手机重连时重新查询当前侧边聊天的归属。
 
