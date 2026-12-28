@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io' show HandshakeException;
 import 'dart:typed_data';
 import 'package:http/http.dart' as http;
 import 'package:web_socket_channel/io.dart';
@@ -261,7 +262,10 @@ class BridgeClient {
     }
   }
 
-  Future<String?> _probeEndpointsParallel(List<String> candidates) async {
+  Future<String?> _probeEndpointsParallel(
+    List<String> candidates,
+    void Function() onTlsFailure,
+  ) async {
     if (candidates.isEmpty) return null;
     final winner = Completer<String?>();
     var remaining = candidates.length;
@@ -280,6 +284,8 @@ class BridgeClient {
               return;
             }
           }
+        } on HandshakeException {
+          onTlsFailure();
         } catch (_) {
           // Ignore unreachable or non-JSON splash endpoints
         } finally {
@@ -296,8 +302,13 @@ class BridgeClient {
   /// Probe wireless endpoints first (so plugging/unplugging USB never interrupts wireless),
   /// automatically falling back to encrypted relay discovery if the tunnel URL rotated,
   /// and finally loopback USB only if no wireless route is reachable.
-  Future<PairedHostConfig> resolveReachableEndpoint(PairedHostConfig cfg) async {
-    final seen = <String>{};
+  Future<PairedHostConfig> resolveReachableEndpoint(
+    PairedHostConfig cfg, {
+    Set<String> failedUpgrades = const {},
+  }) async {
+    var tlsFailure = false;
+    void markTlsFailure() => tlsFailure = true;
+    final seen = <String>{...failedUpgrades};
     final wirelessCandidates = <String>[];
     final loopbackCandidates = <String>[];
     for (final raw in [cfg.activeEndpoint, ...cfg.endpoints]) {
@@ -311,14 +322,14 @@ class BridgeClient {
     }
 
     var mergedEndpoints = [...cfg.endpoints];
-    String? reachable = await _probeEndpointsParallel(wirelessCandidates);
+    String? reachable = await _probeEndpointsParallel(wirelessCandidates, markTlsFailure);
 
     // If saved wireless endpoints failed (e.g. tunnel rotated or PC rebooted), query encrypted relay
     if (reachable == null && cfg.relaySecret.isNotEmpty) {
       final fresh = await discoverEndpointsFromRelay(cfg.relaySecret);
       if (fresh.isNotEmpty) {
-        final freshWireless = fresh.where((e) => !isLoopbackEndpoint(e)).toList();
-        reachable = await _probeEndpointsParallel(freshWireless);
+        final freshWireless = fresh.where((e) => !isLoopbackEndpoint(e) && seen.add(e)).toList();
+        reachable = await _probeEndpointsParallel(freshWireless, markTlsFailure);
         if (reachable != null) {
           mergedEndpoints = <String>[
             ...fresh,
@@ -328,20 +339,26 @@ class BridgeClient {
       }
     }
 
-    // Last-resort fallback to USB loopback if present
-    reachable ??= await _probeEndpointsParallel(loopbackCandidates);
-
+    // A wireless pairing need not contain a loopback address. An explicitly
+    // forwarded Hub tunnel port accepts only E2EE v2, even over USB.
+    const usb = 'http://127.0.0.1:19528';
+    if (cfg.token.isNotEmpty && cfg.relaySecret.isNotEmpty && seen.add(usb)) {
+      loopbackCandidates.add(usb);
+    }
+    reachable ??= await _probeEndpointsParallel(loopbackCandidates, markTlsFailure);
+    if (reachable == null && tlsFailure) {
+      throw const BridgeApiException(503, '公网 HTTPS 握手失败');
+    }
     if (reachable == null) {
-      throw Exception('无法连接到主机 ${cfg.hostName}（请检查电脑是否开机联网）');
+      throw const BridgeApiException(503, '暂时没有可用线路，请检查网络或电脑状态');
     }
 
-    final next = cfg.copyWith(
+    // Only the current controller attempt may install the resolved route.
+    return cfg.copyWith(
       activeEndpoint: reachable,
       endpoints: mergedEndpoints,
       lastConnectedAt: DateTime.now().millisecondsSinceEpoch,
     );
-    _config = next;
-    return next;
   }
 
   Future<(WebSocketChannel, E2eeWsClientState?)> connectWebSocket() async {

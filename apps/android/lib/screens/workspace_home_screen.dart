@@ -1640,7 +1640,7 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
                     Expanded(
                       child: Text(
                         c.status == ConnectionStatus.reconnecting
-                            ? '正在自动重连 $hostName...'
+                            ? '${c.lastError ?? "连接中断"}，正在重连 $hostName…'
                             : '与 $hostName 已断开',
                         style: TextStyle(fontSize: 12, color: scheme.onErrorContainer),
                       ),

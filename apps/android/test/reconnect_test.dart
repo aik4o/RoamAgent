@@ -1,0 +1,251 @@
+import 'dart:async';
+import 'dart:io';
+
+import 'package:agent_bridge_android/models/bridge_models.dart';
+import 'package:agent_bridge_android/services/bridge_client.dart';
+import 'package:agent_bridge_android/services/bridge_controller.dart';
+import 'package:agent_bridge_android/services/e2ee_v2.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:web_socket_channel/web_socket_channel.dart';
+
+const _host = PairedHostConfig(
+  id: 'pc',
+  hostName: 'pc',
+  token: 'test',
+  activeEndpoint: 'https://primary.test',
+  endpoints: ['https://primary.test', 'https://lan.test'],
+);
+
+class _Sink implements WebSocketSink {
+  final sent = <dynamic>[];
+  final closed = Completer<void>();
+  bool hang = false;
+
+  @override
+  void add(dynamic data) => sent.add(data);
+
+  @override
+  Future<void> close([int? code, String? reason]) {
+    if (!hang && !closed.isCompleted) closed.complete();
+    return closed.future;
+  }
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class _Channel implements WebSocketChannel {
+  final input = StreamController<dynamic>();
+  @override
+  final _Sink sink = _Sink();
+  @override
+  Stream<dynamic> get stream => input.stream;
+  @override
+  Future<void> get ready => Future.value();
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class _RejectedHandshake implements E2eeWsClientState {
+  @override
+  Future<bool> completeServerHandshake(String rawFrame) async => false;
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class _Client extends BridgeClient {
+  _Client({Future<http.Response> Function(http.Request)? probe})
+      : super(httpClient: MockClient(probe ?? (_) async => http.Response('{"ok":true}', 200)));
+
+  final sockets = <_Channel>[];
+  final attempts = <String>[];
+  bool rejectFirst = false;
+  bool requireHandshake = false;
+
+  @override
+  Future<List<String>> discoverEndpointsFromRelay(String relaySecret) async => _host.endpoints;
+  Future<Map<String, dynamic>> Function()? snapshot;
+
+  @override
+  Future<(WebSocketChannel, E2eeWsClientState?)> connectWebSocket() async {
+    attempts.add(config!.activeEndpoint);
+    if (rejectFirst && attempts.length == 1) throw StateError('upgrade failed');
+    final ch = _Channel();
+    sockets.add(ch);
+    return (ch, requireHandshake ? _RejectedHandshake() : null);
+  }
+
+  @override
+  Future<Map<String, dynamic>> fetchSnapshot() async => snapshot == null ? {} : await snapshot!();
+
+  @override
+  Future<List<HostAgentInfo>> fetchHostAgents() async => [];
+}
+
+void main() {
+  setUp(() => SharedPreferences.setMockInitialValues({}));
+
+  testWidgets('resume during startup shares the same pending connection', (tester) async {
+    final gate = Completer<void>();
+    var probes = 0;
+    final api = _Client(probe: (_) async {
+      probes++;
+      await gate.future;
+      return http.Response('{"ok":true}', 200);
+    });
+    final c = BridgeController(client: api);
+    final initial = c.connectToSavedHost(_host);
+    await tester.pump();
+    final resumed = c.onAppResumed();
+    await tester.pump();
+    gate.complete();
+    await Future.wait([initial, resumed]);
+    await tester.pump(const Duration(seconds: 4));
+    expect(probes, 2);
+    expect(c.isWsConnected, isTrue);
+    c.dispose();
+  });
+
+  testWidgets('a responsive socket survives a failed resume snapshot', (tester) async {
+    final api = _Client();
+    final c = BridgeController(client: api);
+    await c.connectToSavedHost(_host);
+    final pending = Completer<Map<String, dynamic>>();
+    api.snapshot = () => pending.future;
+    final resume = c.onAppResumed();
+    api.sockets.first.input.add('{"type":"pong"}');
+    await tester.pump();
+    pending.completeError(TimeoutException('snapshot timeout'));
+    await resume;
+    api.snapshot = null;
+    await tester.pump(const Duration(seconds: 12));
+    expect(c.isWsConnected, isTrue);
+    expect(api.sockets, hasLength(1));
+    c.dispose();
+  });
+
+  testWidgets('an idle broken socket cannot hold the next connection open', (tester) async {
+    final api = _Client();
+    final c = BridgeController(client: api);
+    await c.connectToSavedHost(_host);
+    final old = api.sockets.single;
+    old.sink.hang = true;
+    await c.onAppResumed();
+    await tester.pump(const Duration(seconds: 10));
+    await tester.pump(const Duration(seconds: 2));
+    old.sink.closed.complete();
+    await tester.pump(const Duration(seconds: 4));
+    expect(c.isWsConnected, isTrue);
+    expect(api.sockets, hasLength(2));
+    c.dispose();
+  });
+
+  testWidgets('a healthy HTTP endpoint that fails upgrade yields to another route', (tester) async {
+    final api = _Client()..rejectFirst = true;
+    final c = BridgeController(client: api);
+    await c.connectToSavedHost(_host);
+    await tester.pump(const Duration(seconds: 1));
+    await tester.pump(const Duration(seconds: 4));
+    expect(api.attempts, ['https://primary.test', 'https://lan.test']);
+    expect(c.isWsConnected, isTrue);
+    c.dispose();
+  });
+
+  testWidgets('late discovery cannot replace a newly selected host', (tester) async {
+    final gate = Completer<void>();
+    final api = _Client(probe: (req) async {
+      if (req.url.host != 'other.test') await gate.future;
+      return http.Response('{"ok":true}', 200);
+    });
+    final c = BridgeController(client: api);
+    final old = c.connectToSavedHost(_host);
+    await tester.pump();
+    await c.connectToSavedHost(const PairedHostConfig(
+      id: 'other', hostName: 'other', token: 'second', activeEndpoint: 'https://other.test', endpoints: [],
+    ));
+    gate.complete();
+    await old;
+    await tester.pump(const Duration(seconds: 4));
+    expect(api.config?.id, 'other');
+    expect(c.hostConfig?.id, 'other');
+    expect(api.attempts, ['https://other.test']);
+    c.dispose();
+  });
+
+  testWidgets('a slow connection requires an authenticated handshake before going online', (tester) async {
+    final api = _Client()..requireHandshake = true;
+    final c = BridgeController(client: api);
+    final attempt = c.connectToSavedHost(_host);
+    await tester.pump();
+    expect(c.isWsConnected, isFalse);
+    final socket = api.sockets.single;
+    socket.input.add('{"type":"snapshot","snapshot":{"features":["attachments"]}}');
+    await attempt;
+    expect(c.status, ConnectionStatus.reconnecting);
+    expect(c.lastError, contains('握手'));
+    expect(api.supports('attachments'), isNull);
+    expect(socket.sink.sent, isEmpty);
+    c.dispose();
+  });
+
+  testWidgets('one disconnect creates one retry, even when error and done both fire', (tester) async {
+    final api = _Client();
+    final c = BridgeController(client: api);
+    await c.connectToSavedHost(_host);
+    final channel = api.sockets.single;
+    channel.input.addError(StateError('closed'));
+    unawaited(channel.input.close());
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 1));
+    expect(api.attempts, hasLength(2));
+    expect(c.isWsConnected, isTrue);
+    await tester.pump(const Duration(seconds: 4));
+    c.dispose();
+  });
+
+  testWidgets('a snapshot from the previous connection never overwrites the active host', (tester) async {
+    final api = _Client();
+    final c = BridgeController(client: api);
+    await c.connectToSavedHost(_host);
+    final response = Completer<Map<String, dynamic>>();
+    api.snapshot = () => response.future;
+    final refresh = c.onAppResumed();
+    await c.connectToSavedHost(const PairedHostConfig(
+      id: 'second', hostName: 'second', token: 'second', activeEndpoint: 'https://other.test', endpoints: [],
+    ));
+    response.complete({'features':['wrong-host']});
+    await refresh;
+    expect(api.supports('wrong-host'), isNull);
+    c.dispose();
+  });
+
+  test('a previously wireless E2EE pairing can use a forwarded dedicated USB port', () async {
+    final requests = <String>[];
+    final api = _Client(probe: (req) async {
+      requests.add(req.url.authority);
+      if (req.url.host == '127.0.0.1') return http.Response('{"ok":true}', 200);
+      throw const HandshakeException('reset');
+    });
+    final route = await api.resolveReachableEndpoint(_host.copyWith(relaySecret:'test'));
+    expect(route.activeEndpoint, 'http://127.0.0.1:19528');
+    expect(route.endpoints, _host.endpoints);
+    expect(requests.last, '127.0.0.1:19528');
+    requests.clear();
+    await expectLater(api.resolveReachableEndpoint(_host), throwsA(isA<BridgeApiException>()));
+    expect(requests, isNot(contains('127.0.0.1:19528')));
+  });
+
+  testWidgets('TLS reset is distinguished from an offline host without leaking URLs', (tester) async {
+    final api = _Client(probe: (req) async => throw HandshakeException('reset ${req.url}'));
+    final c = BridgeController(client: api);
+    await c.connectToSavedHost(_host);
+    expect(c.lastError, contains('HTTPS'));
+    expect(c.lastError, isNot(contains('.test')));
+    expect(api.sockets, isEmpty);
+    c.dispose();
+  });
+}

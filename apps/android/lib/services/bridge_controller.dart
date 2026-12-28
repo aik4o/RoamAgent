@@ -82,7 +82,10 @@ class BridgeController extends ChangeNotifier {
   Stream<Map<String, dynamic>> get voiceEvents => _voiceEvents.stream;
   bool get isWsConnected => _status == ConnectionStatus.connected && _channel != null;
   void sendVoiceWsFrame(Map<String, dynamic> frame) => _sendWs(frame);
-  final List<String> _pendingWsOut = <String>[];
+  Future<void>? _connecting;
+  int? _resuming;
+  Timer? _snapshotTimer;
+  final _failedUpgrades = <String>{};
   Future<void> _wsSendChain = Future<void>.value();
   Future<void> _wsRecvChain = Future<void>.value();
   StreamSubscription? _wsSub;
@@ -265,17 +268,20 @@ class BridgeController extends ChangeNotifier {
     _lastError = null;
     _reconnectAttempt = 0;
     if (switchingHost) {
-      await _closeSocketOnly();
+      _invalidateConnection();
+      final gen = _connectGen;
       _clearRuntimeHostState();
       await _loadUnreadForHost(host.id);
+      if (gen != _connectGen) return;
     }
     final updated = host.copyWith(
       lastConnectedAt: DateTime.now().millisecondsSinceEpoch,
     );
     _hostConfig = updated;
     client.setConfig(updated);
+    final gen = _connectGen;
     await _upsertSavedHost(updated);
-    notifyListeners();
+    if (gen != _connectGen) return;
     await connect();
   }
 
@@ -307,7 +313,7 @@ class BridgeController extends ChangeNotifier {
     try {
       final payload = QrPairingPayload.parse(rawQr);
       final cfg = await client.pairFromQr(payload);
-      await _closeSocketOnly();
+      _invalidateConnection();
       if (prevHost?.id != cfg.id) {
         _clearRuntimeHostState();
         await _loadUnreadForHost(cfg.id);
@@ -330,48 +336,96 @@ class BridgeController extends ChangeNotifier {
     }
   }
 
-  Future<void> connect({bool manual = false}) async {
+  Future<void> connect({bool manual = false}) {
     final cfg = _hostConfig;
-    if (cfg == null) return;
+    if (cfg == null) return Future.value();
+    final pending = _connecting;
+    if (pending != null) return pending;
     _manualDisconnect = false;
     _reconnectTimer?.cancel();
-    if (manual) {
-      _reconnectAttempt = 0;
-    }
+    if (manual) _reconnectAttempt = 0;
     final gen = ++_connectGen;
+    _closeSocketOnly();
     _status = _reconnectAttempt == 0 ? ConnectionStatus.connecting : ConnectionStatus.reconnecting;
-    _lastError = null;
+    if (manual) _lastError = null;
+    final attempt = _connect(cfg, gen).whenComplete(() {
+      if (gen == _connectGen) _connecting = null;
+    });
+    _connecting = attempt;
     notifyListeners();
+    return attempt;
+  }
 
+  Future<void> _connect(PairedHostConfig cfg, int gen) async {
+    PairedHostConfig? resolved;
     try {
-      final resolved = await client.resolveReachableEndpoint(cfg);
+      resolved = await client.resolveReachableEndpoint(cfg, failedUpgrades: _failedUpgrades);
       if (_manualDisconnect || gen != _connectGen) return;
-      _hostConfig = resolved;
-      await _upsertSavedHost(resolved);
-      if (_manualDisconnect || gen != _connectGen) return;
-      await _openWebSocket(gen);
+      client.setConfig(resolved);
+      await _openWebSocket(gen, resolved);
     } catch (e) {
       if (_manualDisconnect || gen != _connectGen) return;
-      _lastError = e.toString();
+      if (resolved == null) {
+        _failedUpgrades.clear();
+      } else {
+        _failedUpgrades.add(resolved.activeEndpoint);
+      }
+      _lastError = e is BridgeApiException ? e.message : '未能建立实时连接';
       _scheduleReconnect(gen);
     }
   }
 
-  Future<void> _openWebSocket(int gen) async {
-    await _closeSocketOnly();
-    if (_manualDisconnect || gen != _connectGen) return;
+  Future<void> _openWebSocket(int gen, PairedHostConfig resolved) async {
     final (ch, e2eeState) = await client.connectWebSocket();
-    _channel = ch;
-    _wsE2ee = e2eeState;
-    _pendingWsOut.clear();
-    await ch.ready.timeout(const Duration(seconds: 12));
     if (_manualDisconnect || gen != _connectGen) {
-      try {
-        await ch.sink.close();
-      } catch (_) {}
+      unawaited(_releaseSocket(null, ch));
       return;
     }
+    _channel = ch;
+    _wsE2ee = e2eeState;
+    final handshake = Completer<void>();
+    void lost() {
+      if (_manualDisconnect || gen != _connectGen) return;
+      if (!handshake.isCompleted) {
+        handshake.completeError(const BridgeApiException(503, '连接在握手时中断'));
+        return;
+      }
+      _lastError = '与电脑的连接已中断';
+      _scheduleReconnect(gen);
+    }
 
+    await ch.ready.timeout(const Duration(seconds: 12));
+    if (_manualDisconnect || gen != _connectGen) return;
+    if (e2eeState == null) handshake.complete();
+    _wsSub = ch.stream.listen(
+      (raw) {
+        if (gen != _connectGen) return;
+        _wsRecvChain = _wsRecvChain.then<void>((_) async {
+          if (gen != _connectGen) return;
+          if (!handshake.isCompleted) {
+            final ok = await e2eeState!.completeServerHandshake(raw.toString());
+            if (gen != _connectGen || handshake.isCompleted) return;
+            if (ok) {
+              handshake.complete();
+            } else {
+              handshake.completeError(const BridgeApiException(401, '加密握手校验失败，已停止使用该连接'));
+            }
+            return;
+          }
+          final plain = e2eeState == null ? raw.toString() : await e2eeState.openIncoming(raw.toString());
+          if (gen != _connectGen || plain == null) return;
+          _pongTimeoutTimer?.cancel();
+          _handleWsFrame(plain);
+        }).catchError((Object _) => lost());
+      },
+      onError: (Object _) => lost(),
+      onDone: lost,
+    );
+    await handshake.future.timeout(const Duration(seconds: 8));
+    if (_manualDisconnect || gen != _connectGen) return;
+    _hostConfig = resolved;
+    _failedUpgrades.clear();
+    unawaited(_upsertSavedHost(resolved));
     _status = ConnectionStatus.connected;
     _reconnectAttempt = 0;
     _lastError = null;
@@ -383,108 +437,66 @@ class BridgeController extends ChangeNotifier {
         'agentId': _subscribedAgentId,
         'sessionId': _subscribedSessionId,
       });
-      void syncActive() async => _refreshActiveSessionMessages();
-      syncActive();
+      unawaited(_refreshActiveSessionMessages());
     }
-
-    _pingTimer?.cancel();
-    _pongTimeoutTimer?.cancel();
     _pingTimer = Timer.periodic(const Duration(seconds: 20), (_) {
-      _sendPingWithWatchdog(gen, timeoutSeconds: 15);
+      if (_pongTimeoutTimer?.isActive != true) _sendPingWithWatchdog(gen, timeoutSeconds: 15);
     });
-
-    // If initial WS snapshot hasn't populated sessions/workspaces within 4s, fetch via HTTP fallback
-    Timer(const Duration(seconds: 4), () {
-      if (!_manualDisconnect &&
-          gen == _connectGen &&
-          _status == ConnectionStatus.connected &&
-          _workspaces.isEmpty &&
-          _sessions.isEmpty) {
-        void fallback() async {
-          try {
-            final snap = await client.fetchSnapshot();
-            if (!_manualDisconnect && gen == _connectGen) {
-              _applySnapshot(snap);
-            }
-          } catch (_) {}
-        }
-        fallback();
+    _snapshotTimer = Timer(const Duration(seconds: 4), () async {
+      if (_manualDisconnect || gen != _connectGen) return;
+      try {
+        final snap = await client.fetchSnapshot();
+        if (!_manualDisconnect && gen == _connectGen) _applySnapshot(snap);
+      } catch (_) {
+        // A slow snapshot is independent of WebSocket liveness.
       }
     });
-
-    _wsSub = ch.stream.listen(
-      (raw) {
-        if (gen != _connectGen) return;
-        _pongTimeoutTimer?.cancel();
-        final frameStr = raw.toString();
-        _wsRecvChain = _wsRecvChain.then((_) async {
-          if (gen != _connectGen) return;
-          await _handleIncomingWsFrame(gen, frameStr);
-        });
-      },
-      onError: (Object err) {
-        if (gen != _connectGen) return;
-        _lastError = err.toString();
-        _scheduleReconnect(gen);
-      },
-      onDone: () {
-        if (!_manualDisconnect && gen == _connectGen) {
-          _scheduleReconnect(gen);
-        }
-      },
-      cancelOnError: false,
-    );
   }
 
-  void _sendPingWithWatchdog(int gen, {int timeoutSeconds = 6}) {
+  void _sendPingWithWatchdog(int gen, {required int timeoutSeconds}) {
     if (_manualDisconnect || gen != _connectGen || _channel == null) return;
     _sendWs({'type': 'ping', 'ts': DateTime.now().millisecondsSinceEpoch});
     _pongTimeoutTimer?.cancel();
     _pongTimeoutTimer = Timer(Duration(seconds: timeoutSeconds), () {
       if (!_manualDisconnect && gen == _connectGen) {
-        void recover() async {
-          await _closeSocketOnly();
-          if (!_manualDisconnect && gen == _connectGen) {
-            _scheduleReconnect(gen);
-          }
-        }
-        recover();
+        _lastError = '电脑心跳超时';
+        _scheduleReconnect(gen);
       }
     });
   }
 
   void _scheduleReconnect(int gen) {
     if (_manualDisconnect || _hostConfig == null || gen != _connectGen) return;
-    _pingTimer?.cancel();
-    _pongTimeoutTimer?.cancel();
+    // Invalidate this socket before closing it. Error and done can both fire.
+    final retryGen = ++_connectGen;
+    _connecting = null;
+    _closeSocketOnly();
     _status = ConnectionStatus.reconnecting;
-    notifyListeners();
-
     final delaySeconds = (_reconnectAttempt + 1).clamp(1, 5);
     _reconnectAttempt += 1;
     _reconnectTimer?.cancel();
     _reconnectTimer = Timer(Duration(seconds: delaySeconds), () {
-      if (!_manualDisconnect && gen == _connectGen) {
-        void connectFuture() async => connect();
-        connectFuture();
-      }
+      if (!_manualDisconnect && retryGen == _connectGen) unawaited(connect());
     });
+    notifyListeners();
   }
 
-  /// Called when the app returns to foreground so zombie sockets and missed events recover immediately.
   Future<void> onAppResumed() async {
     if (_hostConfig == null || _manualDisconnect) return;
-    if (_status != ConnectionStatus.connected || _channel == null) {
+    if (!isWsConnected) {
       await connect(manual: true);
       return;
     }
-    _sendPingWithWatchdog(_connectGen, timeoutSeconds: 10);
+    final gen = _connectGen;
+    if (_resuming == gen) return;
+    _resuming = gen;
+    _sendPingWithWatchdog(gen, timeoutSeconds: 10);
     try {
       await refreshSnapshot(includeActiveSession: true);
     } catch (_) {
-      if (!_manualDisconnect && _hostConfig != null) {
-        await connect(manual: true);
-      }
+      // Only socket loss or the heartbeat deadline should tear down a live stream.
+    } finally {
+      if (_resuming == gen) _resuming = null;
     }
   }
 
@@ -493,9 +505,7 @@ class BridgeController extends ChangeNotifier {
   /// user can restore connection in 1 tap without ever rescanning QR.
   Future<void> disconnect({bool forgetHost = false}) async {
     _manualDisconnect = true;
-    _connectGen += 1;
-    _reconnectTimer?.cancel();
-    await _closeSocketOnly();
+    _invalidateConnection();
     final currentId = _hostConfig?.id;
     _status = ConnectionStatus.disconnected;
     _hostConfig = null;
@@ -508,22 +518,42 @@ class BridgeController extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> _closeSocketOnly() async {
+  void _invalidateConnection() {
+    _connectGen++;
+    _connecting = null;
+    _reconnectTimer?.cancel();
+    _failedUpgrades.clear();
+    _closeSocketOnly();
+  }
+
+  void _closeSocketOnly() {
     _pingTimer?.cancel();
     _pongTimeoutTimer?.cancel();
-    await _wsSub?.cancel();
+    _snapshotTimer?.cancel();
+    final sub = _wsSub;
+    final ch = _channel;
     _wsSub = null;
-    _wsE2ee = null;
-    _pendingWsOut.clear();
-    try {
-      await _channel?.sink.close();
-    } catch (_) {}
     _channel = null;
+    _wsE2ee = null;
+    _wsRecvChain = Future<void>.value();
+    _wsSendChain = Future<void>.value();
+    unawaited(_releaseSocket(sub, ch));
+  }
+
+  // Android can leave the old transport waiting for a close acknowledgement
+  // after a network switch. Never let it own or block the replacement socket.
+  Future<void> _releaseSocket(StreamSubscription? sub, WebSocketChannel? ch) async {
+    try {
+      await sub?.cancel().timeout(const Duration(seconds: 1));
+    } catch (_) {}
+    try {
+      await ch?.sink.close().timeout(const Duration(seconds: 1));
+    } catch (_) {}
   }
 
   void _sendWs(Map<String, dynamic> payload) {
     final ch = _channel;
-    if (ch == null) return;
+    if (ch == null || !isWsConnected) return;
     final rawJson = jsonEncode(payload);
     final e2ee = _wsE2ee;
     if (e2ee == null) {
@@ -532,10 +562,7 @@ class BridgeController extends ChangeNotifier {
       } catch (_) {}
       return;
     }
-    if (!e2ee.isReady) {
-      _pendingWsOut.add(rawJson);
-      return;
-    }
+    if (!e2ee.isReady) return;
     _enqueueEncryptedWsSend(ch, e2ee, rawJson);
   }
 
@@ -553,41 +580,6 @@ class BridgeController extends ChangeNotifier {
         }
       } catch (_) {}
     });
-  }
-
-  Future<void> _handleIncomingWsFrame(int gen, String raw) async {
-    final e2ee = _wsE2ee;
-    if (e2ee == null) {
-      _handleWsFrame(raw);
-      return;
-    }
-    if (!e2ee.isReady) {
-      final ok = await e2ee.completeServerHandshake(raw);
-      if (gen != _connectGen) return;
-      if (!ok) {
-        // Strict anti-MITM: reject forged or downgraded server handshake immediately
-        _lastError = 'E2EE v2 握手校验失败，已断开不安全连接';
-        await _closeSocketOnly();
-        _scheduleReconnect(gen);
-        return;
-      }
-      final ch = _channel;
-      if (ch != null && _pendingWsOut.isNotEmpty) {
-        final queued = List<String>.from(_pendingWsOut);
-        _pendingWsOut.clear();
-        for (final item in queued) {
-          _enqueueEncryptedWsSend(ch, e2ee, item);
-        }
-      }
-      return;
-    }
-
-    // Strict anti-downgrade & anti-replay: NEVER fall back to plaintext on E2EE socket
-    final plain = await e2ee.openIncoming(raw);
-    if (gen != _connectGen || plain == null) {
-      return;
-    }
-    _handleWsFrame(plain);
   }
 
   void _handleWsFrame(String raw) {
@@ -757,6 +749,7 @@ class BridgeController extends ChangeNotifier {
   }
 
   void _applySnapshot(Map<String, dynamic> snap) {
+    _snapshotTimer?.cancel();
     client.acceptSnapshot(snap);
     final prevById = {for (final s in _sessions) s.id: s};
     _agents = (snap['agents'] as List? ?? const [])
@@ -901,9 +894,11 @@ class BridgeController extends ChangeNotifier {
     if (_status != ConnectionStatus.connected || _channel == null) {
       await connect(manual: true);
     }
+    if (!isWsConnected) return;
+    final gen = _connectGen;
     final snap = await client.fetchSnapshot();
+    if (_manualDisconnect || gen != _connectGen) return;
     _applySnapshot(snap);
-    await refreshHostAgents();
     if (includeActiveSession) {
       await _refreshActiveSessionMessages();
     }
@@ -1325,11 +1320,7 @@ class BridgeController extends ChangeNotifier {
   @override
   void dispose() {
     _manualDisconnect = true;
-    _reconnectTimer?.cancel();
-    _pingTimer?.cancel();
-    _pongTimeoutTimer?.cancel();
-    _wsSub?.cancel();
-    _channel?.sink.close();
+    _invalidateConnection();
     _voiceEvents.close();
     super.dispose();
   }
