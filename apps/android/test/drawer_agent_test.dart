@@ -210,6 +210,36 @@ void main() {
     settings.dispose();
   });
 
+  testWidgets('a notification selects the addressed conversation and preserves the previous draft', (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+      const MethodChannel('agent_bridge/device'), (call) async => null,
+    );
+    final settings = AppSettings();
+    await settings.load();
+    expect(settings.backgroundConnection, isFalse);
+    final controller = _Host(_Choices(), second: true);
+    final key = GlobalKey<WorkspaceHomeScreenState>();
+    await tester.pumpWidget(MaterialApp(
+      home: WorkspaceHomeScreen(key: key, controller: controller, settings: settings),
+    ));
+    await tester.pumpAndSettle();
+    final original = controller.sessions.last;
+    await key.currentState!.openNotification(original);
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(EditableText), 'unsent draft');
+    await key.currentState!.openNotification(controller.sessions.first);
+    await tester.pumpAndSettle();
+    expect(find.text('Other conversation'), findsWidgets);
+    expect(tester.widget<EditableText>(find.byType(EditableText)).controller.text, isEmpty);
+    await key.currentState!.openNotification(original);
+    await tester.pumpAndSettle();
+    expect(tester.widget<EditableText>(find.byType(EditableText)).controller.text, 'unsent draft');
+    await tester.pumpWidget(const SizedBox.shrink());
+    controller.dispose();
+    settings.dispose();
+  });
+
   testWidgets('left swipe or button opens the right side panel without changing the chat', (tester) async {
     tester.view.physicalSize = const Size(360, 780);
     tester.view.devicePixelRatio = 1;

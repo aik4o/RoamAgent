@@ -7,6 +7,7 @@ import '../models/bridge_models.dart';
 import '../models/chat_file.dart';
 import '../models/session_options.dart';
 import 'bridge_client.dart';
+import 'conversation_alerts.dart';
 import 'e2ee_v2.dart';
 
 enum ConnectionStatus { disconnected, connecting, connected, reconnecting }
@@ -26,6 +27,7 @@ class BridgeController extends ChangeNotifier {
   static const _unreadSessionsKeyPrefix = 'agent_bridge_unread_sessions_v1_';
 
   final BridgeClient client;
+  final alerts = ConversationAlerts();
 
   BridgeController({BridgeClient? client}) : client = client ?? BridgeClient();
 
@@ -159,6 +161,7 @@ class BridgeController extends ChangeNotifier {
   }
 
   void _clearRuntimeHostState() {
+    alerts.reset();
     client.acceptSnapshot(const {});
     _agents = const [];
     _hostAgentRequest++;
@@ -589,10 +592,37 @@ class BridgeController extends ChangeNotifier {
     });
   }
 
+  AlertTarget? _alertTarget(String? agent, String? id, {String? parent}) {
+    final host = _hostConfig?.id;
+    if (host == null || id == null || id.isEmpty) return null;
+    final matches = _sessions.where((s) => s.id == id && (agent == null || s.agentId == agent));
+    final row = matches.firstOrNull;
+    if (agent == null && matches.length != 1) return null;
+    return (host: host, agent: agent ?? row!.agentId, session: id, parent: parent ?? row?.attachedToThreadId);
+  }
+
+  void _trackSession(BridgeSessionSummary row) {
+    final host = _hostConfig?.id;
+    if (host == null || row.id.isEmpty || row.agentId.isEmpty) return;
+    final target = (host: host, agent: row.agentId, session: row.id, parent: row.attachedToThreadId);
+    if (row.archived) {
+      alerts.remove(target);
+    } else {
+      alerts.status(target, row.running);
+    }
+  }
+
+  void _trackApproval(PendingApproval approval) {
+    final target = _alertTarget(approval.agentId, approval.sessionId);
+    if (target != null) alerts.approval(target, approval.requestId);
+  }
+
   void _handleWsFrame(String raw) {
     try {
       final map = jsonDecode(raw) as Map<String, dynamic>;
       final type = map['type']?.toString();
+      late final target = _alertTarget(map['agentId'] as String?, map['sessionId'] as String?,
+          parent: map['parentId'] as String?);
       switch (type) {
         case 'hello':
           final incomingEndpoints = (map['endpoints'] as List?)
@@ -662,6 +692,7 @@ class BridgeController extends ChangeNotifier {
         case 'session.upsert':
           _upsertSession(BridgeSessionSummary.fromJson(map['session'] as Map<String, dynamic>));
         case 'session.remove':
+          if (target != null) alerts.remove(target);
           final sid = map['sessionId']?.toString();
           if (sid != null) {
             _sessions = _sessions.where((s) => s.id != sid && s.attachedToThreadId != sid).toList();
@@ -675,9 +706,16 @@ class BridgeController extends ChangeNotifier {
         case 'session.status':
           final sid = map['sessionId']?.toString();
           final running = map['running'] == true;
+          if (target != null) {
+            if (!running && (map['turnId'] != null || map['interrupted'] == true)) {
+              alerts.result(target, map['turnId'] as String?, interrupted: map['interrupted'] == true);
+            } else {
+              alerts.status(target, running);
+            }
+          }
           if (sid != null) {
             final prev = _sessions.cast<BridgeSessionSummary?>().firstWhere(
-                  (s) => s?.id == sid,
+                  (s) => s?.id == sid && s?.agentId == target?.agent,
                   orElse: () => null,
                 );
             if (running) {
@@ -691,17 +729,27 @@ class BridgeController extends ChangeNotifier {
             }
           }
           _sessions = _sessions
-              .map((s) => s.id == sid ? s.copyWith(running: running) : s)
+              .map((s) => s.id == sid && s.agentId == target?.agent ? s.copyWith(running: running) : s)
               .toList();
           notifyListeners();
         case 'session.error':
+          if (target != null) alerts.result(target, map['turnId'] as String?, interrupted: true);
           _lastError = map['message']?.toString();
           notifyListeners();
+        case 'session.result':
+          if (target != null) {
+            alerts.result(target, map['turnId'] as String?, interrupted: map['interrupted'] == true);
+          }
+        case 'session.question':
+          if (target != null) {
+            alerts.question(target, map['callId']?.toString() ?? '', approval: map['approval'] == true);
+          }
         case 'message.committed':
           final sid = map['sessionId']?.toString();
           final msgJson = map['message'] as Map<String, dynamic>?;
           if (sid != null && msgJson != null) {
             final msg = BridgeMessage.fromJson(msgJson);
+            if (target != null) alerts.message(target, msg);
             _appendCommittedMessage(sid, msg);
           }
         case 'message.stream_start':
@@ -736,6 +784,7 @@ class BridgeController extends ChangeNotifier {
           }
         case 'approval.requested':
           final approval = PendingApproval.fromJson(map['approval'] as Map<String, dynamic>);
+          _trackApproval(approval);
           _pendingApprovals = [
             ..._pendingApprovals.where((a) => a.requestId != approval.requestId),
             approval,
@@ -743,6 +792,7 @@ class BridgeController extends ChangeNotifier {
           notifyListeners();
         case 'approval.resolved':
           final reqId = map['requestId']?.toString();
+          if (reqId != null) alerts.resolve(reqId);
           _pendingApprovals = _pendingApprovals.where((a) => a.requestId != reqId).toList();
           notifyListeners();
         case 'voice.partial':
@@ -780,6 +830,13 @@ class BridgeController extends ChangeNotifier {
         .whereType<Map<String, dynamic>>()
         .map(PendingApproval.fromJson)
         .toList();
+    for (final row in _sessions) {
+      _trackSession(row);
+    }
+    alerts.reconcileApprovals(_pendingApprovals.map((a) => a.requestId).toSet());
+    for (final approval in _pendingApprovals) {
+      _trackApproval(approval);
+    }
 
     var unreadChanged = false;
     final currentIds = {for (final s in _sessions) s.id};
@@ -835,6 +892,7 @@ class BridgeController extends ChangeNotifier {
   }
 
   void _upsertSession(BridgeSessionSummary session) {
+    _trackSession(session);
     if (session.archived) {
       _sessions = _sessions.where((s) => s.id != session.id).toList();
       if (_unreadSessionIds.remove(session.id)) {
@@ -843,7 +901,7 @@ class BridgeController extends ChangeNotifier {
       notifyListeners();
       return;
     }
-    final idx = _sessions.indexWhere((s) => s.id == session.id);
+    final idx = _sessions.indexWhere((s) => s.id == session.id && s.agentId == session.agentId);
     final prev = idx >= 0 ? _sessions[idx] : null;
     if (session.running) {
       if (_unreadSessionIds.remove(session.id)) {
@@ -1084,6 +1142,23 @@ class BridgeController extends ChangeNotifier {
     _upsertSession(session.copyWith(pinned: nextPinned));
   }
 
+  Future<BridgeSessionSummary?> resolveAlert(AlertTarget target) async {
+    final host = _savedHosts.where((h) => h.id == target.host).firstOrNull;
+    if (host == null) return null;
+    if (_hostConfig?.id != host.id || !isWsConnected) await connectToSavedHost(host);
+    if (!isWsConnected || _hostConfig?.id != target.host) return null;
+    final gen = _connectGen;
+    await refreshSnapshot(includeActiveSession: false);
+    if (gen != _connectGen || _hostConfig?.id != target.host || !isWsConnected) return null;
+    if (target.parent != null) {
+      final parent = _sessions.where((s) => s.agentId == target.agent && s.id == target.parent).firstOrNull;
+      if (parent == null) return null;
+      await sideChats(parent);
+    }
+    return _sessions.where((s) => s.agentId == target.agent && s.id == target.session &&
+        s.attachedToThreadId == target.parent && !s.archived).firstOrNull;
+  }
+
   Future<void> openSession(BridgeSessionSummary session, {int limit = 25}) async {
     if (_subscribedSessionId != null && _subscribedAgentId != null) {
       _sendWs({
@@ -1106,7 +1181,9 @@ class BridgeController extends ChangeNotifier {
     });
 
     // Always load only the latest N messages first — instant even on huge sessions.
+    final gen = _connectGen;
     final page = await client.fetchMessagesPage(session.agentId, session.id, limit: limit);
+    if (gen != _connectGen || _subscribedAgentId != session.agentId || _subscribedSessionId != session.id) return;
     _messagesBySession[session.id] = page.messages;
     _hasMoreBySession[session.id] = page.hasMore;
     _nextBeforeSeqBySession[session.id] = page.nextBeforeSeq;
@@ -1246,6 +1323,7 @@ class BridgeController extends ChangeNotifier {
 
   Future<void> respondApproval(PendingApproval approval, bool allow) async {
     await client.respondApproval(approval.agentId, approval.requestId, allow);
+    alerts.resolve(approval.requestId);
     _pendingApprovals = _pendingApprovals.where((a) => a.requestId != approval.requestId).toList();
     notifyListeners();
   }
@@ -1327,6 +1405,7 @@ class BridgeController extends ChangeNotifier {
   @override
   void dispose() {
     _manualDisconnect = true;
+    alerts.reset();
     _invalidateConnection();
     _voiceEvents.close();
     super.dispose();

@@ -139,7 +139,10 @@ impl CodexRpcClient {
                 let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
                     continue;
                 };
-                if let Some(id) = val.get("id").and_then(|v| v.as_u64()) {
+                if let Some(method) = val.get("method").and_then(|v| v.as_str()) {
+                    let params = val.get("params").cloned().unwrap_or(Value::Null);
+                    let _ = notif_tx.send((method.to_string(), params));
+                } else if let Some(id) = val.get("id").and_then(|v| v.as_u64()) {
                     if let Some(tx) = reader_pending.lock().await.remove(&id) {
                         if let Some(err) = val.get("error") {
                             let msg = err
@@ -152,9 +155,6 @@ impl CodexRpcClient {
                             let _ = tx.send(Ok(val.get("result").cloned().unwrap_or(Value::Null)));
                         }
                     }
-                } else if let Some(method) = val.get("method").and_then(|v| v.as_str()) {
-                    let params = val.get("params").cloned().unwrap_or(Value::Null);
-                    let _ = notif_tx.send((method.to_string(), params));
                 }
             }
             // Fail all pending RPCs on EOF
@@ -905,7 +905,7 @@ impl CodexAdapterState {
         }
     }
 
-    async fn project_snapshot(&self) -> Result<(Vec<BridgeWorkspace>, Vec<BridgeSessionSummary>), String> {
+    async fn project_snapshot(&self, alerts: Option<&mut crate::conversation_alerts::AlertLog>) -> Result<(Vec<BridgeWorkspace>, Vec<BridgeSessionSummary>), String> {
         let mode = self.bus.connections.mode(AGENT_ID);
         let gstate = self.project_state().await;
         let desktop = self.thread_pages(&["vscode", "appServer"]);
@@ -918,14 +918,24 @@ impl CodexAdapterState {
         let running = self.running_threads.read().await.clone();
 
         let mut sessions = Vec::new();
+        let mut paths = Vec::new();
         let mut seen = HashSet::new();
         for item in desktop.iter().chain(&terminal) {
             if item["attachedToThreadId"].is_string() || !thread_visible(&mode, item) {
                 continue;
             }
             if let Some(s) = thread_value_to_summary(item, &gstate, &overrides, &running) {
-                if seen.insert(s.id.clone()) { sessions.push(s); }
+                if !seen.insert(s.id.clone()) { continue; }
+                if alerts.is_some() {
+                    if let Some(path) = item["path"].as_str().filter(|p| p.ends_with(".jsonl")) {
+                        paths.push((s.id.clone(), PathBuf::from(path)));
+                    }
+                }
+                sessions.push(s);
             }
+        }
+        if let (Some(log), Some(home)) = (alerts, codex_home_dir()) {
+            log.poll(&self.bus, home.join("sessions"), paths, crate::conversation_alerts::codex_events).await;
         }
         sessions.sort_by(|a, b| {
             b.pinned
@@ -965,8 +975,8 @@ impl CodexAdapterState {
             .collect()
     }
 
-    async fn poll_once(&self) {
-        let Ok((fresh_ws, fresh_sessions)) = self.project_snapshot().await else {
+    async fn poll_once(&self, alerts: &mut crate::conversation_alerts::AlertLog) {
+        let Ok((fresh_ws, fresh_sessions)) = self.project_snapshot(Some(alerts)).await else {
             return;
         };
         {
@@ -1148,7 +1158,7 @@ impl CodexAdapterState {
                     cached.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| a.title.cmp(&b.title)));
                     cached
                 } else {
-                    self.project_snapshot().await?.0
+                    self.project_snapshot(None).await?.0
                 };
                 serde_json::to_value(ws).map_err(|e| e.to_string())
             }
@@ -1159,7 +1169,7 @@ impl CodexAdapterState {
                     cached.sort_by(|a, b| b.pinned.cmp(&a.pinned).then_with(|| b.updated_at.cmp(&a.updated_at)));
                     cached
                 } else {
-                    self.project_snapshot().await?.1
+                    self.project_snapshot(None).await?.1
                 };
                 serde_json::to_value(ss).map_err(|e| e.to_string())
             }
@@ -1515,6 +1525,15 @@ impl CodexAdapterState {
             .map(String::from);
 
         match method {
+            "item/tool/requestUserInput" | "item/commandExecution/requestApproval" |
+            "item/fileChange/requestApproval" | "item/permissions/requestApproval" => {
+                if let Some(tid) = tid {
+                    self.bus.broadcast_global(&json!({
+                        "type":"session.question","agentId":AGENT_ID,"sessionId":tid,
+                        "callId":params["itemId"],"approval":method.ends_with("requestApproval"),
+                    })).await;
+                }
+            }
             "turn/started" => {
                 if let Some(tid) = tid {
                     self.running_threads.write().await.insert(tid.clone());
@@ -1569,6 +1588,7 @@ impl CodexAdapterState {
                     if let Some(message) = params.pointer("/turn/error/message").and_then(Value::as_str) {
                         self.bus.handle_adapter_frame(AGENT_ID, AdapterToHubFrame::GlobalEvent {
                             event: json!({"type":"session.error","agentId":AGENT_ID,"sessionId":tid,
+                                "turnId":params["turn"]["id"],
                                 "message":message.chars().take(350).collect::<String>()}),
                         }).await;
                     }
@@ -1594,6 +1614,10 @@ impl CodexAdapterState {
                                     "agentId": AGENT_ID,
                                     "sessionId": tid,
                                     "running": false,
+                                    "turnId": params["turn"]["id"],
+                                    "interrupted": matches!(params["turn"]["status"].as_str(),
+                                        Some("interrupted" | "failed" | "cancelled" | "canceled"))
+                                        || !params["turn"]["error"].is_null(),
                                 }),
                             },
                         )
@@ -1763,7 +1787,8 @@ pub fn spawn_codex_adapter(bus: Arc<HubBus>) -> tokio::task::JoinHandle<()> {
         });
 
         // Pre-populate initial workspace & session maps so background poller only broadcasts real diffs
-        if let Ok((initial_ws, initial)) = state.project_snapshot().await {
+        let mut alerts = crate::conversation_alerts::AlertLog::default();
+        if let Ok((initial_ws, initial)) = state.project_snapshot(Some(&mut alerts)).await {
             {
                 let mut ws_map = state.last_workspaces.write().await;
                 for w in initial_ws {
@@ -1818,7 +1843,7 @@ pub fn spawn_codex_adapter(bus: Arc<HubBus>) -> tokio::task::JoinHandle<()> {
             ticker.tick().await;
             loop {
                 ticker.tick().await;
-                poll_state.poll_once().await;
+                poll_state.poll_once(&mut alerts).await;
             }
         });
 

@@ -51,13 +51,14 @@ flowchart LR
 
 ### 5. Android 移动端（`apps/android`）
 - [客户端](../apps/android/lib/services/bridge_client.dart)和[控制器](../apps/android/lib/services/bridge_controller.dart)保存主机，[E2EE v2](../apps/android/lib/services/e2ee_v2.dart) 直连上次无线地址并探测备选，失败后可走 USB 转发端口 19528。WebSocket 可用 `snapshot=zlib` 请求压缩首份快照，验帧后解压 `snapshotZlib`。
-- [聊天页](../apps/android/lib/screens/workspace_home_screen.dart)左滑或点分栏图标查看侧边聊天，右滑查看按最近更新排序的项目与对话。点标题进详情设置模型、思考强度和权限。支持分页、工具折叠、提问、草稿、附件和 `/` 命令。
-- [设置](../apps/android/lib/screens/settings_screen.dart)管理主机、线路和 ASR，二级页选择默认 Agent 和连接方式。[更新器](../apps/android/lib/services/app_updater.dart)检查 GitHub Release。
+- [聊天页](../apps/android/lib/screens/workspace_home_screen.dart)左滑或点分栏图标看侧聊，右滑看按更新时间排序的项目与对话。点标题设置模型、思考强度和权限。支持分页、工具折叠、提问、草稿、附件和 `/` 命令。
+- [设置](../apps/android/lib/screens/settings_screen.dart)管理主机、线路、ASR、Agent 和后台持续连接。[更新器](../apps/android/lib/services/app_updater.dart)检查 GitHub Release。
+- 状态、审批、`session.question` 和 `session.result` 触发通知，按主机、Agent、对话跳转。
 
 ### 6. 版本发布与兼容
 
 - [GitHub Actions](../.github/workflows/android-auto-release.yml) 从同一份 main 提交构建 APK 和 Windows ZIP，验签后随包发布校验文件和 `update.json`。两端从固定的 `releases/latest/download/update.json` 读取版本、大小和 SHA-256，按版本拼接[下载地址](../.agents/notes/implemented/bug-fix/2026-12-27-release-download.md)并验包。[Windows 更新器](../scripts/update-windows.ps1) 用本机回环接口 `GET /api/v1/local/update-status` 核对版本、进程和空闲状态，切换后检查健康状态。发布与回退约束见[联合发布决策](../.agents/notes/implemented/process/2026-12-27-coordinated-release.md)。
-- 快照可带 `hubVersion` 与[主机能力清单](glossary.md#features)。手机按连接刷新能力，版本号不影响配对。旧 Hub 无清单时沿用原接口，发附件前先用加密只读请求验证支持情况。
+- 快照可带 `hubVersion` 和[能力清单](glossary.md#features)。能力随连接刷新，配对不看版本。旧 Hub 缺清单时沿用原接口，发附件前以加密只读请求核实支持情况。
 
 ## 核心数据流
 

@@ -8,6 +8,7 @@ pub mod antigravity_adapter;
 pub mod auth;
 pub mod codex_adapter;
 pub mod connections;
+mod conversation_alerts;
 mod agy;
 mod cli;
 mod local_cli;

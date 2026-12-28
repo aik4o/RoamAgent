@@ -29,10 +29,10 @@ class WorkspaceHomeScreen extends StatefulWidget {
   });
 
   @override
-  State<WorkspaceHomeScreen> createState() => _WorkspaceHomeScreenState();
+  State<WorkspaceHomeScreen> createState() => WorkspaceHomeScreenState();
 }
 
-class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
+class WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
     with SingleTickerProviderStateMixin {
   final TextEditingController _input = TextEditingController();
   final ScrollController _scroll = ScrollController();
@@ -312,7 +312,7 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
   BridgeSessionSummary? get _activeSession {
     if (_activeSessionId == null) return null;
     for (final s in widget.controller.sessions) {
-      if (s.id == _activeSessionId) return s;
+      if (s.id == _activeSessionId && s.agentId == _selectedAgentId) return s;
     }
     return null;
   }
@@ -377,6 +377,8 @@ class _WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
     if (!_scroll.hasClients) return;
     _scroll.jumpTo(0);
   }
+
+  Future<void> openNotification(BridgeSessionSummary session) => _selectExistingSession(session);
 
   Future<void> _selectExistingSession(BridgeSessionSummary session) async {
     _chatScaffold.currentState?.closeEndDrawer();

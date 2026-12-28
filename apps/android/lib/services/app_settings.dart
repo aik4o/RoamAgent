@@ -7,6 +7,8 @@ import 'package:shared_preferences/shared_preferences.dart';
 class AppSettings extends ChangeNotifier {
   static const _kThemeMode = 'ab_setting_theme_mode';
   static const _kKeepScreenOn = 'ab_setting_keep_screen_on';
+  static const _kBackground = 'ab_background_connection';
+  static const _kAskedAlerts = 'ab_asked_notifications';
   static const _kAutoExpandReasoning = 'ab_setting_auto_expand_reasoning';
   static const _kMessagePageSize = 'ab_setting_message_page_size';
   static const _kDefaultAgentId = 'ab_setting_default_agent_id';
@@ -23,6 +25,42 @@ class AppSettings extends ChangeNotifier {
 
   bool _keepScreenOn = false;
   bool get keepScreenOn => _keepScreenOn;
+
+  bool _background = false;
+  bool get backgroundConnection => _background;
+  bool _alertsAllowed = false;
+  bool get alertsAllowed => _alertsAllowed;
+  bool _requested = false;
+
+  Future<void> checkAlerts({bool askOnce = false}) async {
+    if (_requested) return;
+    _requested = true;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final ask = askOnce && !(prefs.getBool(_kAskedAlerts) ?? false);
+      final enabled = await _deviceChannel.invokeMethod<bool>(ask ? 'allowAlerts' : 'alertsAllowed') ?? false;
+      if (ask) await prefs.setBool(_kAskedAlerts, true);
+      if (_alertsAllowed != enabled) {
+        _alertsAllowed = enabled;
+        notifyListeners();
+      }
+    } on MissingPluginException {
+      // Platform notifications are optional.
+    } on PlatformException {
+      return;
+    } finally {
+      _requested = false;
+    }
+  }
+
+  Future<void> openAlertSettings() => _deviceChannel.invokeMethod<void>('alertSettings');
+
+  Future<void> setBackgroundConnection(bool enabled) async {
+    _background = enabled;
+    notifyListeners();
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(_kBackground, enabled);
+  }
 
   bool _autoExpandReasoning = false;
   bool get autoExpandReasoning => _autoExpandReasoning;
@@ -59,6 +97,7 @@ class AppSettings extends ChangeNotifier {
       _ => ThemeMode.system,
     };
     _keepScreenOn = prefs.getBool(_kKeepScreenOn) ?? false;
+    _background = prefs.getBool(_kBackground) ?? false;
     _autoExpandReasoning = prefs.getBool(_kAutoExpandReasoning) ?? false;
     _messagePageSize = (prefs.getInt(_kMessagePageSize) ?? 25).clamp(10, 100);
     _defaultAgentId = prefs.getString(_kDefaultAgentId) ?? '';

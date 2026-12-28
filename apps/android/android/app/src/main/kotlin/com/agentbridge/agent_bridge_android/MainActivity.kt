@@ -26,6 +26,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 class MainActivity : FlutterActivity() {
     companion object {
         private const val REQ_AUDIO_PERM = 4091
+        private const val REQ_ALERT_PERM = 4092
         private const val SAMPLE_RATE = 16000
     }
 
@@ -36,6 +37,7 @@ class MainActivity : FlutterActivity() {
     private var pcmBuffer: ByteArrayOutputStream? = null
     private var pendingStartResult: MethodChannel.Result? = null
     private var deviceChannel: MethodChannel? = null
+    private var alertPermission: MethodChannel.Result? = null
     private var pendingPairingUri: String? = null
     @Volatile
     private var lastLevel: Double = 0.0
@@ -43,6 +45,11 @@ class MainActivity : FlutterActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         extractPairingUri(intent)?.let { pendingPairingUri = it }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (ConversationEntry.hasPending()) deviceChannel?.invokeMethod("onConversationTap", null)
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -70,6 +77,34 @@ class MainActivity : FlutterActivity() {
         deviceChannel = channel
         channel.setMethodCallHandler { call, result ->
                 when (call.method) {
+                    "takeConversation" -> result.success(ConversationEntry.take())
+                    "alertsAllowed" -> result.success(ConversationAlerts.allowed(this))
+                    "allowAlerts" -> {
+                        if (Build.VERSION.SDK_INT >= 33 && alertPermission == null &&
+                            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                            alertPermission = result
+                            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQ_ALERT_PERM)
+                        } else {
+                            result.success(ConversationAlerts.allowed(this))
+                        }
+                    }
+                    "alertSettings" -> {
+                        val settings = if (Build.VERSION.SDK_INT >= 26) {
+                            Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                                .putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
+                        } else {
+                            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName"))
+                        }
+                        startActivity(settings)
+                        result.success(null)
+                    }
+                    "backgroundConnection" -> result.success(
+                        ConversationAlerts.background(this, call.arguments == true))
+                    "conversationAlert" -> {
+                        ConversationAlerts.post(this, call.argument<String>("target")!!,
+                            call.argument<String>("title")!!, call.argument<String>("agent")!!)
+                        result.success(null)
+                    }
                     "getInitialPairingUri" -> {
                         val uri = pendingPairingUri
                         pendingPairingUri = null
@@ -173,6 +208,11 @@ class MainActivity : FlutterActivity() {
         grantResults: IntArray
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQ_ALERT_PERM) {
+            val result = alertPermission
+            alertPermission = null
+            result?.success(ConversationAlerts.allowed(this))
+        }
         if (requestCode == REQ_AUDIO_PERM) {
             val pending = pendingStartResult
             pendingStartResult = null
@@ -417,6 +457,7 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onDestroy() {
+        if (isFinishing) ConversationAlerts.background(this, false)
         stopRecorderInternal()
         super.onDestroy()
     }

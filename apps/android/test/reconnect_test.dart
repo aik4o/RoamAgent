@@ -5,6 +5,7 @@ import 'dart:io';
 import 'package:agent_bridge_android/models/bridge_models.dart';
 import 'package:agent_bridge_android/services/bridge_client.dart';
 import 'package:agent_bridge_android/services/bridge_controller.dart';
+import 'package:agent_bridge_android/services/conversation_alerts.dart';
 import 'package:agent_bridge_android/services/e2ee_v2.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
@@ -110,6 +111,43 @@ class _Client extends BridgeClient {
 
 void main() {
   setUp(() => SharedPreferences.setMockInitialValues({}));
+
+  testWidgets('live events notify once and resolve the correct paired host and agent', (tester) async {
+    final api = _Client();
+    final c = BridgeController(client: api);
+    final notices = <(AlertTarget, AlertKind)>[];
+    c.alerts.onAlert = (t, k) => notices.add((t, k));
+    await c.connectToSavedHost(_host);
+    final input = api.sockets.single.input;
+    const rows = [
+      {'agentId': 'antigravity', 'id': 'a'},
+      {'agentId': 'codex', 'id': 'a', 'running': true},
+    ];
+    input.add(jsonEncode({'type': 'snapshot', 'snapshot': {'sessions': rows}}));
+    input.add('{"type":"session.status","agentId":"codex","sessionId":"a","running":false}');
+    input.add('{"type":"session.upsert","session":{"agentId":"codex","id":"a","running":false}}');
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 1));
+    expect(notices.single.$2, AlertKind.completed);
+    final target = notices.single.$1;
+    expect(target, (host: 'pc', agent: 'codex', session: 'a', parent: null));
+    expect(c.sessions, hasLength(2));
+    input.add('{"type":"session.question","agentId":"codex","sessionId":"a","callId":"q"}');
+    input.add('{"type":"session.error","agentId":"codex","sessionId":"a","turnId":"t"}');
+    input.add('{"type":"session.status","agentId":"codex","sessionId":"a","turnId":"t","running":false,"interrupted":true}');
+    await tester.pump();
+    expect(notices.map((e) => e.$2), [AlertKind.completed, AlertKind.question, AlertKind.interrupted]);
+    await c.connectToSavedHost(const PairedHostConfig(
+      id: 'other', hostName: 'other', activeEndpoint: 'https://other.test', endpoints: [], token: 'test'));
+    api.snapshot = () async => {'sessions': rows};
+    expect((await c.resolveAlert(target))?.agentId, 'codex');
+    expect(c.hostConfig?.id, 'pc');
+    api.snapshot = () async => {'sessions': [rows.first]};
+    expect(await c.resolveAlert(target), isNull);
+    await c.removeSavedHost('pc');
+    expect(await c.resolveAlert(target), isNull);
+    c.dispose();
+  });
 
   testWidgets('verified compressed snapshot populates the entire live list', (tester) async {
     final api = _Client();

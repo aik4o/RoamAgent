@@ -738,6 +738,23 @@ fn read_transcript_messages(app_data_dir: &Path, session_id: &str, full_detail: 
     parse_transcript_str(&raw, full_detail)
 }
 
+fn transcript_alerts(id: &str, lines: &str) -> Vec<Value> {
+    let mut events = Vec::new();
+    for msg in parse_transcript_str(lines, false) {
+        if msg.interrupted == Some(true) {
+            events.push(json!({"type":"session.result","agentId":AGENT_ID,
+                "sessionId":id,"interrupted":true}));
+        }
+        for block in msg.blocks {
+            if let MessageBlock::UserQuestion { call_id, answered: false, .. } = block {
+                events.push(json!({"type":"session.question","agentId":AGENT_ID,
+                    "sessionId":id,"callId":call_id}));
+            }
+        }
+    }
+    events
+}
+
 fn conversation_json_to_summary(conv: &Value) -> Option<BridgeSessionSummary> {
     let id = conv.get("id")?.as_str()?.to_string();
     let meta = conv.get("metadata");
@@ -1317,8 +1334,14 @@ impl AntigravityAdapterState {
         }
     }
 
-    async fn poll_once(&self) {
+    async fn poll_once(&self, alerts: &mut crate::conversation_alerts::AlertLog) {
         if let Ok(fresh) = self.list_sessions_internal().await {
+            let root = self.cfg.app_data_dir.join("brain");
+            let paths = fresh.iter().filter(|s| !s.id.is_empty() &&
+                s.id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
+                .map(|s| (s.id.clone(), root.join(&s.id).join(".system_generated/logs/transcript.jsonl")))
+                .collect();
+            alerts.poll(&self.bus, root, paths, transcript_alerts).await;
             // Sync workspace additions/updates/removals first so sessions land inside their project
             let fresh_ws = self.list_workspaces_with_sessions(&fresh).await;
             {
@@ -1522,10 +1545,11 @@ pub fn spawn_antigravity_adapter(bus: Arc<HubBus>, cfg: AntigravityConfig) -> to
         let poll_state = Arc::clone(&state);
         workers.spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_secs(2));
+            let mut alerts = crate::conversation_alerts::AlertLog::default();
             ticker.tick().await;
             loop {
                 ticker.tick().await;
-                poll_state.poll_once().await;
+                poll_state.poll_once(&mut alerts).await;
             }
         });
 
@@ -1785,10 +1809,11 @@ mod tests {
             (StatusCode::OK, value)
         }).await;
         state.handle_rpc("createSession",json!({})).await.unwrap();
-        state.poll_once().await;
+        let mut alerts = crate::conversation_alerts::AlertLog::default();
+        state.poll_once(&mut alerts).await;
         assert!(state.last_sessions.read().await.contains_key(SID));
         state.awaiting_listing.write().await.insert(SID.into(), Instant::now() - Duration::from_secs(61));
-        state.poll_once().await;
+        state.poll_once(&mut alerts).await;
         assert!(!state.last_sessions.read().await.contains_key(SID));
     }
 
@@ -2051,6 +2076,20 @@ mod tests {
         let MessageBlock::UserQuestion { call_id, answered:true, .. } = &msgs[0].blocks[1] else { panic!() };
         assert_eq!(questions::step_index(call_id), Some(12));
         assert!(matches!(&msgs[3].blocks[0], MessageBlock::ToolResult {call_id:id, ..} if id==call_id));
+    }
+
+    #[test]
+    fn alert_for_pending_question_and_error_only() {
+        let question = json!({"step_index":10,"type":"PLANNER_RESPONSE","tool_calls":[
+            {"name":"ask_question","args":{"questions":[{"question":"private","options":["a","b"]}]}}
+        ]});
+        let error = json!({"step_index":12,"type":"ERROR_MESSAGE","error":"private"});
+        let alerts = transcript_alerts("test", &format!("{question}\n{error}"));
+        assert_eq!(alerts[0]["type"], "session.question");
+        assert_eq!(alerts[1]["interrupted"], true);
+        assert!(!json!(alerts).to_string().contains("private"));
+        let answer = json!({"step_index":11,"type":"GENERIC","source":"MODEL","status":"DONE","content":"A1: a"});
+        assert!(transcript_alerts("test", &format!("{question}\n{answer}")).is_empty());
     }
 
     #[test]

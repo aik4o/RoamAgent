@@ -558,6 +558,25 @@ class SettingsScreen extends StatelessWidget {
                 ),
               ),
               const Divider(height: 24),
+              _SectionHeader(title: '对话通知'),
+              ListTile(
+                leading: const Icon(Icons.notifications_outlined),
+                title: Text(settings.alertsAllowed ? '对话提醒已开启' : '开启对话提醒'),
+                subtitle: Text(settings.alertsAllowed
+                    ? '完成、提问、审批或中断时提醒，点通知查看对话'
+                    : '请在系统设置中允许通知和横幅提醒'),
+                trailing: const Icon(Icons.chevron_right_rounded),
+                onTap: settings.openAlertSettings,
+              ),
+              SwitchListTile(
+                secondary: const Icon(Icons.sync_rounded),
+                title: const Text('后台持续连接'),
+                subtitle: const Text('切到后台后继续监听当前电脑，会显示常驻通知并增加耗电'),
+                value: settings.backgroundConnection,
+                onChanged: settings.alertsAllowed || settings.backgroundConnection
+                    ? settings.setBackgroundConnection : null,
+              ),
+              const Divider(height: 24),
               _SectionHeader(title: '外观与偏好'),
               ListTile(
                 leading: const Icon(Icons.brightness_6_outlined),
