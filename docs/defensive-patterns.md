@@ -45,3 +45,5 @@
     - **只读与隔离**：读取 Codex 选项用 `thread/read`，不要在查询时申请写入权。仅在恢复同一 ID 明确返回写入冲突时[入队](postmortem/0009-codex-active-writer.md)。提交结果不明时禁止自动重发。验证第三方 CLI 时先用隔离配置和过期的模拟记录检查启动副作用。Claude Code 子进程须覆盖本次启动的历史保留期。见复盘 [0006](postmortem/0006-session-options-writer.md) 和 [0007](postmortem/0007-cli-retention.md)。
 11. **严禁顺手格式化无关代码**
     - **要求**：遵守用户全局铁律，提交的 Diff 只包含完成当前任务所需的最小行集合，禁止执行全局 `dart format` / `cargo fmt` 改动无关代码。
+12. **公开示例使用虚构的主机名和域名**
+    - 配对提示、文档和测试使用通用设备名与 `example.com` 下的示例地址。发布前分别检查源码、发布说明和解包后的文件，核对是否含真实主机名、域名或本机凭证。检查结果只记录命中文件和数量。见[复盘 0016](postmortem/0016-public-examples.md)。

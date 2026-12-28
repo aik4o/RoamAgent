@@ -24,3 +24,4 @@ RoamAgent 手机端需要在脱离 USB 数据线与局域网的 4G/5G 环境下�
 
 - **收益**：手机无需插线、不限局域网、不抢占 Android VPN 槽位即可秒连多台主机，且固定域名不会在重启后失效；叠加 E2EE v2 后即使经过 Cloudflare 边缘节点也无法解密业务载荷。
 - **代价**：首次接入新主机需要为该主机执行一次 `cloudflared tunnel create` 与 DNS CNAME 绑定，且主机本机需常驻一个轻量 `cloudflared.exe` 进程。
+- 删除文档示例无法撤回旧版本中的地址，因此同步撤销旧入口。新入口已通过公网健康检查，未更新配置的主机暂时无法经原地址连接。验证范围见[复盘 0016](../../../../docs/postmortem/0016-public-examples.md)。
