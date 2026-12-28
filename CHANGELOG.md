@@ -4,6 +4,9 @@
 
 ## [Unreleased]
 
+### Changed
+- Android 桌面图标改为蓝底白色字母 R。
+
 ## [0.1.123] - 2026-12-28
 
 ### Fixed
