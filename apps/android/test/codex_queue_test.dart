@@ -10,6 +10,7 @@ class _Writer extends BridgeClient {
   final attempts = <bool>[];
   int reads = 0;
   int? failure = 412;
+  bool queued = true;
   @override
   bool get hasE2ee => true;
 
@@ -72,7 +73,7 @@ class _Writer extends BridgeClient {
     if (failure != null && !confirmDesktopSettings) {
       throw BridgeApiException(failure!, 'occupied');
     }
-    onQueued?.call();
+    if (queued) onQueued?.call();
     return null;
   }
 }
@@ -109,6 +110,30 @@ void main() {
     expect(api.reads, 3);
     c.dispose();
   });
+  for (final leave in [false, true]) {
+    testWidgets('accepted first message before subscription recovers from history (leave=$leave)', (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      final api = _Writer()
+        ..failure = null
+        ..queued = false;
+      final c = _Controller(api);
+      await c.connectToSavedHost(const PairedHostConfig(
+        id: 'test', hostName: 'test', activeEndpoint: 'http://localhost', endpoints: [], token: '',
+      ));
+      final empty = session.copyWith(blank: true);
+      await c.openForFirstPrompt(empty, limit: 25);
+      await c.sendMessage(empty, 'text', onQueued: () => fail('not queued'));
+      expect(api.reads, 0);
+      if (leave) c.closeSession(empty);
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(api.reads, leave ? 0 : 1);
+      await tester.pump(const Duration(seconds: 20));
+      expect(api.attempts, [false]);
+      expect(api.reads, leave ? 0 : 3);
+      expect(c.messagesFor('one').where((m) => m.role == 'user').length, leave ? 0 : 1);
+      c.dispose();
+    });
+  }
   testWidgets('first queued check starts within half a second without resubmitting', (tester) async {
     SharedPreferences.setMockInitialValues({});
     final api = _Writer()..failure = null;

@@ -1311,7 +1311,8 @@ class BridgeController extends ChangeNotifier {
     _queueWatch++;
   }
 
-  void _followQueuedTurn(String sid, String text, bool hasFiles, int beforeSeq, int gen) {
+  void _followCodexTurn(String sid, String text, bool hasFiles, int beforeSeq, int gen,
+      {bool firstPrompt = false}) {
     _stopQueueWatch();
     final watch = _queueWatch;
     bool active() => !_manualDisconnect && _connectGen == gen && watch == _queueWatch &&
@@ -1320,8 +1321,18 @@ class BridgeController extends ChangeNotifier {
     var checks = 0;
     Future<void> check() async {
       if (!active()) return;
+      // On a fresh thread, a fast RPC can beat the WebSocket subscription.
+      // Read back only if the user event is missing. Never resubmit the prompt.
+      bool hasFirstUser() => messagesFor(sid).any((m) => m.role == 'user');
+      if (firstPrompt && hasFirstUser()) return;
       await _refreshActiveSessionMessages();
       if (!active()) return;
+      if (firstPrompt) {
+        if (!hasFirstUser() && ++checks < 4) {
+          _queueTimer = Timer(Duration(seconds: checks), check);
+        }
+        return;
+      }
       final messages = _messagesBySession[sid] ?? const <BridgeMessage>[];
       final latest = messages.lastOrNull;
       final user = messages.reversed.where((m) => m.role == 'user').firstOrNull;
@@ -1349,14 +1360,17 @@ class BridgeController extends ChangeNotifier {
     final host = _hostConfig?.id;
     bool active() => !_manualDisconnect && gen == _connectGen && host == _hostConfig?.id &&
         _subscribedAgentId == session.agentId && _subscribedSessionId == session.id;
+    var queued = false;
+    final firstPrompt = session.agentId == 'codex' && session.blank && messagesFor(session.id).isEmpty;
     Future<BridgeSessionSummary?> send(bool confirmed) {
       final beforeSeq = _messagesBySession[session.id]?.lastOrNull?.seq ?? -1;
       return client.sendMessage(
         session.agentId, session.id, text, files: files,
         confirmDesktopSettings: confirmed,
         onQueued: () {
+          queued = true;
           if (!active()) return;
-          _followQueuedTurn(session.id, text, files.isNotEmpty, beforeSeq, gen);
+          _followCodexTurn(session.id, text, files.isNotEmpty, beforeSeq, gen);
           onQueued?.call();
         },
       );
@@ -1376,6 +1390,9 @@ class BridgeController extends ChangeNotifier {
     if (continued != null && active()) {
       _upsertSession(continued);
       return continued;
+    }
+    if (firstPrompt && !queued && active()) {
+      _followCodexTurn(session.id, text, files.isNotEmpty, -1, gen, firstPrompt: true);
     }
     return null;
   }
