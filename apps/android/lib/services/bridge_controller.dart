@@ -92,6 +92,17 @@ class BridgeController extends ChangeNotifier {
 
   // Per-session paginated message state (only kept for open/visited sessions)
   final Map<String, List<BridgeMessage>> _messagesBySession = {};
+  // Local display only. Never feed a preview into history, cursors or queue matching.
+  BridgeMessage? _acceptedFirst;
+  final _turnErrors = <(String, String), String>{};
+  String? turnError(BridgeSessionSummary s) => _turnErrors[(s.agentId, s.id)];
+
+  List<BridgeMessage> displayMessages(BridgeSessionSummary s) {
+    final rows = messagesFor(s.id);
+    if (_subscribedAgentId != s.agentId || _subscribedSessionId != s.id ||
+        _acceptedFirst == null || rows.any((m) => m.role == 'user')) return rows;
+    return [_acceptedFirst!, ...rows];
+  }
   final Map<String, bool> _hasMoreBySession = {};
   final Map<String, int?> _nextBeforeSeqBySession = {};
   final Map<String, bool> _loadingOlderBySession = {};
@@ -210,6 +221,8 @@ class BridgeController extends ChangeNotifier {
     _sessions = const [];
     _pendingApprovals = const [];
     _messagesBySession.clear();
+    _acceptedFirst = null;
+    _turnErrors.clear();
     _hasMoreBySession.clear();
     _nextBeforeSeqBySession.clear();
     _loadingOlderBySession.clear();
@@ -754,6 +767,7 @@ class BridgeController extends ChangeNotifier {
           final sid = map['sessionId']?.toString();
           final running = map['running'] == true;
           if (target != null) {
+            if (running) _turnErrors.remove((target.agent, target.session));
             if (!running && (map['turnId'] != null || map['interrupted'] == true)) {
               alerts.result(target, map['turnId'] as String?, interrupted: map['interrupted'] == true);
             } else {
@@ -780,8 +794,19 @@ class BridgeController extends ChangeNotifier {
               .toList();
           notifyListeners();
         case 'session.error':
-          if (target != null) alerts.result(target, map['turnId'] as String?, interrupted: true);
-          _lastError = map['message']?.toString();
+          if (target != null) {
+            alerts.result(target, map['turnId'] as String?, interrupted: true);
+            // Provider errors can contain request details. Keep raw text out of the UI.
+            final error = map['message']?.toString() ?? '';
+            _turnErrors[(target.agent, target.session)] =
+                error.contains('model_not_found') || error.contains('model is not supported')
+                    ? '当前账号或客户端不支持这个模型。请点标题切换模型，或检查电脑端版本。'
+                    : '本次回复失败，请在电脑端查看原因。';
+            if (target.agent == 'codex' && _subscribedAgentId == target.agent &&
+                _subscribedSessionId == target.session && messagesFor(target.session).isEmpty) {
+              unawaited(_refreshActiveSessionMessages());
+            }
+          }
           notifyListeners();
         case 'session.result':
           if (target != null) {
@@ -1206,6 +1231,7 @@ class BridgeController extends ChangeNotifier {
 
   void _subscribe(BridgeSessionSummary session, int limit) {
     _stopQueueWatch();
+    _acceptedFirst = null;
     if (_subscribedSessionId != null && _subscribedAgentId != null) {
       _sendWs({
         'type': 'session.unsubscribe',
@@ -1392,6 +1418,13 @@ class BridgeController extends ChangeNotifier {
       return continued;
     }
     if (firstPrompt && !queued && active()) {
+      if (text.isNotEmpty && !messagesFor(session.id).any((m) => m.role == 'user')) {
+        _acceptedFirst = BridgeMessage(
+          seq: -1, time: DateTime.now().millisecondsSinceEpoch, role: 'user',
+          blocks: [MessageBlock(type: 'text', text: text)],
+        );
+        notifyListeners();
+      }
       _followCodexTurn(session.id, text, files.isNotEmpty, -1, gen, firstPrompt: true);
     }
     return null;

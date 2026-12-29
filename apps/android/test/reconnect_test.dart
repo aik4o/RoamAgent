@@ -230,10 +230,18 @@ void main() {
     expect(target, (host: 'pc', agent: 'codex', session: 'a', parent: null));
     expect(c.sessions, hasLength(2));
     input.add('{"type":"session.question","agentId":"codex","sessionId":"a","callId":"q"}');
-    input.add('{"type":"session.error","agentId":"codex","sessionId":"a","turnId":"t"}');
+    input.add('{"type":"session.error","agentId":"codex","sessionId":"a","turnId":"t","message":"model_not_found private"}');
     input.add('{"type":"session.status","agentId":"codex","sessionId":"a","turnId":"t","running":false,"interrupted":true}');
     await tester.pump();
     expect(notices.map((e) => e.$2), [AlertKind.completed, AlertKind.question, AlertKind.interrupted]);
+    final failed = c.sessions.singleWhere((s) => s.agentId == 'codex');
+    expect(c.turnError(failed), contains('切换模型'));
+    expect(c.turnError(failed), isNot(contains('private')));
+    expect(c.turnError(c.sessions.singleWhere((s) => s.agentId == 'antigravity')), isNull);
+    expect(c.lastError, isNull);
+    input.add('{"type":"session.status","agentId":"codex","sessionId":"a","running":true}');
+    await tester.pump();
+    expect(c.turnError(failed), isNull);
     await c.connectToSavedHost(const PairedHostConfig(
       id: 'other', hostName: 'other', activeEndpoint: 'https://other.test', endpoints: [], token: 'test'));
     api.snapshot = () async => {'sessions': rows};

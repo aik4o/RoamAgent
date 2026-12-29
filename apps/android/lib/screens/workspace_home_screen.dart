@@ -1741,6 +1741,14 @@ class WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
                     : _buildEmptyNewChatView(context, selectedWs, hostName)
                 : _buildMessagesList(context, active),
           ),
+          if (active != null && c.turnError(active) != null)
+            Semantics(
+              liveRegion: true,
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
+                child: Text(c.turnError(active)!, style: TextStyle(color: scheme.error, fontSize: 13)),
+              ),
+            ),
           if (c.agents.isEmpty)
             SafeArea(child: Padding(
               padding: const EdgeInsets.all(16),
@@ -1948,7 +1956,7 @@ class WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
       return Center(child: Text('加载失败: $_sessionError'));
     }
 
-    final messages = c.messagesFor(active.id);
+    final messages = c.displayMessages(active);
     final stream = c.activeStreamFor(active.id);
     final hasMore = c.hasMoreFor(active.id);
     final loadingOlder = c.isLoadingOlderFor(active.id);

@@ -43,7 +43,72 @@ struct CodexGlobalState {
 }
 
 #[cfg(windows)]
+fn registered_desktop_server() -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use std::ptr::null_mut;
+    use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS};
+    use windows_sys::Win32::Storage::Packaging::Appx::{
+        GetPackagePathByFullName, GetPackagesByPackageFamily,
+    };
+
+    // The current user's Store registration is authoritative. A slow PowerShell
+    // startup must not silently switch the app-server to an older npm CLI.
+    let family = windows_sys::core::w!("OpenAI.Codex_2p2nqsd0c76g0");
+    let (mut count, mut len) = (0, 0);
+    // SAFETY: the family is NUL-terminated. The size query takes null outputs.
+    let query = unsafe {
+        GetPackagesByPackageFamily(family, &mut count, null_mut(), &mut len, null_mut())
+    };
+    if query != ERROR_INSUFFICIENT_BUFFER || count == 0 {
+        return None;
+    }
+    let mut names = vec![null_mut(); count as usize];
+    let mut buffer = vec![0u16; len as usize];
+    // SAFETY: both buffers match the returned capacities and stay alive throughout
+    // the loop. If registration changes and the buffers no longer fit, bail out.
+    let result = unsafe {
+        GetPackagesByPackageFamily(family, &mut count, names.as_mut_ptr(), &mut len, buffer.as_mut_ptr())
+    };
+    if result != ERROR_SUCCESS {
+        return None;
+    }
+    for name in names.into_iter().take(count as usize).filter(|n| !n.is_null()) {
+        let mut size = 0;
+        // SAFETY: name points into buffer. Read the UTF-16 path only after success.
+        let mut path = unsafe {
+            if GetPackagePathByFullName(name, &mut size, null_mut()) != ERROR_INSUFFICIENT_BUFFER {
+                continue;
+            }
+            let mut path = vec![0u16; size as usize];
+            if GetPackagePathByFullName(name, &mut size, path.as_mut_ptr()) != ERROR_SUCCESS {
+                continue;
+            }
+            path
+        };
+        path.truncate(path.iter().position(|c| *c == 0)?);
+        let exe = PathBuf::from(std::ffi::OsString::from_wide(&path)).join(r"app\resources\codex.exe");
+        if exe.is_absolute() && exe.is_file() {
+            return Some(exe);
+        }
+    }
+    None
+}
+
+#[cfg(all(windows, test))]
+#[test]
+#[ignore = "requires Codex Desktop installed for the current user"]
+fn resolves_registered_desktop_without_powershell() {
+    let start = std::time::Instant::now();
+    let exe = registered_desktop_server().expect("desktop registration");
+    assert!(exe.ends_with(r"app\resources\codex.exe"));
+    eprintln!("native desktop lookup: {:?}", start.elapsed());
+}
+
+#[cfg(windows)]
 async fn desktop_server() -> Option<PathBuf> {
+    if let Ok(Some(exe)) = tokio::task::spawn_blocking(registered_desktop_server).await {
+        return Some(exe);
+    }
     // A Hub started at login does not inherit Codex Desktop's PATH. Resolve the
     // registered package for the current user, never an arbitrary project binary.
     let powershell = PathBuf::from(env::var_os("SystemRoot")?)

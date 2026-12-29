@@ -38,7 +38,7 @@ flowchart LR
 - **配对与端到端加密**：[`auth.rs`](../crates/bridge-hub/src/auth.rs)、[`pairing.rs`](../crates/bridge-hub/src/pairing.rs) 与 [`e2ee.rs`](../crates/bridge-hub/src/e2ee.rs) 实现一次扫码持久化配对与 **E2EE v2**（X25519 临时密钥协商 + HKDF + AEAD，WS 帧带严格递增序号防重放与防降级）。
 - **公网穿透与寻址**：[`tunnel.rs`](../crates/bridge-hub/src/tunnel.rs) 管理公网穿透线路（优先 Cloudflare Named Tunnel 等持久线路）；[`rendezvous.rs`](../crates/bridge-hub/src/rendezvous.rs) 借助 `ntfy.sh` 加密主题实现公网地址变更自动发现。
 - [连接管理](../crates/bridge-hub/src/connections.rs)经 E2EE `POST /api/v1/host/agents/{id}/connection` 切换连接，保存至 `~/.agent-bridge/agent-connections.json`。总线按配置接入并同步快照，`launcher.rs` 检测与唤醒。
-- [Codex 适配器](../crates/bridge-hub/src/codex_adapter.rs)独立启动并分页读取项目和对话。Windows 依次选用 `CODEX_BIN`、桌面版或 CLI。原客户端持有写入权时，消息用 `thread/queue/add` 入队，回执带 `queued` 和 `queueId`。0.180 本地侧聊可在新分支写入归属和索引。[ACP](../crates/bridge-hub/src/agy.rs) 按软件隔离会话。[本机 CLI](../crates/bridge-hub/src/local_cli.rs) 读取 JSONL，按原 ID 或文件续聊。
+- [Codex 适配器](../crates/bridge-hub/src/codex_adapter.rs)独立启动并分页读取项目和对话。Windows 依次选用 `CODEX_BIN`、桌面版或 CLI。桌面版先查当前用户的 Windows 应用包注册，查不到时再用 PowerShell。原客户端持有写入权时，消息用 `thread/queue/add` 入队，回执带 `queued` 和 `queueId`。0.180 本地侧聊可在新分支写入归属和索引。[ACP](../crates/bridge-hub/src/agy.rs) 按软件隔离会话。[本机 CLI](../crates/bridge-hub/src/local_cli.rs) 读取 JSONL，按原 ID 或文件续聊。
 - [Antigravity](../crates/bridge-hub/src/antigravity_adapter.rs) 在 Windows 匹配本机服务，用 `ConversationService` 管理对话，`StartCascade` 新建侧聊并核对归属，`UpdateConversationAnnotations` 合并并回读权限，`SendUserCascadeMessage` 追问。轮询推送消息并核验提问答复。
 - **语音识别服务**：[`voice.rs`](../crates/bridge-hub/src/voice.rs) 管理 `GET/POST /api/v1/host/voice-asr` 多服务商配置（持久化至 `~/.agent-bridge/voice_asr.json`，支持硅基流动 / Groq 免费云端、自定义 OpenAI 兼容 `/audio/transcriptions` 接口及本地离线 `SenseVoiceSmall`），不记录语音文本日志；仅在选中本地离线模式时按需预热 Python Worker。
 

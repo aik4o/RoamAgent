@@ -124,13 +124,17 @@ void main() {
       await c.openForFirstPrompt(empty, limit: 25);
       await c.sendMessage(empty, 'text', onQueued: () => fail('not queued'));
       expect(api.reads, 0);
+      expect(c.messagesFor('one'), isEmpty);
+      expect(c.displayMessages(empty).single.blocks.single.text, 'text');
       if (leave) c.closeSession(empty);
+      if (leave) expect(c.displayMessages(empty), isEmpty);
       await tester.pump(const Duration(milliseconds: 500));
       expect(api.reads, leave ? 0 : 1);
       await tester.pump(const Duration(seconds: 20));
       expect(api.attempts, [false]);
       expect(api.reads, leave ? 0 : 3);
       expect(c.messagesFor('one').where((m) => m.role == 'user').length, leave ? 0 : 1);
+      expect(c.displayMessages(empty).where((m) => m.role == 'user').length, leave ? 0 : 1);
       c.dispose();
     });
   }
