@@ -127,14 +127,6 @@ class _ChatScreenState extends State<ChatScreen> {
             ),
           ],
         ),
-        actions: [
-          if (liveSession.running)
-            IconButton(
-              tooltip: '停止生成',
-              icon: const Icon(Icons.stop_circle_outlined),
-              onPressed: () => c.cancelSession(liveSession),
-            ),
-        ],
       ),
       body: Column(
         children: [

@@ -1708,12 +1708,6 @@ class WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
               selectedIcon: const _SideChatIcon(side: true),
               onPressed: _openSideChats,
             ),
-          if (activeRunning)
-            IconButton(
-              tooltip: '停止生成',
-              icon: const Icon(Icons.stop_circle_outlined),
-              onPressed: () => c.cancelSession(active),
-            ),
         ],
       ),
       body: Column(

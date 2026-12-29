@@ -7,6 +7,7 @@ import 'package:agent_bridge_android/models/bridge_models.dart';
 import 'package:agent_bridge_android/models/chat_file.dart';
 import 'package:agent_bridge_android/models/project_list.dart';
 import 'package:agent_bridge_android/models/session_options.dart';
+import 'package:agent_bridge_android/screens/chat_screen.dart';
 import 'package:agent_bridge_android/screens/workspace_home_screen.dart';
 import 'package:agent_bridge_android/screens/settings_screen.dart';
 import 'package:agent_bridge_android/services/app_settings.dart';
@@ -59,6 +60,13 @@ class _Host extends BridgeController {
   _Host(_Choices api, {this.second = false, this.primary = 'codex'}) : super(client: api);
   final String primary;
   final bool second;
+  bool running = false;
+  final cancelled = <String>[];
+
+  @override
+  Future<void> cancelSession(BridgeSessionSummary session) async {
+    cancelled.add(session.id);
+  }
 
   @override
   ConnectionStatus get status => ConnectionStatus.connected;
@@ -106,6 +114,7 @@ class _Host extends BridgeController {
       'title': 'Original conversation',
       'agentId': primary,
       'workspaceId': 'work',
+      'running': running,
     }),
   ];
   @override
@@ -217,6 +226,40 @@ void _expectChatPosition(WidgetTester tester, {required bool side}) {
 }
 
 void main() {
+  testWidgets('running chats keep stop in the composer only', (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+      const MethodChannel('agent_bridge/device'), (call) async => null,
+    );
+    final settings = AppSettings();
+    await settings.load();
+    final c = _Host(_Choices())..running = true;
+    final key = GlobalKey<WorkspaceHomeScreenState>();
+    await tester.pumpWidget(MaterialApp(
+      home: WorkspaceHomeScreen(key: key, controller: c, settings: settings),
+    ));
+    await key.currentState!.openNotification(c.sessions.single);
+    await tester.pump();
+    expect(find.textContaining('工作中'), findsOneWidget);
+    expect(find.byTooltip('侧边聊天'), findsOneWidget);
+
+    Future<void> checkStop() async {
+      expect(find.byIcon(Icons.stop_circle_outlined), findsNothing);
+      expect(find.byTooltip('停止生成'), findsNothing);
+      await tester.tap(find.byIcon(Icons.stop_rounded));
+      expect(c.cancelled, ['original']);
+      c.cancelled.clear();
+    }
+
+    await checkStop();
+    await tester.pumpWidget(MaterialApp(home: ChatScreen(controller: c, session: c.sessions.single)));
+    await tester.pump();
+    await checkStop();
+    await tester.pumpWidget(const SizedBox.shrink());
+    c.dispose();
+    settings.dispose();
+  });
+
   testWidgets('Dot opens the personal chat and sends plain text without creating a session', (tester) async {
     SharedPreferences.setMockInitialValues({});
     tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(

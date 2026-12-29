@@ -8,6 +8,8 @@ Status: implemented
 
 ## Decision
 
+[聊天页](../../../../apps/android/lib/screens/workspace_home_screen.dart)和[独立聊天页](../../../../apps/android/lib/screens/chat_screen.dart)在对话运行时保留输入框旁的停止按钮。顶栏重复放置同一操作会挤占标题空间，因此移除顶栏的停止按钮，保留侧聊入口。
+
 [聊天页](../../../../apps/android/lib/screens/workspace_home_screen.dart)在聊天内容左滑或点击顶部分栏图标时打开[右侧面板](../../../../apps/android/lib/screens/side_chats.dart)。图标右侧填实，标明面板位置。进入侧聊后图标高亮，长按可查看名称。新建普通对话保留左侧栏按钮和 `/new` 命令。左右两栏各自处理滑动。按主机、Agent 和主对话区分列表。主对话与侧聊分别保留草稿，侧聊内也可直接返回主对话。手机根据当前主机是否声明相应能力启用操作。
 
 [反重力适配器](../../../../crates/bridge-hub/src/antigravity_adapter/side_chats.rs)核对当前主对话可见性，通过本机 `GetAllCascadeTrajectories` 读取主对话的 `sideQuestionCascadeIds` 和标题，逐条核实侧聊类型并排除归档项。该接口只包含已加载的摘要。首次联调时，普通列表的 100 条对话只有 3 条在摘要中，直接查询其余对话会报 HTTP 500。缺失时只为目标主对话及其引用的侧聊调用 `GetConversationMetadata`，随后回读摘要。
@@ -28,6 +30,8 @@ Status: implemented
 左栏保留按项目和最近对话两种视图。Codex 和反重力桌面端共用聊天页入口，反重力 CLI 的对话库仍独立。标题可用空间增大，点按新建普通对话需先打开左侧栏。旧 Hub 不具备能力时显示更新提示。设置多一次点击，默认 Agent 仅作用于手机，当前电脑的连接方式仍由其配对设备共享。桌面软件保持普通启动。
 
 ## Verification
+
+[运行中对话测试](../../../../apps/android/test/drawer_agent_test.dart)通过。两个页面均未显示顶栏停止图标，点击输入栏停止按钮后，模拟控制器各收到一次当前对话的取消请求。未在真机验证本次调整。
 
 分栏图标调整后，[窄屏测试](../../../../apps/android/test/drawer_agent_test.dart)通过，覆盖顶栏移除新建按钮、左侧栏新建对话和不支持侧聊时隐藏右侧入口。360 逻辑像素宽的 Flutter 预览中，浅色和深色主题下均能看清右侧实心栏，进入侧聊后图标高亮。[v0.1.118 真机验证](../bug-fix/2026-12-28-mobile-reconnect.md)中，Codex 新对话页右上角仅显示右侧填实的分栏图标，点按可打开和关闭侧聊面板。未新建侧聊或在真机切换反重力主对话。
 
