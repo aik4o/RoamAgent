@@ -41,6 +41,7 @@ class ReleaseGateTest(unittest.TestCase):
         core = dict(conversation=1, voice_switch=10, voice_repeat=10)
         self.assertEqual(gate.checks_for(["docs/info.md", "apps/android/test/codex_test.dart"]), core)
         self.assertIn("voice_errors", gate.checks_for(["scripts/voice_asr_worker.py"]))
+        self.assertIn("rtc_rpc", gate.checks_for(["apps/android/android/app/webrtc-rules.pro"]))
         self.assertIn("agent/deepseek-harness", gate.checks_for(["packages/dsh-bridge-plugin/src/a.ts"]))
         self.assertIn("agent/pi", gate.checks_for(["crates/bridge-hub/src/local_cli/history.rs"]))
         self.assertIn("upgrade", gate.checks_for(["install-agent-bridge.ps1"]))

@@ -19,6 +19,8 @@ Status: implemented
 
 ## Consequences
 
+Android 同时保留 WebRTC 和 JNI Zero 的入口类。额外保留少量桥接代码，避免按名称查找的依赖被删除。仅捕获加载异常无法处理原生进程中止。签名后核对类定义，沿用原有公网真机门禁。见[故障复盘](../../../../docs/postmortem/0018-webrtc-jni.md)。
+
 能否打洞取决于两端网络。默认开启时会向 Cloudflare 和 Google 的 STUN 服务发探测，服务可见来源地址，已配对的对端可见候选地址。参见 [WebRTC 地址隐私](https://www.rfc-editor.org/rfc/rfc8828.html)。维持直连会增加流量和耗电。未连上时无需重扫。对端已接收但手机未收到回执时仍需人工确认。
 
 ## Verification

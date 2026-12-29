@@ -101,6 +101,10 @@ internal class RtcRpc(context: Context, messenger: BinaryMessenger) {
 
         fun start() {
             if (factory == null) {
+                // A missing JNI bootstrap class aborts ART inside nativeLoad before
+                // Kotlin can catch it. Fail this optional transport on the JVM first.
+                app.classLoader.loadClass("org.jni_zero.JniZero")
+                app.classLoader.loadClass("org.jni_zero.CommonApis")
                 PeerConnectionFactory.initialize(
                     PeerConnectionFactory.InitializationOptions.builder(app).createInitializationOptions()
                 )

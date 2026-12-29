@@ -206,6 +206,11 @@ jobs:
           signers=$("$tools/apksigner" verify --print-certs "$apk")
           test "$(echo "$signers" | awk '/certificate SHA-256 digest:/{print $NF}')" = 6d466534a1cb87e0e2e64aa514c322ba675b449e1c2a14c8b02eb0b1471deee5
           "$tools/aapt" dump badging "$apk" > "$RUNNER_TEMP/badging"
+          unzip -q "$apk" 'classes*.dex' -d "$RUNNER_TEMP/rtc-dex"
+          "$tools/dexdump" -n "$RUNNER_TEMP"/rtc-dex/classes*.dex | awk -F"'" '/Class descriptor/ {print $2}' > "$RUNNER_TEMP/rtc-classes"
+          for cls in org/webrtc/PeerConnectionFactory org/jni_zero/JniZero org/jni_zero/CommonApis; do
+            grep -Fxq "L$cls;" "$RUNNER_TEMP/rtc-classes" || { echo "Missing WebRTC JNI class $cls"; exit 1; }
+          done
           grep -F "package: name='com.agentbridge.agent_bridge_android' versionCode='$BUILD' versionName='$VERSION'" "$RUNNER_TEMP/badging"
           unzip -p AgentBridge-windows-hub.zip release.json | jq -e --arg v "$VERSION" '.version==$v and .protocolVersion==2'
           sha256sum "$apk" AgentBridge-windows-hub.zip > SHA256SUMS.txt

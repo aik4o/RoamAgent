@@ -34,7 +34,7 @@ def checks_for(paths):
         if not path.startswith(("apps/android/", "crates/", "packages/", "scripts/")):
             continue
         name = path.lower()
-        if name.endswith(("/direct_rpc.dart", "/rtcrpc.kt", "/server/rtc.rs")):
+        if name.endswith(("/direct_rpc.dart", "/rtcrpc.kt", "/server/rtc.rs", "/webrtc-rules.pro")):
             checks.update(rtc_rpc=1, rtc_fallback=1, reconnect=1, reconnect_usb=1)
         shared = any(x in name for x in (
             "workspace_home_screen", "bridge_controller", "bridge_client", "bridge-protocol",

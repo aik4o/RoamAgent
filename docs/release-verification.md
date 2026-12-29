@@ -10,7 +10,7 @@
 
 ## 真机步骤
 
-在获准使用的测试电脑与实体手机上核对 `SHA256SUMS.txt`，安装同一目录的 APK 和 Windows ZIP。使用隔离账号和测试项目，保持桌面 Agent 正常启动。不要用日常对话、个人录音或生产凭证。用对应提交的[脚本](../scripts/release_gate.py)和目录内的 `acceptance.json`。
+在获准使用的电脑与实体手机上核对 `SHA256SUMS.txt`，安装同一目录的 APK 和 Windows ZIP。直接使用本机已登录的 Agent 账号，无需另备测试账号。保持桌面 Agent 正常运行，只在新建的测试项目和测试对话中操作。避免改动日常对话、复制登录凭证或使用私人录音。用对应提交的[脚本](../scripts/release_gate.py)和目录内的 `acceptance.json`。
 
 同一台电脑用独立配置目录运行测试 Hub 时，通过 `--host-name RoamTest-A` 指定未使用的配对名称。手机按主机名保存配对，同名注册会替换原记录。别名不隔离账号、密钥或端口，仍需单独配置。
 
