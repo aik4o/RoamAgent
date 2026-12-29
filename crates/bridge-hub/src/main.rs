@@ -26,7 +26,7 @@ fn default_tunnel_config_path() -> Option<PathBuf> {
     Some(PathBuf::from(home).join(".agent-bridge").join("tunnel.json"))
 }
 
-fn parse_args() -> CliOptions {
+fn parse_args(args: impl Iterator<Item = String>) -> CliOptions {
     let mut cfg = HubConfig {
         auth_store_path: default_auth_path(),
         tunnel_config_path: default_tunnel_config_path(),
@@ -42,9 +42,22 @@ fn parse_args() -> CliOptions {
     let mut antigravity_ls_address = None;
     let mut antigravity_csrf_token = None;
 
-    let mut args = env::args().skip(1);
+    let mut args = args;
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--host-name" => {
+                // A second profile on this PC must not replace the saved phone
+                // pairing of the default host when their token stores differ.
+                let name = args.next().unwrap_or_default();
+                let name = name.trim();
+                if name.is_empty() || name.starts_with('-') || name.chars().count() > 64
+                    || name.chars().any(char::is_control)
+                {
+                    eprintln!("--host-name 需要 1 到 64 个有效字符");
+                    std::process::exit(2);
+                }
+                cfg.host_name = Some(name.to_owned());
+            }
             "--host" => {
                 if let Some(v) = args.next() {
                     cfg.host = v;
@@ -103,7 +116,7 @@ async fn main() {
         )
         .init();
 
-    let opts = parse_args();
+    let opts = parse_args(env::args().skip(1));
     let hub = match start_hub(opts.hub).await {
         Ok(h) => h,
         Err(err) => {
@@ -156,4 +169,18 @@ async fn main() {
     let _ = tokio::signal::ctrl_c().await;
     println!("\n正在关闭 AgentBridge Rust Hub...");
     hub.shutdown().await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn isolated_profile_can_use_a_distinct_pairing_name() {
+        assert!(parse_args(std::iter::empty()).hub.host_name.is_none());
+        let args = ["--host-name", "  QA  ", "--port", "20109"];
+        let cfg = parse_args(args.into_iter().map(String::from)).hub;
+        assert_eq!(cfg.host_name.as_deref(), Some("QA"));
+        assert_eq!(cfg.port, 20109);
+    }
 }
