@@ -20,6 +20,7 @@ Status: implemented
 
 ## Alternatives considered
 
+- 空白输入框切换项目也走已有的新对话流程，联动保存和恢复草稿。去掉发送时的目标检查会放过真正的中途切换。把文字随项目迁移会覆盖另一份草稿。代价是跨项目复用文字需要主动复制。见[首次发送复盘](../../../../docs/postmortem/0017-project-first-send.md)。
 - 直接把预览插入正式历史会占用分页序号，同文重发也可能被错合并。预览独立展示，失败或取消时把原文放回新草稿之前。
 - [对方的 Codex 接入说明](https://github.com/liguobao/ds-harness-remote/blob/28a94261b83c54f25f5ff735f94220ba6f5be456/docs/codex-remote.md)建议冲突时释放原写入端。保留已有原对话队列可让电脑继续工作。自动同意沿用电脑权限会掩盖手机与电脑的设置差异。
 - 完整移植 WebRTC、TURN 与中继需要协调服务。先在已有线路并行探测，不并行发送业务消息，不改变 E2EE v2 协议。

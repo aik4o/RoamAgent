@@ -924,6 +924,7 @@ class WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
 
   Future<void> _showProjectPicker() async {
     final targetAgent = _effectiveAgentId;
+    final origin = _currentDraftKey();
     final projects = ProjectList(widget.controller.workspaces, widget.controller.sessions,
         agentId: targetAgent);
     final workspaces = [for (final key in projects.keys) projects.byKey[key]!];
@@ -1005,13 +1006,9 @@ class WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
       ),
     );
 
-    if (picked == null || !mounted) return;
-    if (_activeSession != null && _activeSession!.workspaceId != picked.id) {
-      // Switching to another project from an existing chat opens a fresh composer for that project.
-      _startNewChat(workspaceId: picked.id);
-    } else {
-      setState(() => _selectedWorkspaceId = picked.id);
-    }
+    if (picked == null || !mounted || origin != _currentDraftKey() || currentWsId == picked.id) return;
+    // A blank composer also owns a project-specific draft.
+    _startNewChat(workspaceId: picked.id);
   }
 
   Future<void> _showAddProjectDialog({String? initialAgentId}) async {

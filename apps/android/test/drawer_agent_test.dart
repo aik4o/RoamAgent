@@ -144,6 +144,30 @@ class _SendHost extends _Host {
   }
 }
 
+class _ProjectHost extends _SendHost {
+  final created = <BridgeSessionSummary>[];
+
+  @override
+  List<BridgeWorkspace> get workspaces => [
+    ...super.workspaces,
+    BridgeWorkspace.fromJson({'id': 'two', 'title': 'Second', 'agentId': 'codex'}),
+  ];
+
+  @override
+  List<BridgeSessionSummary> get sessions => [...super.sessions, ...created];
+
+  @override
+  Future<BridgeSessionSummary> createSession({
+    String agentId = 'deepseek-harness', String? workspaceId, String? initialPrompt,
+  }) async {
+    created.add(BridgeSessionSummary.fromJson({
+      'id': 'fresh', 'title': 'Fresh', 'agentId': agentId, 'workspaceId': workspaceId,
+    }));
+    notifyListeners();
+    return created.last;
+  }
+}
+
 class _VoiceHost extends _Host {
   _VoiceHost() : super(_Choices(), second: true);
   bool otherHost = false;
@@ -193,6 +217,42 @@ void _expectChatPosition(WidgetTester tester, {required bool side}) {
 }
 
 void main() {
+  for (final change in [false, true]) {
+    testWidgets('first send from project picker (change=$change)', (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        const MethodChannel('agent_bridge/device'), (call) async => null,
+      );
+      final settings = AppSettings();
+      await settings.load();
+      final c = _ProjectHost();
+      await tester.pumpWidget(MaterialApp(
+        home: WorkspaceHomeScreen(controller: c, settings: settings),
+      ));
+      await tester.pumpAndSettle();
+      final editor = find.byType(EditableText);
+      await tester.enterText(editor, 'draft A');
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('codex project').last);
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(ListTile, change ? 'Second' : 'codex project'));
+      await tester.pumpAndSettle();
+      expect(tester.widget<EditableText>(editor).controller.text, change ? '' : 'draft A');
+      await tester.enterText(editor, 'first message');
+      await tester.tap(find.byTooltip('发送'));
+      await tester.pump();
+      expect(c.created.single.workspaceId, change ? 'two' : 'work');
+      expect(c.submissions, 1);
+      expect(find.textContaining('发送失败'), findsNothing);
+      if (change) expect(settings.inputDraftFor('host::pc::new::codex::work'), 'draft A');
+      c.receipt.complete();
+      await tester.pump();
+      await tester.pumpWidget(const SizedBox.shrink());
+      c.dispose();
+      settings.dispose();
+    });
+  }
+
   for (final scenario in ['queued', 'confirm', 'cancel', 'switch', 'dispose', 'failure', 'dsh']) {
     testWidgets('composer shows scoped send progress without a popup ($scenario)', (tester) async {
       SharedPreferences.setMockInitialValues({});
