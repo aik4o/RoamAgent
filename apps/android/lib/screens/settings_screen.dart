@@ -34,6 +34,7 @@ class SettingsScreen extends StatelessWidget {
     return switch (id) {
       'deepseek-harness' => 'DeepSeek Harness',
       'codex' => 'Codex (GPT)',
+      'dot' => 'Dot',
       'antigravity' => 'Antigravity (反重力)',
       'antigravity-cli' => 'Antigravity CLI',
       'claude-code' => 'Claude Code',

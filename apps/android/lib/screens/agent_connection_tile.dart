@@ -60,6 +60,7 @@ class _AgentConnectionTileState extends State<AgentConnectionTile> {
         : '未检测到';
     final hint = switch (a.id) {
       'codex' => '桌面和 CLI 共用对话库。合并时按对话 ID 去重。',
+      'dot' => '用电脑上已登录的 ChatGPT 查看个人 Dot 主对话，支持文字续聊。',
       'deepseek-harness' => '共用对话库，一次只连接一端。CLI 在后台运行 dsh，无需打开桌面。',
       'antigravity-cli' => '使用 agy 的独立对话库，可与桌面端同时连接。',
       'claude-code' => '读取本机 Claude Code 记录，按对话 ID 续聊。',
@@ -124,7 +125,7 @@ class _AgentConnectionTileState extends State<AgentConnectionTile> {
               children: [
                 for (final mode in a.connectionModes)
                   ChoiceChip(
-                    label: Text(labels[mode] ?? mode),
+                    label: Text(a.id == 'dot' && mode == 'desktop' ? '连接' : labels[mode] ?? mode),
                     selected: a.connectionMode == mode,
                     showCheckmark: false,
                     onSelected: busy || !widget.enabled
@@ -138,7 +139,7 @@ class _AgentConnectionTileState extends State<AgentConnectionTile> {
                     onPressed: busy || !widget.enabled
                         ? null
                         : () => _apply(null),
-                    child: Text(a.connectionMode == 'cli' ? '重连' : '启动'),
+                    child: Text(a.connectionMode == 'cli' || a.id == 'dot' ? '重连' : '启动'),
                   ),
               ],
             ),

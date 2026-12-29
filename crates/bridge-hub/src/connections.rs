@@ -11,6 +11,7 @@ use crate::cli::{Program, ADDED, CC, CURSOR, OC, PI};
 use crate::codex_adapter::spawn_codex_adapter;
 
 pub const CODEX: &str = "codex";
+pub const DOT: &str = "dot";
 pub const DSH: &str = "deepseek-harness";
 pub const DESKTOP: &str = "antigravity";
 pub const AGY: &str = "antigravity-cli";
@@ -18,6 +19,7 @@ pub const AGY: &str = "antigravity-cli";
 fn modes(id: &str) -> &'static [&'static str] {
     match id {
         CODEX => &["desktop", "cli", "both", "off"],
+        DOT => &["off", "desktop"],
         DSH => &["desktop", "cli", "off"],
         DESKTOP => &["desktop", "off"],
         AGY | CC | OC | CURSOR | PI => &["off", "cli"],
@@ -140,13 +142,13 @@ pub async fn start(
     let cfg = &bus.connections;
     let _lock = cfg.edit.write().await;
     if !codex {
-        cfg.blocked.write().unwrap().push(CODEX);
+        cfg.blocked.write().unwrap().extend([CODEX, DOT]);
     }
     if !antigravity {
         cfg.blocked.write().unwrap().extend([DESKTOP, AGY]);
     }
     *cfg.ag_config.write().unwrap() = ag;
-    for id in [CODEX, DESKTOP, AGY, DSH].into_iter().chain(ADDED) {
+    for id in [CODEX, DOT, DESKTOP, AGY, DSH].into_iter().chain(ADDED) {
         if cfg.enabled(id) {
             if let Err(e) = ensure(bus, id) {
                 cfg.failed(id, e);
@@ -168,6 +170,7 @@ pub(crate) fn ensure(bus: &Arc<HubBus>, id: &str) -> Result<(), String> {
     cfg.errors.lock().unwrap().remove(id);
     let worker = match id {
         CODEX => spawn_codex_adapter(bus.clone()),
+        DOT => crate::codex_adapter::dot::spawn(bus.clone()),
         DESKTOP => {
             let ag = cfg
                 .ag_config

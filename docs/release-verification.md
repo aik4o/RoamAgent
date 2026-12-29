@@ -23,6 +23,7 @@
 | `voice_repeat` × 10 | 连续录停，核对每次的关键词、尾句和出现次数，确认下一轮能开始。记录所用识别服务 |
 | `multi_agent` | 换另一个 Agent 重做普通收发和草稿切换，检查对话、项目及草稿归属。分栏入口有改动时覆盖 Codex 和反重力桌面，主对话左实，侧聊右实且有文字标识，打开面板不改变写入目标 |
 | `agent/<id>` | 在指定 Agent 上复测本次变更及相邻操作，回读实际结果。涉及原对话时必须在原对话核对 |
+| `agent/dot` | 在已配对手机开启 Dot，核对个人主对话、双方角色、上翻历史和重开后的消息。关闭再连，确认不创建新对话且草稿保留。仅在获准的主对话验证文字收发，核对每条仅出现一次 |
 | `codex_queue` × 10 | 独立桌面生成中排队，分别覆盖不同前缀、同前缀和重复短句。等到新用户消息与后续回复出现，两端各一次。另测提交后断线，未知结果不得自动重发 |
 | `codex_settings_side` | 桌面空闲和占用时各测一次。回读实际选项，区分暂存与生效，验证主侧聊的上下文、写入和草稿互不串用 |
 | `voice_errors` | 固定样本含静音、中英混读、重复词和超过 14 秒的尾句。另测拒绝权限、取消、超时、切后台恢复。分别核对采集、上传、识别、回填，异常保留草稿且下次可录 |
@@ -41,7 +42,7 @@
 
 | 字段 | 填写方式 |
 |---|---|
-| `agent`、`agent_version` | 实际 Agent ID 和版本号。ID 为 `codex`、`deepseek-harness`、`antigravity`、`antigravity-cli`、`claude-code`、`opencode`、`cursor` 或 `pi` |
+| `agent`、`agent_version` | 实际 Agent ID 和版本号。ID 为 `codex`、`dot`、`deepseek-harness`、`antigravity`、`antigravity-cli`、`claude-code`、`opencode`、`cursor` 或 `pi` |
 | `mode`、`network` | 实际使用的 `desktop` 或 `cli`，以及 `lan`、`public`、`vpn`、`usb` 或 `tailscale` |
 | `runs`、`passed`、`slowest_ms` | 总次数、成功次数、最慢耗时毫秒数，均填整数。按 `candidate.required` 中的下限执行。失败后重试计入总次数，不能覆盖首次失败 |
 | `observation` | 6 到 200 字，写实际现象、首次和重试结果、其他线路及未测边界。用测试别名，禁止原文、设备标识、令牌、私有路径和录音 |

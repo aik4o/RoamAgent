@@ -48,6 +48,18 @@ class ReleaseGateTest(unittest.TestCase):
         self.assertEqual(self.identity["required"]["codex_queue"], 10)
         gate.verify(self.report, self.identity, self.source)
 
+    def test_personal_dot_requires_its_own_desktop_check(self):
+        checks = gate.checks_for(["crates/bridge-hub/src/codex_adapter/dot.rs"])
+        self.assertIn("agent/dot", checks)
+        self.identity["required"]["agent/dot"] = 1
+        self.report["candidate"] = copy.deepcopy(self.identity)
+        row = dict(self.report["checks"]["conversation"], agent="dot", mode="desktop")
+        self.report["checks"]["agent/dot"] = row
+        gate.check_results(self.report, self.identity)
+        row["mode"] = "cli"
+        with self.assertRaises(ValueError):
+            gate.check_results(self.report, self.identity)
+
     def test_wrong_source(self):
         for key, value in dict(id=43, head_sha="b" * 40, head_branch="dev", path="other.yml",
                                event="pull_request", conclusion="failure").items():

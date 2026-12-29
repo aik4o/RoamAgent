@@ -58,12 +58,14 @@ class ConversationDetails extends StatelessWidget {
     this.path,
     required this.allowSwitch,
     required this.allowOptions,
+    this.personalChat = false,
     this.draftModel,
     this.draftPermission,
   });
   final String title, host, software;
   final String? project, path, draftModel, draftPermission;
   final bool allowSwitch, allowOptions;
+  final bool personalChat;
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
@@ -154,16 +156,18 @@ class ConversationDetails extends StatelessWidget {
               software.isEmpty ? '未连接' : software,
               action: 'agent',
             ),
-            field(
+            if (!personalChat) field(
               Icons.folder_outlined,
               '项目',
               project ?? folder ?? '未分组',
               detail: path,
               action: 'project',
             ),
-            const Divider(height: 20),
-            option(Icons.auto_awesome_outlined, '模型与思考强度', 'model', draftModel),
-            option(Icons.shield_outlined, '对话权限', 'permission', draftPermission),
+            if (!personalChat) ...[
+              const Divider(height: 20),
+              option(Icons.auto_awesome_outlined, '模型与思考强度', 'model', draftModel),
+              option(Icons.shield_outlined, '对话权限', 'permission', draftPermission),
+            ],
           ],
         ),
       ),

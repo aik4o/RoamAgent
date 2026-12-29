@@ -15,7 +15,7 @@ ZIP = "AgentBridge-windows-hub.zip"
 HUB = "dist/agent-bridge-hub.exe"
 PACKAGE = "com.agentbridge.agent_bridge_android"
 WORKFLOW = ".github/workflows/android-auto-release.yml"
-AGENTS = {"codex", "deepseek-harness", "antigravity", "antigravity-cli",
+AGENTS = {"codex", "dot", "deepseek-harness", "antigravity", "antigravity-cli",
           "claude-code", "opencode", "cursor", "pi"}
 
 
@@ -61,6 +61,7 @@ def checks_for(paths):
                 checks[label] = 1
         for key, targets in {
             "codex_adapter": ["codex"], "antigravity_adapter": ["antigravity"],
+            "codex_adapter/dot": ["dot"],
             "dsh-bridge-plugin": ["deepseek-harness"],
             "agy.rs": ["antigravity-cli", "opencode", "cursor"],
             "local_cli": ["claude-code", "pi"],
@@ -125,7 +126,7 @@ def check_results(report, identity):
         if name == "multi_agent":
             require(row["agent"] != results["conversation"]["agent"], "Test a second Agent")
         modes = {"codex": ("desktop", "cli"), "deepseek-harness": ("desktop", "cli"),
-                 "antigravity": ("desktop",)}
+                 "antigravity": ("desktop",), "dot": ("desktop",)}
         require(row["mode"] in modes.get(row["agent"], ("cli",)), f"{name}: invalid mode")
         require(row["network"] in ("lan", "public", "vpn", "usb", "tailscale"), f"{name}: invalid network")
         if name == "reconnect_usb":

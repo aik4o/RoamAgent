@@ -109,7 +109,7 @@ impl RunningHub {
     }
 
     pub async fn shutdown(mut self) {
-        for id in ["codex", "antigravity", "antigravity-cli", "deepseek-harness"].into_iter().chain(crate::cli::ADDED) {
+        for id in ["codex", "dot", "antigravity", "antigravity-cli", "deepseek-harness"].into_iter().chain(crate::cli::ADDED) {
             self.state.bus.connections.stop(id).await;
         }
         if let Some(tx) = self.shutdown_tx.take() {

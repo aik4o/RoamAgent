@@ -292,6 +292,11 @@ class WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
         _selectedAgentId = c.agents.first.id;
       }
     }
+    if (_selectedAgentId == 'dot' && _activeSessionId == null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _selectedAgentId == 'dot' && _activeSessionId == null) _openDot();
+      });
+    }
     final agentWorkspaces = c.workspaces.where((w) => w.agentId == _effectiveAgentId).toList();
     if (agentWorkspaces.isEmpty) {
       _selectedWorkspaceId = null;
@@ -422,10 +427,16 @@ class WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
   void _chooseDrawerAgent(String agentId) {
     if (_sending || !widget.controller.agents.any((a) => a.id == agentId)) return;
     setState(() => _drawerAgentFilter = agentId);
-    if (agentId != _effectiveAgentId) _startNewChat(agentId: agentId);
+    if (agentId == 'dot' || agentId != _effectiveAgentId) _startNewChat(agentId: agentId);
+  }
+
+  void _openDot() {
+    final room = widget.controller.sessions.where((s) => s.agentId == 'dot').firstOrNull;
+    if (room != null) unawaited(_selectExistingSession(room));
   }
 
   void _startNewChat({String? agentId, String? workspaceId, bool closeDrawer = false}) {
+    if ((agentId ?? _effectiveAgentId) == 'dot') return _openDot();
     _rememberWorkspace();
     if (_recording) {
       unawaited(_cancelVoiceRecording());
@@ -777,7 +788,8 @@ class WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
     if (_sending) return;
     final files = _pendingFiles();
     if (text.isEmpty && files.isEmpty) return;
-    if (text.startsWith('/')) {
+    if (_effectiveAgentId == 'dot' && _activeSession == null) return;
+    if (_effectiveAgentId != 'dot' && text.startsWith('/')) {
       final current = _activeSession;
       final commands = ChatCommand.matches(text, running: current != null && widget.controller.isSessionRunning(current));
       for (final command in commands) {
@@ -1013,7 +1025,8 @@ class WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
 
   Future<void> _showAddProjectDialog({String? initialAgentId}) async {
     final c = widget.controller;
-    final availableAgents = c.agents;
+    final availableAgents = c.agents.where((a) => a.id != 'dot').toList();
+    if (availableAgents.isEmpty) return;
     var selectedAgent = initialAgentId ?? _effectiveAgentId;
     if (availableAgents.isNotEmpty && !availableAgents.any((a) => a.id == selectedAgent)) {
       selectedAgent = availableAgents.first.id;
@@ -1400,6 +1413,7 @@ class WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
 
   String _shortAgentName(String agentId) {
     if (agentId.isEmpty) return '未连接 Agent';
+    if (agentId == 'dot') return 'Dot';
     if (agentId == 'antigravity-cli') return '反重力 CLI';
     if (agentId == 'claude-code') return 'Claude Code';
     if (agentId == 'opencode') return 'OpenCode';
@@ -1633,6 +1647,7 @@ class WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
                 path: active?.cwd ?? selectedWs?.path,
                 allowSwitch: c.agents.isNotEmpty,
                 allowOptions: _canEditOptions,
+                personalChat: current == 'dot',
                 draftModel: draft?[OptionKind.model]?.label,
                 draftPermission: draft?[OptionKind.permission]?.label,
               ),
@@ -2337,7 +2352,7 @@ class WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
                   ],
                 ),
               ),
-            if (!_recording && !_transcribing && !_sending)
+            if (_effectiveAgentId != 'dot' && !_recording && !_transcribing && !_sending)
               SlashCommands(
                 controller: _input,
                 running: active != null && c.isSessionRunning(active),
@@ -2415,7 +2430,7 @@ class WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
                       ],
                     ),
                   ),
-              attach: IconButton(
+              attach: _effectiveAgentId == 'dot' ? const SizedBox.shrink() : IconButton(
                   tooltip: '发送图片或文件',
                   visualDensity: VisualDensity.compact,
                   onPressed: _sending || _recording || _transcribing ? null : _pickFiles,
@@ -2512,6 +2527,7 @@ class WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
     final scheme = Theme.of(context).colorScheme;
 
     final projects = ProjectList(c.workspaces, c.sessions, agentId: _drawerAgentFilter);
+    final dot = (_drawerAgentFilter ?? _effectiveAgentId) == 'dot';
     final wsMap = projects.byKey;
     final query = _drawerQuery.toLowerCase();
     final isRecentSort = widget.settings.sidebarSortMode == 'recent';
@@ -2599,12 +2615,12 @@ class WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
                         agentId: _drawerAgentFilter ?? _effectiveAgentId,
                         closeDrawer: true,
                       ),
-                      icon: const Icon(Icons.add_comment_rounded, size: 17),
-                      label: const Text('新对话', maxLines: 1, softWrap: false),
+                      icon: Icon(dot ? Icons.chat_bubble_outline : Icons.add_comment_rounded, size: 17),
+                      label: Text(dot ? '打开主对话' : '新对话', maxLines: 1, softWrap: false),
                     ),
                   ),
-                  const SizedBox(width: 8),
-                  Expanded(
+                  if (!dot) const SizedBox(width: 8),
+                  if (!dot) Expanded(
                     child: OutlinedButton.icon(
                       style: OutlinedButton.styleFrom(
                         padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
@@ -2944,7 +2960,7 @@ class WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
         child: InkWell(
           borderRadius: BorderRadius.circular(10),
           onTap: () => _selectExistingSession(session),
-          onLongPress: () => _showSessionActions(session),
+          onLongPress: session.agentId == 'dot' ? null : () => _showSessionActions(session),
           child: Padding(
             padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
             child: Column(

@@ -217,6 +217,28 @@ void _expectChatPosition(WidgetTester tester, {required bool side}) {
 }
 
 void main() {
+  testWidgets('Dot opens the personal chat and sends plain text without creating a session', (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+      const MethodChannel('agent_bridge/device'), (call) async => null,
+    );
+    final settings = AppSettings();
+    await settings.load();
+    final c = _SendHost(agent: 'dot');
+    await tester.pumpWidget(MaterialApp(home: WorkspaceHomeScreen(controller: c, settings: settings)));
+    await tester.pumpAndSettle();
+    expect(find.text('Original conversation'), findsOneWidget);
+    expect(find.byTooltip('发送图片或文件'), findsNothing);
+    expect(find.byTooltip('侧边聊天'), findsNothing);
+    await tester.enterText(find.byType(EditableText), '你好');
+    await tester.pump();
+    await tester.tap(find.byTooltip('发送'));
+    await tester.pump();
+    expect(c.submissions, 1);
+    c.receipt.complete();
+    await tester.pumpAndSettle();
+  });
+
   for (final change in [false, true]) {
     testWidgets('first send from project picker (change=$change)', (tester) async {
       SharedPreferences.setMockInitialValues({});

@@ -17,6 +17,7 @@ use tokio::sync::{mpsc, oneshot, Mutex, RwLock};
 
 use crate::adapter_bus::HubBus;
 
+pub(crate) mod dot;
 mod options;
 mod projects;
 mod queue;

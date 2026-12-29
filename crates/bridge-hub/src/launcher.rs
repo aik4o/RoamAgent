@@ -7,7 +7,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use crate::adapter_bus::HubBus;
-use crate::connections::{self, AGY, CODEX, DESKTOP, DSH};
+use crate::connections::{self, AGY, CODEX, DESKTOP, DOT, DSH};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -185,7 +185,19 @@ pub async fn list_host_agents(bus: &Arc<HubBus>) -> Vec<HostAgentInfo> {
             connected: connected_ids.contains("codex"),
             process_running: procs.contains("chatgpt.exe") || procs.contains("codex.exe"),
             launchable: codex_target.is_some(),
-            launch_target: codex_target,
+            launch_target: codex_target.clone(),
+        },
+        HostAgentInfo {
+            id: DOT.into(),
+            connection_mode: cfg.mode(DOT),
+            connection_modes: choices(DOT),
+            connection_error: cfg.error(DOT),
+            display_name: "Dot".into(),
+            installed: codex_target.is_some() || connected_ids.contains(DOT) || connected_ids.contains(CODEX),
+            connected: connected_ids.contains(DOT),
+            process_running: connected_ids.contains(DOT),
+            launchable: !connected_ids.contains(DOT),
+            launch_target: None,
         },
         HostAgentInfo {
             id: "antigravity".into(),
@@ -280,6 +292,9 @@ pub async fn launch_host_agent(bus: &Arc<HubBus>, agent_id: &str) -> Result<Stri
                 return Err((503, e));
             }
         }
+    }
+    if agent_id == DOT {
+        return Ok("正在连接个人 Dot 主对话".into());
     }
     if info.connection_mode == "cli" {
         return Ok(format!("正在连接 {} 命令行", info.display_name));
