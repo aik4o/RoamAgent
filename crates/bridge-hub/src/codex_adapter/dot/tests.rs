@@ -34,6 +34,33 @@ fn both_senders_have_user_role() {
 }
 
 #[tokio::test]
+async fn initial_get_retries_one_timeout_but_not_an_http_rejection() {
+    use axum::{http::StatusCode, routing::get, Json, Router};
+    let attempts = Arc::new(AtomicU64::new(0));
+    let count = attempts.clone();
+    let app = Router::new().route("/", get(move || {
+        let n = count.fetch_add(1, Ordering::SeqCst);
+        async move {
+            if n == 0 || n >= 3 { tokio::time::sleep(Duration::from_secs(3)).await; }
+            let status = if n == 2 { StatusCode::UNAUTHORIZED } else { StatusCode::OK };
+            (status, Json(json!({"ok": true})))
+        }
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let timeout = Duration::from_millis(400);
+    let http = Client::builder().no_proxy().timeout(timeout).build().unwrap();
+    assert_eq!(initial_get(&http, &url, "test", timeout).await.unwrap()["ok"], true);
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    assert_eq!(initial_get(&http, &url, "test", timeout).await.unwrap_err(), LOGIN);
+    assert_eq!(attempts.load(Ordering::SeqCst), 3);
+    assert!(initial_get(&http, &url, "test", timeout).await.is_err());
+    assert_eq!(attempts.load(Ordering::SeqCst), 5);
+    task.abort();
+}
+
+#[tokio::test]
 async fn text_post_requires_ack_and_never_replays_an_uncertain_send() {
     use axum::{routing::post, Json, Router};
     let (tx, mut rx) = mpsc::unbounded_channel();

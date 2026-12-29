@@ -90,7 +90,21 @@ fn sequence(item: &Value) -> Result<i64, String> {
 }
 
 async fn read(req: RequestBuilder) -> Result<Value, String> {
-    let response = req.send().await.map_err(|e| {
+    decode_read(req.send().await).await
+}
+
+// A cold connection can time out before the adapter registers. Only the two
+// initial GETs may retry, never a submission or an HTTP rejection.
+async fn initial_get(http: &Client, url: &str, token: &str, timeout: Duration) -> Result<Value, String> {
+    let get = || http.get(url).bearer_auth(token);
+    match get().timeout(timeout).send().await {
+        Err(e) if e.is_timeout() || e.is_connect() => read(get()).await,
+        result => decode_read(result).await,
+    }
+}
+
+async fn decode_read(result: reqwest::Result<reqwest::Response>) -> Result<Value, String> {
+    let response = result.map_err(|e| {
         if e.is_timeout() { "读取 Dot 超时，请检查电脑网络" } else { "无法连接 Dot，请检查电脑网络" }
     })?;
     match response.status().as_u16() {
@@ -131,7 +145,7 @@ impl Dot {
             .map_err(|_| "请先在电脑安装 ChatGPT 桌面端或 Codex")?;
         let token = login(&rpc).await?;
         // The initial TLS connection happens before registration, outside the snapshot deadline.
-        let info = read(http.get(PRIMARY).bearer_auth(&token).timeout(Duration::from_secs(12))).await?;
+        let info = initial_get(&http, PRIMARY, &token, Duration::from_secs(12)).await?;
         let room = PersonalRoom::parse(&info)?;
         let session = BridgeSessionSummary {
             id: room.session(), agent_id: DOT.into(), workspace_id: None,
@@ -141,7 +155,8 @@ impl Dot {
             cwd: None, running: false, blank: false, archived: false, pinned: false, model: None,
         };
         let mut dot = Self { http, rpc, room, session, before: BTreeMap::new(), latest: None };
-        let data = read(dot.http.get(dot.room.url()).bearer_auth(token).query(&[("limit", 1)])).await?;
+        let url = format!("{}?limit=1", dot.room.url());
+        let data = initial_get(&dot.http, &url, &token, Duration::from_secs(5)).await?;
         dot.page(&data, 1, true)?;
         Ok(dot)
     }
