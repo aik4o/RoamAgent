@@ -6,6 +6,7 @@ import 'package:agent_bridge_android/services/bridge_client.dart';
 import 'package:agent_bridge_android/services/bridge_controller.dart';
 
 class _Writer extends BridgeClient {
+  String? previous;
   final attempts = <bool>[];
   int reads = 0;
   int? failure = 412;
@@ -25,6 +26,13 @@ class _Writer extends BridgeClient {
       cursor: 0,
       hasMore: false,
       messages: [
+        if (previous != null)
+          BridgeMessage(
+            seq: 0,
+            time: 97,
+            role: 'user',
+            blocks: [MessageBlock(type: 'text', text: previous!)],
+          ),
         if (reads > 1)
           const BridgeMessage(
             seq: 1,
@@ -81,6 +89,43 @@ void main() {
     'agentId': 'codex',
     'title': 'test',
   });
+  test('a new blank Codex session can send before any history request, normal opens still read', () async {
+    final api = _Writer()..failure = null;
+    final c = _Controller(api);
+    final empty = session.copyWith(blank: true);
+    await c.openForFirstPrompt(empty, limit: 25);
+    var queued = false;
+    await c.sendMessage(empty, 'text', onQueued: () => queued = true);
+    expect(api.attempts, [false]);
+    expect(queued, isTrue);
+    expect(api.reads, 0);
+    await c.openSession(empty);
+    expect(api.reads, 1);
+    await c.openForFirstPrompt(session, limit: 25);
+    expect(api.reads, 2);
+    await c.openForFirstPrompt(BridgeSessionSummary.fromJson({
+      'id': 'other', 'title': 'other', 'agentId': 'deepseek-harness', 'blank': true,
+    }), limit: 25);
+    expect(api.reads, 3);
+    c.dispose();
+  });
+  testWidgets('first queued check starts within half a second without resubmitting', (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final api = _Writer()..failure = null;
+    final c = _Controller(api);
+    await c.connectToSavedHost(const PairedHostConfig(
+      id: 'test', hostName: 'test', activeEndpoint: 'http://localhost', endpoints: [], token: '',
+    ));
+    await c.openSession(session);
+    await c.sendMessage(session, 'text');
+    await tester.pump(const Duration(milliseconds: 500));
+    expect(api.reads, 2);
+    expect(api.attempts, [false]);
+    c.closeSession(session);
+    await tester.pump(const Duration(seconds: 4));
+    expect(api.reads, 2);
+    c.dispose();
+  });
   testWidgets(
     'only an explicit answer permits inheriting desktop settings and the queued reply refreshes',
     (tester) async {
@@ -114,6 +159,30 @@ void main() {
       c.dispose();
     },
   );
+  for (final previous in ['another request', 'text with more words', 'text']) {
+    testWidgets('queued text after "$previous" waits for its own reply', (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      final client = _Writer()
+        ..previous = previous
+        ..failure = null;
+      final c = _Controller(client);
+      await c.connectToSavedHost(const PairedHostConfig(
+        id: 'test', hostName: 'test', activeEndpoint: 'http://localhost',
+        endpoints: [], token: '',
+      ));
+      await c.openSession(session);
+      expect(c.messagesFor(session.id).single.blocks.first.text, previous);
+      await c.sendMessage(session, 'text');
+      await tester.pump(const Duration(seconds: 3));
+      expect(c.messagesFor(session.id).last.blocks.first.text, 'earlier reply');
+      await tester.pump(const Duration(seconds: 3));
+      expect(c.messagesFor(session.id).last.blocks.first.text, 'reply');
+      await tester.pump(const Duration(seconds: 3));
+      expect(client.reads, 3);
+      expect(client.attempts, [false]);
+      c.dispose();
+    });
+  }
   test(
     'cancel, changed target and unrelated errors never submit again',
     () async {

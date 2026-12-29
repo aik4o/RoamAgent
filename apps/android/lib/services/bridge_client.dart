@@ -9,6 +9,7 @@ import 'package:web_socket_channel/web_socket_channel.dart';
 import '../models/bridge_models.dart';
 import '../models/chat_file.dart';
 import '../models/session_options.dart';
+import 'direct_rpc.dart';
 import 'e2ee_v2.dart';
 
 typedef BridgeSocket = (WebSocketChannel, E2eeWsClientState?);
@@ -48,7 +49,7 @@ class BridgeClient {
   };
 
   // An upgrade following pairing or a fallback probe can reuse its live TLS socket.
-  late final HttpClient _transport = HttpClient();
+  late final HttpClient _transport = HttpClient()..idleTimeout = const Duration(minutes: 1);
   late final http.Client _http;
   PairedHostConfig? _config;
   String? _hubVersion;
@@ -56,6 +57,24 @@ class BridgeClient {
   Set<String>? _features;
   Object _generation = Object();
   bool _legacyAttachments = false;
+  DirectRpc? _direct;
+  DirectRpc? get direct => _direct;
+
+  void stopDirect() {
+    _direct?.close(notify: false);
+    _direct = null;
+  }
+
+  void startDirect(void Function(Map<String, dynamic>) send, void Function() changed) {
+    final cfg = _config;
+    if (cfg == null || !hasE2ee || _direct != null || !DirectRpc.eligible(cfg.activeEndpoint)) return;
+    final link = _direct = DirectRpc(signal: send, changed: changed, probe: (peer) async {
+      final reply = await _requestJson('GET', '/api/v1/rtc/probe',
+          timeout: const Duration(seconds: 3), probe: peer);
+      return identical(peer, _direct) && reply['ok'] == true;
+    });
+    unawaited(link.start());
+  }
 
   // Absence means a pre-capability Hub. Never infer support from version equality.
   void acceptSnapshot(Map<String, dynamic> snapshot) {
@@ -96,6 +115,10 @@ class BridgeClient {
   PairedHostConfig? get config => _config;
 
   void setConfig(PairedHostConfig? config) {
+    if (_config?.id != config?.id || _config?.token != config?.token ||
+        _config?.relaySecret != config?.relaySecret || _config?.activeEndpoint != config?.activeEndpoint) {
+      stopDirect();
+    }
     if (_config?.id != config?.id || _config?.token != config?.token) {
       _generation = Object();
       acceptSnapshot(const {});
@@ -291,10 +314,40 @@ class BridgeClient {
     void Function() onTlsFailure, {
     String? activeEndpoint,
     void Function(BridgeSocket)? onUpgrade,
+    Future<List<String>> Function()? discover,
   }) async {
-    if (candidates.isEmpty) return null;
+    if (candidates.isEmpty && discover == null) return null;
     final winner = Completer<String?>();
     var remaining = candidates.length;
+    Timer? headStart;
+    var discoveryStarted = false;
+    var discoveryDone = discover == null;
+
+    // Share one winner with the saved WebSocket so a late upgrade is closed.
+    Future<void> tryFresh() async {
+      if (winner.isCompleted || discoveryStarted) return;
+      discoveryStarted = true;
+      headStart?.cancel();
+      try {
+        final fresh = await discover!();
+        if (winner.isCompleted || fresh.isEmpty) return;
+        final route = await _probeEndpointsParallel(fresh, onTlsFailure);
+        if (route != null && !winner.isCompleted) winner.complete(route);
+      } catch (_) {
+        // Discovery is optional. Keep any saved probes and USB fallback alive.
+      } finally {
+        discoveryDone = true;
+        if (remaining == 0 && !winner.isCompleted) winner.complete(null);
+      }
+    }
+
+    if (discover != null) {
+      if (candidates.isEmpty) {
+        unawaited(tryFresh());
+      } else if (candidates.any(isEphemeralTunnel)) {
+        headStart = Timer(const Duration(milliseconds: 600), tryFresh);
+      }
+    }
 
     for (final ep in candidates) {
       () async {
@@ -336,12 +389,18 @@ class BridgeClient {
         } finally {
           remaining -= 1;
           if (remaining == 0 && !winner.isCompleted) {
-            winner.complete(null);
+            if (discoveryDone) {
+              winner.complete(null);
+            } else if (!discoveryStarted) {
+              unawaited(tryFresh());
+            }
           }
         }
       }();
     }
-    return winner.future;
+    final result = await winner.future;
+    headStart?.cancel();
+    return result;
   }
 
   /// Probe wireless endpoints first (so plugging/unplugging USB never interrupts wireless),
@@ -368,26 +427,26 @@ class BridgeClient {
     }
 
     var mergedEndpoints = [...cfg.endpoints];
+    final generation = _generation;
+    var fresh = const <String>[];
     String? reachable = await _probeEndpointsParallel(
       wirelessCandidates,
       markTlsFailure,
       activeEndpoint: cfg.activeEndpoint.replaceAll(RegExp(r'/+$'), ''),
       onUpgrade: identical(cfg, _config) && hasE2ee ? onUpgrade : null,
+      discover: cfg.relaySecret.isEmpty ? null : () async {
+        if (!identical(generation, _generation)) return const <String>[];
+        fresh = await discoverEndpointsFromRelay(cfg.relaySecret);
+        if (!identical(generation, _generation)) return const <String>[];
+        return fresh.where((e) => !isLoopbackEndpoint(e) && seen.add(e)).toList();
+      },
     );
 
-    // If saved wireless endpoints failed (e.g. tunnel rotated or PC rebooted), query encrypted relay
-    if (reachable == null && cfg.relaySecret.isNotEmpty) {
-      final fresh = await discoverEndpointsFromRelay(cfg.relaySecret);
-      if (fresh.isNotEmpty) {
-        final freshWireless = fresh.where((e) => !isLoopbackEndpoint(e) && seen.add(e)).toList();
-        reachable = await _probeEndpointsParallel(freshWireless, markTlsFailure);
-        if (reachable != null) {
-          mergedEndpoints = <String>[
-            ...fresh,
-            ...mergedEndpoints.where((e) => !fresh.contains(e) && !isEphemeralTunnel(e)),
-          ];
-        }
-      }
+    if (reachable != null && !wirelessCandidates.contains(reachable)) {
+      mergedEndpoints = <String>[
+        ...fresh,
+        ...mergedEndpoints.where((e) => !fresh.contains(e) && !isEphemeralTunnel(e)),
+      ];
     }
 
     // A wireless pairing need not contain a loopback address. An explicitly
@@ -859,8 +918,12 @@ class BridgeClient {
     String path, {
     Map<String, dynamic>? body,
     Duration timeout = const Duration(seconds: 25),
+    DirectRpc? probe,
   }) async {
     final cfg = _requireConfig();
+    final link = _direct;
+    final generation = _generation;
+    if (probe != null && !identical(link, probe)) throw StateError('连接已更新');
     final kid = _currentE2eeKeyId;
     final master = _currentMasterKey;
     if (kid != null && master != null) {
@@ -880,7 +943,14 @@ class BridgeClient {
         utf8.encode('ab2:rpc:req:$kid:$clientEpk'),
         utf8.encode(inner),
       );
-      final res = await _http
+      if (generation != _generation) throw StateError('主机已切换');
+      final direct = link != null && identical(_direct, link) &&
+              (probe != null || DirectRpc.supports(method, path))
+          ? await link.trySend(clientEpk, cipher, timeout, checking: probe != null)
+          : null;
+      if (probe != null && direct == null) throw StateError('直连未就绪');
+      if (generation != _generation) throw StateError('主机已切换');
+      final res = direct ?? await _http
           .post(
             Uri.parse('${cfg.activeEndpoint}/api/v1/e2ee/rpc'),
             headers: {
@@ -917,9 +987,11 @@ class BridgeClient {
         res.body,
       );
       if (plainBytes == null) {
+        if (direct != null) link?.close();
         throw const BridgeApiException(502, 'E2EE v2 响应解密或完整性校验失败');
       }
       final envelope = jsonDecode(utf8.decode(plainBytes)) as Map<String, dynamic>;
+      if (direct != null && probe == null) link?.verified();
       final innerStatus = (envelope['status'] as num?)?.toInt() ?? 500;
       final innerBody = envelope['body'];
       if (innerStatus < 200 || innerStatus >= 300) {

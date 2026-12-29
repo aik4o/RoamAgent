@@ -20,6 +20,8 @@
 
 ## 传输、安全与穿透
 
+- **WebRTC 直连**：已配对的手机和 Hub 在加密 WebSocket 中交换连接信息，建立只承载 E2EE v2 请求与回执的数据通道。<a id="webrtc"></a>
+
 - **主机能力清单**（`features`）为 Hub 快照中可选的接口标识列表。缺失时表示能力未知，空列表表示未声明可选能力。具体 Agent 与账号仍可限制操作。<a id="features"></a>
 
 - **E2EE v2**：本项目第二代端到端加密协议（`crates/bridge-hub/src/e2ee.rs` 与 `apps/android/lib/services/e2ee_v2.dart`），采用 X25519 临时密钥协商 + HKDF + AEAD，保护 `/api/v1/e2ee/rpc` 与 `/ws/v1/stream`，并具备防重放与防明文降级保护。<a id="e2ee-v2"></a>

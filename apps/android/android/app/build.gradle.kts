@@ -53,6 +53,7 @@ android {
 
     buildTypes {
         release {
+            proguardFiles("webrtc-rules.pro")
             signingConfig = if (keystorePropertiesFile.exists()) {
                 signingConfigs.getByName("release")
             } else {
@@ -64,4 +65,8 @@ android {
 
 flutter {
     source = "../.."
+}
+
+dependencies {
+    implementation("io.github.webrtc-sdk:android:150.7871.10")
 }

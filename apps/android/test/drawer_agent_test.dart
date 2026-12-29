@@ -1,8 +1,10 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:agent_bridge_android/models/bridge_models.dart';
+import 'package:agent_bridge_android/models/chat_file.dart';
 import 'package:agent_bridge_android/models/project_list.dart';
 import 'package:agent_bridge_android/models/session_options.dart';
 import 'package:agent_bridge_android/screens/workspace_home_screen.dart';
@@ -113,7 +115,246 @@ class _Host extends BridgeController {
   }) async {}
 }
 
+class _SendHost extends _Host {
+  _SendHost({String agent = 'codex'}) : super(_Choices(), second: true, primary: agent);
+  final receipt = Completer<void>();
+  bool needsConfirmation = false;
+  int submissions = 0;
+  int timelineReads = 0;
+
+  @override
+  List<BridgeMessage> messagesFor(String sessionId) {
+    timelineReads++;
+    return super.messagesFor(sessionId);
+  }
+
+  @override
+  Future<BridgeSessionSummary?> sendMessage(BridgeSessionSummary session, String text, {
+    List<PickedChatFile> files = const [],
+    Future<bool> Function()? confirmDesktopSettings,
+    VoidCallback? onQueued,
+  }) async {
+    if (needsConfirmation && !await confirmDesktopSettings!()) {
+      throw StateError('已取消排队，草稿已保留');
+    }
+    submissions++;
+    await receipt.future;
+    if (session.agentId == 'codex') onQueued!();
+    return null;
+  }
+}
+
+class _VoiceHost extends _Host {
+  _VoiceHost() : super(_Choices(), second: true);
+  bool otherHost = false;
+  @override
+  PairedHostConfig get hostConfig => otherHost
+      ? const PairedHostConfig(
+          id: 'pc2', hostName: 'PC2', activeEndpoint: '', endpoints: [], token: '',
+        )
+      : super.hostConfig;
+
+  void switchHost() {
+    otherHost = !otherHost;
+    notifyListeners();
+  }
+
+  final sameId = BridgeSessionSummary.fromJson({
+    'id': 'original', 'agentId': 'deepseek-harness', 'workspaceId': 'work',
+    'title': 'Other agent',
+  });
+  @override
+  List<BridgeSessionSummary> get sessions => [super.sessions.first, sameId, super.sessions.last];
+  final result = Completer<Map<String, dynamic>>();
+  int calls = 0;
+  @override
+  Future<Map<String, dynamic>> transcribeVoice({
+    Uint8List? wavBytes, Uint8List? pcmBytes, String? sessionId, int offset = 0,
+    String mode = 'final', String? draftText, String language = 'auto',
+    String? projectTitle, String? agentName, String? recentContext,
+    List<String> vocabHints = const [],
+  }) {
+    calls++;
+    return result.future;
+  }
+}
+
+void _expectChatPosition(WidgetTester tester, {required bool side}) {
+  final position = find.byKey(const ValueKey('chat-position'));
+  final decoration = tester.widget<Container>(position).decoration! as BoxDecoration;
+  final border = decoration.border! as Border;
+  expect(tester.getSize(position), const Size.square(18));
+  expect(decoration.borderRadius, BorderRadius.circular(2.5));
+  expect(border.top.width, 1.6);
+  expect(border.bottom.width, 1.6);
+  expect(border.left.width, side ? 1.6 : 12);
+  expect(border.right.width, side ? 6 : 1.6);
+  expect(find.textContaining('侧聊 · '), side ? findsOneWidget : findsNothing);
+}
+
 void main() {
+  for (final scenario in ['queued', 'confirm', 'cancel', 'switch', 'dispose', 'failure', 'dsh']) {
+    testWidgets('composer shows scoped send progress without a popup ($scenario)', (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        const MethodChannel('agent_bridge/device'), (call) async => null,
+      );
+      final settings = AppSettings();
+      await settings.load();
+      final c = _SendHost(agent: scenario == 'dsh' ? 'deepseek-harness' : 'codex')
+        ..needsConfirmation = ['confirm', 'cancel', 'switch', 'dispose'].contains(scenario);
+      final key = GlobalKey<WorkspaceHomeScreenState>();
+      await tester.pumpWidget(MaterialApp(
+        home: WorkspaceHomeScreen(key: key, controller: c, settings: settings),
+      ));
+      await key.currentState!.openNotification(c.sessions.last);
+      await tester.pumpAndSettle();
+      final editor = find.byType(EditableText);
+      String draft() => tester.widget<EditableText>(editor).controller.text;
+      final reads = c.timelineReads;
+      await tester.enterText(editor, '第');
+      await tester.pump();
+      await tester.enterText(editor, '第一条');
+      await tester.pump();
+      expect(c.timelineReads, reads, reason: 'typing should not rebuild message history');
+      await tester.tap(find.byTooltip('发送'));
+      await tester.pump();
+      expect(find.byType(AlertDialog), findsNothing);
+      expect(find.textContaining('第一条'), findsOneWidget);
+      expect(draft(), isEmpty);
+      if (c.needsConfirmation) {
+        expect(c.submissions, 0);
+        expect(find.byType(CircularProgressIndicator), findsNothing);
+        if (scenario == 'dispose') {
+          await tester.enterText(editor, '第二条');
+          await tester.pumpWidget(const SizedBox.shrink());
+          await tester.pump();
+          expect(c.submissions, 0);
+          expect(settings.inputDraftFor('host::pc::session::codex::original'), '第一条\n第二条');
+          c.dispose();
+          settings.dispose();
+          return;
+        }
+        if (scenario == 'switch') {
+          await key.currentState!.openNotification(c.sessions.first);
+        } else {
+          await tester.tap(find.text(scenario == 'cancel' ? '取消' : '仅本条沿用'));
+        }
+        await tester.pump();
+        expect(find.text('仅本条沿用'), findsNothing);
+      }
+      if (scenario == 'cancel' || scenario == 'switch') {
+        expect(c.submissions, 0);
+        if (scenario == 'switch') {
+          expect(draft(), isEmpty);
+          await key.currentState!.openNotification(c.sessions.last);
+          await tester.pump();
+        }
+        expect(draft(), '第一条');
+      } else {
+        expect(find.text('发送中'), findsOneWidget);
+        await tester.enterText(editor, '第二条');
+        if (scenario == 'failure') {
+          c.receipt.completeError(StateError('连接中断'));
+        } else {
+          c.receipt.complete();
+        }
+        await tester.pump();
+        expect(c.submissions, 1);
+        expect(draft(), scenario == 'failure' ? '第一条\n第二条' : '第二条');
+        if (scenario == 'queued' || scenario == 'confirm') {
+          expect(find.text('已排队'), findsOneWidget);
+          await key.currentState!.openNotification(c.sessions.first);
+          await tester.pump();
+          expect(find.text('已排队'), findsNothing);
+        }
+      }
+      if (scenario != 'failure') expect(find.byType(SnackBar), findsNothing);
+      await tester.pumpWidget(const SizedBox.shrink());
+      c.dispose();
+      settings.dispose();
+    });
+  }
+
+  for (final target in ['stay', 'other session', 'other agent', 'other host', 'during stop', 'ASR error']) {
+    testWidgets('late voice result belongs to original draft ($target)', (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      final recording = Completer<Uint8List>();
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        const MethodChannel('agent_bridge/device'), (call) async {
+          if (call.method == 'stopRecording') return recording.future;
+          if (call.method == 'getAudioLevel') return 0.2;
+          return null;
+        },
+      );
+      final settings = AppSettings();
+      await settings.load();
+      final host = _VoiceHost();
+      final key = GlobalKey<WorkspaceHomeScreenState>();
+      await tester.pumpWidget(MaterialApp(
+        home: WorkspaceHomeScreen(key: key, controller: host, settings: settings),
+      ));
+      await tester.pumpAndSettle();
+      final a = host.sessions.last;
+      final b = target == 'other agent' ? host.sameId : host.sessions.first;
+      Future<void> show(BridgeSessionSummary session) async {
+        await key.currentState!.openNotification(session);
+        await tester.pump(const Duration(milliseconds: 200));
+        expect(find.text(session.title), findsWidgets);
+      }
+
+      final input = find.byType(EditableText);
+      String value() => tester.widget<EditableText>(input).controller.text;
+      await show(b);
+      await tester.enterText(input, 'B');
+      await show(a);
+      await tester.enterText(input, 'A');
+      await tester.pumpAndSettle();
+      await tester.tap(find.byIcon(Icons.mic_none_rounded));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      await tester.tap(find.byIcon(Icons.stop_rounded));
+      await tester.pump();
+      if (target == 'during stop') host.switchHost();
+      recording.complete(Uint8List(32044));
+      await tester.pump();
+      expect(host.calls, target == 'during stop' ? 0 : 1);
+      if (target != 'during stop') await tester.enterText(input, 'edited A');
+      if (target == 'other host') host.switchHost();
+      final switchedHost = host.otherHost;
+      final switchedDraft = target == 'other session' || target == 'other agent';
+      if (switchedHost) {
+        await show(a);
+        await tester.enterText(input, 'PC2');
+      } else if (switchedDraft) {
+        await show(b);
+        expect(value(), 'B');
+      }
+      if (target == 'ASR error') {
+        host.result.completeError(TimeoutException('test'));
+      } else {
+        host.result.complete({'text': 'VOICE-A'});
+      }
+      await tester.pump(const Duration(milliseconds: 500));
+      if (switchedHost) {
+        expect(value(), 'PC2');
+        host.switchHost();
+        await show(a);
+      } else if (switchedDraft) {
+        expect(value(), 'B');
+        await show(a);
+      }
+      if (switchedHost || target == 'ASR error') {
+        expect(value(), target == 'during stop' ? 'A' : 'edited A');
+        expect(find.byIcon(Icons.mic_none_rounded), findsOneWidget);
+      } else {
+        expect(value(), 'edited A VOICE-A');
+      }
+      await tester.pumpWidget(const SizedBox.shrink());
+      host.dispose();
+      settings.dispose();
+    });
+  }
   test('project order follows latest main conversation, keeping scoped IDs and empty projects', () {
     final workspaces = [
       for (final (agent, id, title, time) in [
@@ -279,6 +520,7 @@ void main() {
     expect(find.byTooltip('新对话'), findsNothing);
     expect(find.byIcon(Icons.add_comment_outlined), findsNothing);
     expect(tester.widget<IconButton>(sideChats).isSelected, isFalse);
+    _expectChatPosition(tester, side: false);
     await tap(sideChats);
     expect(find.textContaining('更新 RoamAgent'), findsOneWidget);
     expect(client.sideCalls, isEmpty);
@@ -294,9 +536,11 @@ void main() {
     expect(close, findsNothing);
     expect(find.text('existing side'), findsOneWidget);
     expect(tester.widget<IconButton>(sideChats).isSelected, isTrue);
+    _expectChatPosition(tester, side: true);
     await tap(sideChats);
     await tap(find.text('返回主对话'));
     expect(tester.widget<IconButton>(sideChats).isSelected, isFalse);
+    _expectChatPosition(tester, side: false);
     expect(tester.widget<EditableText>(input).controller.text, 'unsent');
     await swipe(center, const Offset(-25, 0));
     expect(close, findsNothing);
@@ -311,9 +555,11 @@ void main() {
     expect(client.sideCalls.last, 'codex/original/true');
     expect(find.text('created side'), findsOneWidget);
     expect(tester.widget<IconButton>(sideChats).isSelected, isTrue);
+    _expectChatPosition(tester, side: true);
     await tap(menu);
     await tap(find.text('新对话'));
     expect(find.widgetWithText(AppBar, '新对话'), findsOneWidget);
+    _expectChatPosition(tester, side: false);
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pumpAndSettle();
     controller.dispose();
@@ -363,12 +609,14 @@ void main() {
     await tester.pumpAndSettle();
     expect(client.sideCalls, ['antigravity/original/false']);
     await tap(find.text('existing side'));
+    _expectChatPosition(tester, side: true);
     expect(find.text('existing side'), findsOneWidget);
     expect(find.byTooltip('新对话'), findsNothing);
     expect(tester.widget<EditableText>(input).controller.text, isEmpty);
     await tester.enterText(input, 'side draft');
     await tap(button);
     await tap(find.text('返回主对话'));
+    _expectChatPosition(tester, side: false);
     expect(tester.widget<EditableText>(input).controller.text, 'main draft');
     await tap(menu);
     expect(find.text('existing side'), findsNothing);

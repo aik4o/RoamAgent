@@ -22,12 +22,14 @@ crates/bridge-protocol/    Rust 共享多 Agent 协议类型
 crates/bridge-hub/         Rust Hub（HTTP/WS 网关、E2EE v2、配对、穿透、Agent 适配、语音服务）
 packages/dsh-bridge-plugin/ DeepSeek Harness 原生 Cordis 插件（TypeScript）
 apps/android/              Flutter Android 移动端（含原生 16kHz PCM 录音通道）
-scripts/                   本地语音 ASR Worker（Two-Pass）与文档门禁脚本
+scripts/                   本地语音 ASR Worker、文档检查与候选包验收脚本
 docs/                      现行架构、术语表、防御模式、事故复盘与文档标准（docs/AGENTS.md）
 .agents/notes/             架构与功能决策记录：为什么改、否决了什么方案（.agents/notes/README.md）
 ```
 
 ## 常用构建与验证命令
+
+按[功能表](docs/agent-feature-matrix.md)复现并补回归测试，发布前做[候选包真机验收](docs/release-verification.md)。
 
 改动完成后只跑与改动面匹配的验证，并如实报告实际执行过的命令：
 
@@ -39,9 +41,15 @@ cargo build --release --bin agent-bridge-hub
 # DeepSeek Harness 插件构建与测试
 pnpm --filter @agent-bridge/dsh-bridge-plugin test
 
-# Android 静态检查与打包
-cd apps/android; flutter analyze
+# Android 静态检查、回归与打包
+Push-Location apps/android
+flutter analyze
+flutter test
+Pop-Location
 .\build-android-apk.ps1
+
+# 发布流程离线测试
+python scripts/test_release_gate.py
 
 # 文档门禁（改动任何 Markdown 或 AGENTS.md 后必跑）
 python scripts/verify_docs.py

@@ -9,7 +9,7 @@ import '../models/session_options.dart';
 import '../models/chat_file.dart';
 import 'chat_files.dart';
 import 'conversation_controls.dart';
-import 'codex_queue.dart';
+import 'send_feedback.dart';
 import 'side_chats.dart';
 import 'slash_commands.dart';
 import '../services/app_settings.dart';
@@ -60,8 +60,12 @@ class WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
   bool _sending = false;
   final _fileDrafts = <String, List<PickedChatFile>>{};
   final _draftOptions = <String, Map<OptionKind, SessionChoice>>{};
-  bool _hasInputText = false;
+  final _hasInputText = ValueNotifier(false);
+  SendFeedback? _feedback;
+  Timer? _feedbackTimer;
   bool _recording = false;
+  String? _recordingDraftKey;
+  bool _startingRecording = false;
   bool _transcribing = false;
   double _micLevel = 0.0;
   DateTime? _recordingStartedAt;
@@ -121,21 +125,10 @@ class WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
       selection: TextSelection.collapsed(offset: text.length),
     );
     _restoringDraft = false;
-    final hasText = text.isNotEmpty;
-    if (hasText != _hasInputText && mounted) {
-      setState(() => _hasInputText = hasText);
-    } else {
-      _hasInputText = hasText;
-    }
   }
 
   void _onInputChanged() {
-    final hasText = _input.text.isNotEmpty;
-    if (hasText != _hasInputText && mounted) {
-      setState(() => _hasInputText = hasText);
-    } else {
-      _hasInputText = hasText;
-    }
+    _hasInputText.value = _input.text.isNotEmpty;
     if (_restoringDraft) return;
     final key = _activeDraftKey ?? _currentDraftKey();
     if (key == null) return;
@@ -145,11 +138,6 @@ class WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
 
   void _clearInputText() {
     _input.value = TextEditingValue.empty;
-    if (_hasInputText && mounted) {
-      setState(() => _hasInputText = false);
-    } else {
-      _hasInputText = false;
-    }
     final key = _activeDraftKey ?? _currentDraftKey();
     if (key != null) {
       unawaited(widget.settings.removeInputDraft(key));
@@ -173,6 +161,9 @@ class WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
   void _syncDraftContext({bool saveCurrent = true, bool flush = true}) {
     final nextKey = _currentDraftKey();
     if (nextKey == _activeDraftKey) return;
+    _feedback?.decide(false);
+    _feedback = null;
+    _feedbackTimer?.cancel();
     if (saveCurrent && _activeDraftKey != null) {
       widget.settings.setInputDraft(_activeDraftKey!, _input.text);
     }
@@ -222,6 +213,7 @@ class WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
     final currentHostId = widget.controller.hostConfig?.id;
     var hostSwitched = false;
     if (currentHostId != _lastHostId) {
+      if (_recording) unawaited(_cancelVoiceRecording());
       hostSwitched = true;
       if (_activeDraftKey != null) {
         widget.settings.setInputDraft(_activeDraftKey!, _input.text);
@@ -495,11 +487,22 @@ class WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
   }
 
   Future<void> _toggleVoiceRecording() async {
-    if (_transcribing || _sending) return;
+    if (_transcribing || _sending || _startingRecording) return;
     if (!_recording) {
+      final draftKey = _currentDraftKey();
+      if (draftKey == null) {
+        _showVoiceNotice('请先连接电脑并选择 Agent');
+        return;
+      }
+      _startingRecording = true;
       try {
         await _deviceChannel.invokeMethod('startRecording');
-        if (!mounted) return;
+        if (!mounted || draftKey != _currentDraftKey()) {
+          await _deviceChannel.invokeMethod('cancelRecording');
+          if (mounted) _showVoiceNotice('录音目标已变化，已取消录音');
+          return;
+        }
+        _recordingDraftKey = draftKey;
         _recordingStartedAt = DateTime.now();
         _voiceNoticeTimer?.cancel();
         setState(() {
@@ -541,11 +544,22 @@ class WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
             SnackBar(content: Text('录音失败: $e')),
           );
         }
+      } finally {
+        _startingRecording = false;
       }
       return;
     }
 
     // Stop recording -> submit complete 16kHz WAV to configured ASR provider
+    final draftKey = _recordingDraftKey;
+    final host = widget.controller.hostConfig?.id;
+    final session = _activeSession;
+    if (draftKey == null || host == null || draftKey != _currentDraftKey()) {
+      await _cancelVoiceRecording();
+      _showVoiceNotice('录音目标已变化，已取消录音');
+      return;
+    }
+    _recordingDraftKey = null;
     _stopVoiceTimers();
     _recordingStartedAt = null;
     setState(() {
@@ -556,6 +570,11 @@ class WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
     });
     try {
       final wav = await _deviceChannel.invokeMethod<Uint8List>('stopRecording');
+      if (!mounted) return;
+      if (host != widget.controller.hostConfig?.id) {
+        _showVoiceNotice('已切换电脑，未提交录音');
+        return;
+      }
       if (wav == null || wav.length < 1644) {
         throw Exception('录音时间过短，请重试');
       }
@@ -566,10 +585,28 @@ class WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
       );
       if (!mounted) return;
       final finalText = (res['text'] ?? '').toString().trim();
-      if (finalText.isEmpty) {
+      if (host != widget.controller.hostConfig?.id) {
+        _showVoiceNotice('已切换电脑，未写入识别结果');
+      } else if (finalText.isEmpty) {
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(content: Text('未识别到清晰语音，请靠近麦克风重试')),
         );
+      } else if (draftKey != _currentDraftKey()) {
+        // A notification can change the visible conversation while ASR is pending.
+        if (session != null &&
+            !widget.controller.sessions.any(
+              (s) => s.agentId == session.agentId && s.id == session.id,
+            )) {
+          _showVoiceNotice('原对话已不可用，未写入识别结果');
+          return;
+        }
+        final drafts = widget.settings;
+        drafts.setInputDraft(
+          draftKey,
+          _composeVoiceText(drafts.inputDraftFor(draftKey), finalText),
+        );
+        unawaited(drafts.flushInputDrafts());
+        _showVoiceNotice('语音已追加到原草稿');
       } else {
         // Append to CURRENT input text (respecting any manual edits or deletions)
         final next = _composeVoiceText(_input.text, finalText);
@@ -595,6 +632,7 @@ class WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
 
   Future<void> _cancelVoiceRecording() async {
     if (!_recording) return;
+    _recordingDraftKey = null;
     _stopVoiceTimers();
     _recordingStartedAt = null;
     setState(() {
@@ -757,16 +795,25 @@ class WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
       }
       if (!mounted || _sending || sendDraftKey != _currentDraftKey() || text != _input.text.trim()) return;
     }
+    final settings = widget.settings;
     var restoreKey = sendDraftKey;
     final hostId = widget.controller.hostConfig?.id;
     final choices = _activeSession == null
         ? [for (final kind in OptionKind.values) ?_draftOptions[sendDraftKey]?[kind]]
         : const <SessionChoice>[];
+    final feedback = SendFeedback(
+      sendDraftKey, text.isNotEmpty ? text : files.first.name,
+      _activeSessionId == null ? -1 : widget.controller.messagesFor(_activeSessionId!).lastOrNull?.seq ?? -1,
+    );
+    _feedbackTimer?.cancel();
     _input.clear();
     if (sendDraftKey != null) {
       unawaited(widget.settings.removeInputDraft(sendDraftKey));
     }
-    setState(() => _sending = true);
+    setState(() {
+      _sending = true;
+      _feedback = feedback;
+    });
 
     try {
       var session = _activeSession;
@@ -791,12 +838,17 @@ class WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
         });
         _activeDraftKey = _currentDraftKey();
         restoreKey = _activeDraftKey;
+        feedback.draftKey = restoreKey;
+        if (restoreKey != null && _input.text.isNotEmpty) {
+          widget.settings.setInputDraft(restoreKey, _input.text);
+          if (sendDraftKey != null) widget.settings.setInputDraft(sendDraftKey, '');
+        }
         if (files.isNotEmpty && restoreKey != null) {
           _fileDrafts.remove(sendDraftKey);
           _fileDrafts[restoreKey] = files;
         }
         _draftOptions.remove(sendDraftKey);
-        await widget.controller.openSession(session, limit: widget.settings.messagePageSize);
+        await widget.controller.openForFirstPrompt(session, limit: widget.settings.messagePageSize);
         for (final choice in choices) {
           if (!mounted || _activeSessionId != session.id) throw StateError('目标对话已变化，未发送');
           await widget.controller.selectOption(hostId!, session, choice);
@@ -809,8 +861,19 @@ class WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
         }
         final continued = await widget.controller.sendMessage(
           session, text, files: files,
-          confirmDesktopSettings: () async => mounted && await confirmCodexQueue(context),
-          onQueued: () { if (mounted) showCodexQueued(context); },
+          confirmDesktopSettings: () async {
+            if (!mounted || _feedback != feedback || feedback.draftKey != _currentDraftKey()) return false;
+            final decision = Completer<bool>();
+            setState(() => feedback.confirmation = decision);
+            return decision.future;
+          },
+          onQueued: () {
+            if (!mounted || _feedback != feedback) return;
+            feedback.queued = true;
+            _feedbackTimer = Timer(const Duration(seconds: 8), () {
+              if (mounted && _feedback == feedback) setState(() => _feedback = null);
+            });
+          },
         );
         if (identical(_fileDrafts[restoreKey], files)) _fileDrafts.remove(restoreKey);
         if (continued != null && mounted) {
@@ -831,24 +894,31 @@ class WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
           }
         }
       }
-      if (mounted) {
-        WidgetsBinding.instance.addPostFrameCallback((_) => _jumpToBottom());
+      if (mounted && _feedback == feedback) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted && restoreKey == _currentDraftKey()) _jumpToBottom();
+        });
       }
     } catch (e) {
-      if (restoreKey != null) {
-        widget.settings.setInputDraft(restoreKey, text);
-        unawaited(widget.settings.flushInputDrafts());
+      if (restoreKey != null && text.isNotEmpty) {
+        final next = settings.inputDraftFor(restoreKey);
+        final restored = next.isEmpty ? text : '$text\n$next';
+        settings.setInputDraft(restoreKey, restored);
+        if (mounted && _activeDraftKey == restoreKey) _setInputTextFromDraft(restored);
+        unawaited(settings.flushInputDrafts());
       }
-      if (_activeDraftKey == restoreKey && _input.text.isEmpty) {
-        _setInputTextFromDraft(text);
-      }
-      if (mounted) {
+      if (mounted && !feedback.cancelled && _feedback == feedback) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(content: Text('发送失败: $e')),
         );
       }
     } finally {
-      if (mounted) setState(() => _sending = false);
+      if (mounted) {
+        setState(() {
+          _sending = false;
+          if (_feedback == feedback && !feedback.queued) _feedback = null;
+        });
+      }
     }
   }
 
@@ -1484,6 +1554,9 @@ class WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
       unawaited(widget.settings.flushInputDrafts());
     }
     _input.removeListener(_onInputChanged);
+    _hasInputText.dispose();
+    _feedbackTimer?.cancel();
+    _feedback?.decide(false);
     widget.settings.removeListener(_onSettingsChanged);
     _stopVoiceTimers();
     _voiceNoticeTimer?.cancel();
@@ -1525,7 +1598,7 @@ class WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
       endDrawerEnableOpenDragGesture: false,
       endDrawer: !_hasSideChats ? null : Drawer(
         width: drawerWidth,
-        child: SafeArea(child: _sideChatPanel(context)),
+        child: SafeArea(child: Builder(builder: _sideChatPanel)),
       ),
       appBar: AppBar(
         leading: IconButton(
@@ -1600,7 +1673,7 @@ class WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
                   ),
                   Text(
                     active != null
-                        ? '$hostName · ${_shortAgentName(active.agentId)} · ${activeRunning ? "工作中" : (selectedWs?.title ?? "未分组")}'
+                        ? '${inSideChat ? "侧聊 · " : ""}$hostName · ${_shortAgentName(active.agentId)} · ${activeRunning ? "工作中" : (selectedWs?.title ?? "未分组")}'
                         : '$hostName · ${_shortAgentName(_effectiveAgentId)} · ${selectedWs?.title ?? "未选项目"}',
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
@@ -1619,7 +1692,8 @@ class WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
               tooltip: '侧边聊天',
               isSelected: inSideChat,
               color: inSideChat ? scheme.primary : null,
-              icon: const _SideChatIcon(),
+              icon: const _SideChatIcon(side: false),
+              selectedIcon: const _SideChatIcon(side: true),
               onPressed: _openSideChats,
             ),
           if (activeRunning)
@@ -1682,12 +1756,13 @@ class WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
               ),
             ))
           else
-            _buildBottomComposer(context, active),
+            ValueListenableBuilder<bool>(
+              valueListenable: _hasInputText,
+              builder: (context, hasText, _) => _buildBottomComposer(context, active, hasText),
+            ),
         ],
       ),
     );
-
-    final drawerContent = _buildSidebarContent(context, statusColor, hostName);
 
     return PopScope(
       canPop: !_drawerOpenState,
@@ -1749,7 +1824,7 @@ class WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
                   elevation: 16,
                   color: scheme.surfaceContainerLow,
                   surfaceTintColor: Colors.transparent,
-                  child: drawerContent,
+                  child: Builder(builder: (ctx) => _buildSidebarContent(ctx, statusColor, hostName)),
                 ),
               ),
               builder: (context, child) {
@@ -1907,7 +1982,10 @@ class WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
           var cursor = index;
           if (hasStream) {
             if (cursor == 0) {
-              return _StreamingBubble(buffer: stream);
+              return ListenableBuilder(
+                listenable: stream,
+                builder: (_, _) => _StreamingBubble(buffer: stream),
+              );
             }
             cursor -= 1;
           }
@@ -2152,9 +2230,10 @@ class WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
     return items;
   }
 
-  Widget _buildBottomComposer(BuildContext context, BridgeSessionSummary? active) {
+  Widget _buildBottomComposer(BuildContext context, BridgeSessionSummary? active, bool hasText) {
     final scheme = Theme.of(context).colorScheme;
     final c = widget.controller;
+    final feedback = _feedback;
 
     return SafeArea(
       top: false,
@@ -2169,6 +2248,14 @@ class WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
+            if (feedback != null && feedback.draftKey == _currentDraftKey() &&
+                (feedback.confirmation != null || active == null ||
+                    !c.messagesFor(active.id).reversed.takeWhile((m) => m.seq > feedback.beforeSeq)
+                        .any((m) => m.role == 'user' && m.blocks.any((b) => b.text == feedback.preview))))
+              SendFeedbackBar(
+                feedback: feedback,
+                onDecide: (allow) => setState(() => feedback.decide(allow)),
+              ),
             if (_recording || _transcribing || _voiceNotice != null)
               Container(
                 margin: const EdgeInsets.only(bottom: 6),
@@ -2273,7 +2360,7 @@ class WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
                 ),
               ),
             ConversationComposer(
-              expanded: _hasInputText,
+              expanded: hasText,
               editor: Container(
                     decoration: BoxDecoration(
                       color: scheme.surfaceContainerHighest.withValues(alpha: 0.65),
@@ -2285,7 +2372,7 @@ class WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
                         Expanded(
                           child: TextField(
                             controller: _input,
-                            minLines: _hasInputText && MediaQuery.sizeOf(context).height > 500 ? 2 : 1,
+                            minLines: hasText && MediaQuery.sizeOf(context).height > 500 ? 2 : 1,
                             maxLines: MediaQuery.viewInsetsOf(context).bottom > 0 ? 5 : 8,
                             textInputAction: TextInputAction.newline,
                             decoration: InputDecoration(
@@ -2296,14 +2383,14 @@ class WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
                               contentPadding: EdgeInsets.fromLTRB(
                                 14,
                                 10,
-                                (_hasInputText && !_recording && !_transcribing) ? 4 : 14,
+                                (hasText && !_recording && !_transcribing) ? 4 : 14,
                                 10,
                               ),
                               border: InputBorder.none,
                             ),
                           ),
                         ),
-                        if (_hasInputText && !_recording && !_transcribing)
+                        if (hasText && !_recording && !_transcribing)
                           Padding(
                             padding: const EdgeInsets.only(right: 4, bottom: 2),
                             child: IconButton(
@@ -2358,7 +2445,7 @@ class WorkspaceHomeScreenState extends State<WorkspaceHomeScreen>
                   : IconButton.filled(
                     tooltip: '发送',
                     onPressed: (_sending || _recording || _transcribing) ? null : _send,
-                    icon: _sending
+                    icon: _sending && feedback?.confirmation == null
                         ? const SizedBox(
                             width: 18,
                             height: 18,
@@ -3946,21 +4033,29 @@ class _CompactCollapsibleBlockState extends State<_CompactCollapsibleBlock> {
 }
 
 class _SideChatIcon extends StatelessWidget {
-  const _SideChatIcon();
+  const _SideChatIcon({required this.side});
+
+  final bool side;
 
   @override
   Widget build(BuildContext context) {
+    const size = 18.0;
+    const sideWidth = 6.0;
     final edge = BorderSide(color: IconTheme.of(context).color!, width: 1.6);
-    return Container(
-      width: 18,
-      height: 18,
-      decoration: BoxDecoration(
-        borderRadius: BorderRadius.circular(2.5),
-        border: Border(
-          top: edge,
-          bottom: edge,
-          left: edge,
-          right: edge.copyWith(width: 6),
+    return Semantics(
+      label: side ? '当前为侧边聊天' : '当前为主对话',
+      child: Container(
+        key: const ValueKey('chat-position'),
+        width: size,
+        height: size,
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(2.5),
+          border: Border(
+            top: edge,
+            bottom: edge,
+            left: side ? edge : edge.copyWith(width: size - sideWidth),
+            right: side ? edge.copyWith(width: sideWidth) : edge,
+          ),
         ),
       ),
     );

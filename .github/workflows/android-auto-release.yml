@@ -2,44 +2,97 @@ name: Release RoamAgent
 
 on:
   push:
+    branches: ['**']
+  pull_request:
     branches: [main]
   schedule:
     - cron: '17 * * * *'
   workflow_dispatch:
+    inputs:
+      candidate_run:
+        description: '留空仅构建。正式发布时填写已验收的候选运行编号'
+        type: string
+      acceptance:
+        description: '正式发布时提供完整的脱敏 evidence.json'
+        type: string
 
 concurrency:
-  group: roamagent-production
+  group: roamagent-${{ github.ref }}-${{ inputs.candidate_run && 'publish' || 'check' }}
   cancel-in-progress: false
 
 permissions:
   contents: read
 
 jobs:
-  plan:
-    if: github.ref == 'refs/heads/main' && github.repository == 'aik4o/RoamAgent'
+  regression:
+    if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref != 'refs/heads/main')
     runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - run: python3 scripts/verify_docs.py
+      - run: python3 scripts/test_release_gate.py
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.38.5'
+          channel: stable
+          cache: true
+      - working-directory: apps/android
+        run: |
+          flutter pub get
+          flutter analyze --no-pub --no-fatal-infos
+          flutter test --no-pub
+
+  plan:
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && github.repository == 'aik4o/RoamAgent'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
     outputs:
       version: ${{ steps.plan.outputs.version }}
       build: ${{ steps.plan.outputs.build }}
+      android_revision: ${{ steps.mobile.outputs.revision }}
     steps:
       - id: plan
         env:
           GH_TOKEN: ${{ github.token }}
+          CANDIDATE_RUN: ${{ inputs.candidate_run }}
+          HAS_REPORT: ${{ inputs.acceptance != '' }}
         run: |
           set -euo pipefail
+          if [[ -n "$CANDIDATE_RUN" || "$HAS_REPORT" == true ]]; then
+            [[ "$CANDIDATE_RUN" =~ ^[1-9][0-9]+$ && "$HAS_REPORT" == true ]]
+          fi
           api="repos/$GITHUB_REPOSITORY"
           head=$(gh api "$api/commits/main" --jq .sha)
-          [[ "$head" == "$GITHUB_SHA" ]] || exit 0
+          if [[ "$head" != "$GITHUB_SHA" ]]; then test -z "$CANDIDATE_RUN"; exit 0; fi
           last=$(gh api "$api/releases/latest" --jq .tag_name)
           [[ "$last" =~ ^v0\.1\.([0-9]+)$ ]] || exit 1
           build=$(( BASH_REMATCH[1] + 1 ))
-          [[ "$(gh api "$api/commits/$last" --jq .sha)" != "$head" ]] || exit 0
+          if [[ "$(gh api "$api/commits/$last" --jq .sha)" == "$head" ]]; then test -z "$CANDIDATE_RUN"; exit 0; fi
+          if [[ "$GITHUB_EVENT_NAME" == schedule ]]; then
+            existing=$(gh api "$api/actions/artifacts?name=candidate-$head-$build" --jq '.artifacts[] | select(.expired==false and .workflow_run.head_branch=="main") | .id')
+            [[ -z "$existing" ]] || exit 0
+          fi
           echo "build=$build" >> "$GITHUB_OUTPUT"
           echo "version=0.1.$build" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v5
+        if: steps.plan.outputs.version != ''
+        with:
+          persist-credentials: false
+      - id: mobile
+        if: steps.plan.outputs.version != ''
+        run: |
+          set -euo pipefail
+          revision=$(git rev-parse HEAD:apps/android HEAD:.github/workflows/android-auto-release.yml | sha256sum | cut -d' ' -f1)
+          echo "revision=$revision" >> "$GITHUB_OUTPUT"
 
   android:
     needs: plan
-    if: needs.plan.outputs.version != ''
+    if: needs.plan.outputs.version != '' && !inputs.candidate_run
     runs-on: ubuntu-latest
     timeout-minutes: 35
     steps:
@@ -60,6 +113,7 @@ jobs:
         env:
           VERSION: ${{ needs.plan.outputs.version }}
           BUILD: ${{ needs.plan.outputs.build }}
+          ANDROID_REVISION: ${{ needs.plan.outputs.android_revision }}
         run: |
           if [ -f android/gradlew ]; then chmod +x android/gradlew; fi
           flutter pub get
@@ -67,6 +121,7 @@ jobs:
           flutter test --no-pub
           flutter build apk --release --no-pub --build-name="$VERSION" --build-number="$BUILD" \
             --dart-define=APP_BUILD_NUMBER="$BUILD" --dart-define=APP_VERSION_NAME="$VERSION" \
+            --dart-define=ANDROID_REVISION="$ANDROID_REVISION" \
             --dart-define=APP_COMMIT_SHA="${GITHUB_SHA::7}" --dart-define=GITHUB_REPO="$GITHUB_REPOSITORY"
       - uses: actions/upload-artifact@v4
         with:
@@ -77,7 +132,7 @@ jobs:
 
   windows:
     needs: plan
-    if: needs.plan.outputs.version != ''
+    if: needs.plan.outputs.version != '' && !inputs.candidate_run
     runs-on: windows-latest
     timeout-minutes: 40
     env:
@@ -100,6 +155,7 @@ jobs:
           key: win-msvc-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
           restore-keys: win-msvc-${{ hashFiles('Cargo.lock') }}-
       - run: python scripts/verify_docs.py
+      - run: python scripts/test_release_gate.py
       - run: python scripts/test_windows_update.py
       - run: npm install --global pnpm@8.15.4
       - run: pnpm install --frozen-lockfile
@@ -115,17 +171,18 @@ jobs:
           if-no-files-found: error
           retention-days: 3
 
-  release:
+  candidate:
     needs: [plan, android, windows]
     runs-on: ubuntu-latest
     timeout-minutes: 12
-    permissions:
-      contents: write
     env:
       VERSION: ${{ needs.plan.outputs.version }}
       BUILD: ${{ needs.plan.outputs.build }}
-      GH_REPO: ${{ github.repository }}
     steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
           name: staging-android
@@ -152,16 +209,72 @@ jobs:
           grep -F "package: name='com.agentbridge.agent_bridge_android' versionCode='$BUILD' versionName='$VERSION'" "$RUNNER_TEMP/badging"
           unzip -p AgentBridge-windows-hub.zip release.json | jq -e --arg v "$VERSION" '.version==$v and .protocolVersion==2'
           sha256sum "$apk" AgentBridge-windows-hub.zip > SHA256SUMS.txt
-      - name: Publish only a complete pair for the current main commit
+      - name: Generate the physical device checklist for this diff
+        run: PREVIOUS="v0.1.$((BUILD-1))" python3 scripts/release_gate.py prepare .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: candidate-${{ github.sha }}-${{ needs.plan.outputs.build }}
+          path: |
+            AgentBridge-android.apk
+            AgentBridge-windows-hub.zip
+            SHA256SUMS.txt
+            acceptance.json
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    needs: plan
+    if: github.event_name == 'workflow_dispatch' && inputs.candidate_run != '' && inputs.acceptance != '' && needs.plan.outputs.version != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    permissions:
+      actions: read
+      contents: write
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+      BUILD: ${{ needs.plan.outputs.build }}
+      GH_REPO: ${{ github.repository }}
+      CANDIDATE_RUN: ${{ inputs.candidate_run }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check candidate origin
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          gh api "repos/$GH_REPO/actions/runs/$CANDIDATE_RUN" > source-run.json
+          jq -e '.head_repository.full_name == env.GH_REPO and .head_sha == env.GITHUB_SHA and .head_branch == "main" and .conclusion == "success"' source-run.json
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.candidate_run }}
+          name: candidate-${{ github.sha }}-${{ needs.plan.outputs.build }}
+          path: candidate
+      - name: Require passing evidence for these exact files
+        env:
+          ACCEPTANCE: ${{ inputs.acceptance }}
+        run: |
+          set -euo pipefail
+          PREVIOUS="v0.1.$((BUILD-1))" python3 scripts/release_gate.py verify candidate
+          cd candidate
+          sha256sum AgentBridge-android.apk AgentBridge-windows-hub.zip | diff -u SHA256SUMS.txt -
+      - name: Publish only a complete pair for the current main commit
+        working-directory: candidate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ANDROID_REVISION: ${{ needs.plan.outputs.android_revision }}
+        run: |
+          set -euo pipefail
           tag="v$VERSION"
           api="repos/$GH_REPO"
-          [[ "$(gh api "$api/commits/main" --jq .sha)" == "$GITHUB_SHA" ]] || exit 0
+          test "$(gh api "$api/commits/main" --jq .sha)" = "$GITHUB_SHA"
           previous=$(gh api "$api/releases/latest" --jq .tag_name)
-          [[ "$previous" == "v0.1.$((BUILD-1))" ]] || exit 0
+          test "$previous" = "v0.1.$((BUILD-1))"
+          existing=$(gh api "$api/git/matching-refs/tags/$tag" --jq ".[] | select(.ref==\"refs/tags/$tag\") | .object.sha")
+          [[ -z "$existing" || "$existing" == "$GITHUB_SHA" ]]
           printf 'Build #%s · %s\n\nAndroid 和 Windows 使用同一提交构建。Windows 解压后运行一键安装，保留原配对。\n\n' "$BUILD" "${GITHUB_SHA::7}" > notes.md
           gh api "$api/compare/$previous...$GITHUB_SHA" --jq '.commits[] | "- " + (.commit.message | split("\n")[0])' >> notes.md
           python3 - <<'PY'
@@ -171,7 +284,9 @@ jobs:
           assets = {}
           for line in Path("SHA256SUMS.txt").read_text().splitlines():
               digest, name = line.split()
+              name = name.removeprefix("*")
               assets[name] = {"size": Path(name).stat().st_size, "sha256": digest}
+          assets["AgentBridge-android.apk"]["revision"] = os.environ["ANDROID_REVISION"]
           manifest = {"tag": "v" + os.environ["VERSION"], "notes": Path("notes.md").read_text(), "assets": assets}
           Path("update.json").write_text(json.dumps(manifest))
           PY
@@ -185,6 +300,18 @@ jobs:
           gh release upload "$tag" AgentBridge-android.apk AgentBridge-windows-hub.zip SHA256SUMS.txt update.json --clobber
           gh release view "$tag" --json assets --jq '.assets[].name' | sort > uploaded
           diff -u <(printf '%s\n' AgentBridge-android.apk AgentBridge-windows-hub.zip SHA256SUMS.txt update.json | sort) uploaded
-          [[ "$(gh api "$api/commits/main" --jq .sha)" == "$GITHUB_SHA" ]] || exit 0
+          test "$(gh api "$api/commits/main" --jq .sha)" = "$GITHUB_SHA"
+          test "$(gh api "$api/releases/latest" --jq .tag_name)" = "$previous"
           test "$(gh release view "$tag" --json targetCommitish --jq .targetCommitish)" = "$GITHUB_SHA"
           gh release edit "$tag" --draft=false --latest
+      - name: Compare published downloads with tested files
+        working-directory: candidate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$GH_REPO/releases/latest" --jq .tag_name)" = "v$VERSION"
+          gh release download "v$VERSION" --dir "$RUNNER_TEMP/published"
+          for file in AgentBridge-android.apk AgentBridge-windows-hub.zip SHA256SUMS.txt update.json; do
+            cmp "$file" "$RUNNER_TEMP/published/$file"
+          done

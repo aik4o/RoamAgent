@@ -12,12 +12,34 @@ import 'e2ee_v2.dart';
 
 enum ConnectionStatus { disconnected, connecting, connected, reconnecting }
 
-class ActiveStreamBuffer {
+class ActiveStreamBuffer extends ChangeNotifier {
   final String attemptId;
   final StringBuffer text = StringBuffer();
   final StringBuffer reasoning = StringBuffer();
+  Timer? _repaint;
 
   ActiveStreamBuffer(this.attemptId);
+
+  // Keep every delta in order. Only the visible bubble needs another paint.
+  void append(String channel, String delta) {
+    final first = text.isEmpty && reasoning.isEmpty;
+    (channel == 'reasoning' ? reasoning : text).write(delta);
+    if (!hasListeners) return;
+    if (first) {
+      notifyListeners();
+      return;
+    }
+    _repaint ??= Timer(const Duration(milliseconds: 50), () {
+      _repaint = null;
+      notifyListeners();
+    });
+  }
+
+  @override
+  void dispose() {
+    _repaint?.cancel();
+    super.dispose();
+  }
 }
 
 class BridgeController extends ChangeNotifier {
@@ -83,6 +105,21 @@ class BridgeController extends ChangeNotifier {
       StreamController<Map<String, dynamic>>.broadcast();
   Stream<Map<String, dynamic>> get voiceEvents => _voiceEvents.stream;
   bool get isWsConnected => _status == ConnectionStatus.connected && _channel != null;
+  bool _allowDirect = true;
+  bool _directSupported = false;
+  bool get allowDirect => _allowDirect;
+
+  Future<void> setAllowDirect(bool enabled) async {
+    _allowDirect = enabled;
+    if (!enabled) {
+      client.direct?.close();
+      client.stopDirect();
+    }
+    notifyListeners();
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool('rtc_rpc_enabled', enabled);
+    if (_allowDirect && _directSupported && isWsConnected) await connect(manual: true);
+  }
   void sendVoiceWsFrame(Map<String, dynamic> frame) => _sendWs(frame);
   Future<void>? _connecting;
   int? _resuming;
@@ -176,7 +213,7 @@ class BridgeController extends ChangeNotifier {
     _hasMoreBySession.clear();
     _nextBeforeSeqBySession.clear();
     _loadingOlderBySession.clear();
-    _activeStreamBySession.clear();
+    _clearStreams();
     _subscribedAgentId = null;
     _subscribedSessionId = null;
     _activeSessionId = null;
@@ -191,6 +228,7 @@ class BridgeController extends ChangeNotifier {
   /// reconnect to the last active host without requiring QR rescan.
   Future<void> restoreSavedHost({bool autoConnect = true}) async {
     final prefs = await SharedPreferences.getInstance();
+    _allowDirect = prefs.getBool('rtc_rpc_enabled') ?? true;
     final loaded = <PairedHostConfig>[];
 
     final rawList = prefs.getString(_savedHostsKey);
@@ -531,6 +569,7 @@ class BridgeController extends ChangeNotifier {
   }
 
   void _invalidateConnection() {
+    _stopQueueWatch();
     _connectGen++;
     _connecting = null;
     _reconnectTimer?.cancel();
@@ -539,6 +578,8 @@ class BridgeController extends ChangeNotifier {
   }
 
   void _closeSocketOnly() {
+    _directSupported = false;
+    client.stopDirect();
     _pingTimer?.cancel();
     _pongTimeoutTimer?.cancel();
     _snapshotTimer?.cancel();
@@ -659,6 +700,12 @@ class BridgeController extends ChangeNotifier {
             void save() async => _upsertSavedHost(updated);
             save();
           }
+          _directSupported = _wsE2ee?.isReady == true && map['rtcRpc'] == true;
+          if (_allowDirect && _directSupported && isWsConnected) {
+            client.startDirect(_sendWs, notifyListeners);
+          }
+        case 'rtc.answer' || 'rtc.ice' || 'rtc.closed' || 'rtc.result':
+          if (_wsE2ee?.isReady == true) client.direct?.accept(map);
         case 'snapshot':
           _applySnapshot(BridgeClient.decodeSnapshot(map, encrypted: _wsE2ee != null));
           final active = _sessions.where((s) => s.id == _activeSessionId).firstOrNull;
@@ -697,7 +744,7 @@ class BridgeController extends ChangeNotifier {
           if (sid != null) {
             _sessions = _sessions.where((s) => s.id != sid && s.attachedToThreadId != sid).toList();
             _messagesBySession.remove(sid);
-            _activeStreamBySession.remove(sid);
+            _activeStreamBySession.remove(sid)?.dispose();
             if (_unreadSessionIds.remove(sid)) {
               _persistUnreadForCurrentHost();
             }
@@ -756,6 +803,7 @@ class BridgeController extends ChangeNotifier {
           final sid = map['sessionId']?.toString();
           final attemptId = map['attemptId']?.toString() ?? '';
           if (sid != null) {
+            _activeStreamBySession[sid]?.dispose();
             _activeStreamBySession[sid] = ActiveStreamBuffer(attemptId);
             notifyListeners();
           }
@@ -765,21 +813,18 @@ class BridgeController extends ChangeNotifier {
           final channel = map['channel']?.toString() ?? 'text';
           final delta = map['delta']?.toString() ?? '';
           if (sid != null && delta.isNotEmpty) {
-            final buf = _activeStreamBySession.putIfAbsent(
-              sid,
-              () => ActiveStreamBuffer(attemptId),
-            );
-            if (channel == 'reasoning') {
-              buf.reasoning.write(delta);
-            } else {
-              buf.text.write(delta);
+            final previous = _activeStreamBySession[sid];
+            final buf = previous ?? ActiveStreamBuffer(attemptId);
+            buf.append(channel, delta);
+            if (previous == null) {
+              _activeStreamBySession[sid] = buf;
+              notifyListeners();
             }
-            notifyListeners();
           }
         case 'message.stream_end':
           final sid = map['sessionId']?.toString();
           if (sid != null) {
-            _activeStreamBySession.remove(sid);
+            _activeStreamBySession.remove(sid)?.dispose();
             notifyListeners();
           }
         case 'approval.requested':
@@ -843,7 +888,7 @@ class BridgeController extends ChangeNotifier {
     for (final old in prevById.values.where((s) => !currentIds.contains(s.id))) {
       if (_subscribedSessionId == old.id) closeSession(old);
       _messagesBySession.remove(old.id);
-      _activeStreamBySession.remove(old.id);
+      _activeStreamBySession.remove(old.id)?.dispose();
     }
     final beforeLen = _unreadSessionIds.length;
     _unreadSessionIds.retainAll(currentIds);
@@ -944,7 +989,7 @@ class BridgeController extends ChangeNotifier {
     }
     _messagesBySession[sessionId] = list;
     if (msg.role == 'assistant') {
-      _activeStreamBySession.remove(sessionId);
+      _activeStreamBySession.remove(sessionId)?.dispose();
       if (sessionId != _activeSessionId && _unreadSessionIds.add(sessionId)) {
         _persistUnreadForCurrentHost();
       }
@@ -1124,7 +1169,7 @@ class BridgeController extends ChangeNotifier {
     await client.deleteSession(session.agentId, session.id);
     _sessions = _sessions.where((s) => s.id != session.id && s.attachedToThreadId != session.id).toList();
     _messagesBySession.remove(session.id);
-    _activeStreamBySession.remove(session.id);
+    _activeStreamBySession.remove(session.id)?.dispose();
     if (_unreadSessionIds.remove(session.id)) {
       _persistUnreadForCurrentHost();
     }
@@ -1159,7 +1204,8 @@ class BridgeController extends ChangeNotifier {
         s.attachedToThreadId == target.parent && !s.archived).firstOrNull;
   }
 
-  Future<void> openSession(BridgeSessionSummary session, {int limit = 25}) async {
+  void _subscribe(BridgeSessionSummary session, int limit) {
+    _stopQueueWatch();
     if (_subscribedSessionId != null && _subscribedAgentId != null) {
       _sendWs({
         'type': 'session.unsubscribe',
@@ -1179,7 +1225,20 @@ class BridgeController extends ChangeNotifier {
       'agentId': session.agentId,
       'sessionId': session.id,
     });
+  }
 
+  // Only the just-created, empty Codex thread has no history to fetch.
+  Future<void> openForFirstPrompt(BridgeSessionSummary session, {required int limit}) async {
+    if (session.agentId == 'codex' && session.blank && !session.running &&
+        !_messagesBySession.containsKey(session.id)) {
+      _subscribe(session, limit);
+      return;
+    }
+    await openSession(session, limit: limit);
+  }
+
+  Future<void> openSession(BridgeSessionSummary session, {int limit = 25}) async {
+    _subscribe(session, limit);
     // Always load only the latest N messages first — instant even on huge sessions.
     final gen = _connectGen;
     final page = await client.fetchMessagesPage(session.agentId, session.id, limit: limit);
@@ -1202,7 +1261,7 @@ class BridgeController extends ChangeNotifier {
       });
       _subscribedAgentId = null;
       _subscribedSessionId = null;
-      _queueWatch++;
+      _stopQueueWatch();
     }
   }
 
@@ -1245,27 +1304,40 @@ class BridgeController extends ChangeNotifier {
   // The owning desktop sends no streaming events to our app-server. Its
   // thread/list timestamp can also stay unchanged after a queued turn.
   int _queueWatch = 0;
+  Timer? _queueTimer;
 
-  Future<void> _followQueuedTurn(String sid, String text, int gen, int watch) async {
+  void _stopQueueWatch() {
+    _queueTimer?.cancel();
+    _queueWatch++;
+  }
+
+  void _followQueuedTurn(String sid, String text, bool hasFiles, int beforeSeq, int gen) {
+    _stopQueueWatch();
+    final watch = _queueWatch;
     bool active() => !_manualDisconnect && _connectGen == gen && watch == _queueWatch &&
         _subscribedSessionId == sid && _subscribedAgentId == 'codex';
-    final before = _messagesBySession[sid]?.lastOrNull;
-    for (var i = 0; i < 42 && active(); i++) {
-      await Future<void>.delayed(Duration(seconds: i < 6 ? 3 : 10));
+    final prompt = text.trim();
+    var checks = 0;
+    Future<void> check() async {
       if (!active()) return;
       await _refreshActiveSessionMessages();
       if (!active()) return;
       final messages = _messagesBySession[sid] ?? const <BridgeMessage>[];
       final latest = messages.lastOrNull;
       final user = messages.reversed.where((m) => m.role == 'user').firstOrNull;
-      // An earlier turn can finish while our message is still in the queue.
-      if (user != null && user.blocks.any((b) => b.text.startsWith(text.trim())) &&
-          latest != null && latest.role == 'assistant' &&
-          latest.blocks.any((b) => b.type == 'text') &&
-          (latest.time != before?.time || latest.seq != before?.seq)) {
+      // Repeated prompts need a new user message, not just a new assistant reply.
+      if (user != null && user.seq > beforeSeq &&
+          user.blocks.any((b) => b.type == 'text' && (b.text == prompt ||
+              (hasFiles && (prompt.isEmpty || b.text.startsWith('$prompt\n'))))) &&
+          latest != null && latest.seq > user.seq && latest.role == 'assistant' &&
+          latest.blocks.any((b) => b.type == 'text')) {
         return;
       }
+      if (++checks < 42) {
+        _queueTimer = Timer(Duration(seconds: checks < 6 ? 3 : 10), check);
+      }
     }
+    _queueTimer = Timer(const Duration(milliseconds: 400), check);
   }
 
   Future<BridgeSessionSummary?> sendMessage(BridgeSessionSummary session, String text, {
@@ -1277,15 +1349,18 @@ class BridgeController extends ChangeNotifier {
     final host = _hostConfig?.id;
     bool active() => !_manualDisconnect && gen == _connectGen && host == _hostConfig?.id &&
         _subscribedAgentId == session.agentId && _subscribedSessionId == session.id;
-    Future<BridgeSessionSummary?> send(bool confirmed) => client.sendMessage(
-      session.agentId, session.id, text, files: files,
-      confirmDesktopSettings: confirmed,
-      onQueued: () {
-        if (!active()) return;
-        unawaited(_followQueuedTurn(session.id, text, gen, ++_queueWatch));
-        onQueued?.call();
-      },
-    );
+    Future<BridgeSessionSummary?> send(bool confirmed) {
+      final beforeSeq = _messagesBySession[session.id]?.lastOrNull?.seq ?? -1;
+      return client.sendMessage(
+        session.agentId, session.id, text, files: files,
+        confirmDesktopSettings: confirmed,
+        onQueued: () {
+          if (!active()) return;
+          _followQueuedTurn(session.id, text, files.isNotEmpty, beforeSeq, gen);
+          onQueued?.call();
+        },
+      );
+    }
     BridgeSessionSummary? continued;
     try {
       continued = await send(false);
@@ -1298,10 +1373,11 @@ class BridgeController extends ChangeNotifier {
       if (!active()) throw StateError('主机或对话已切换，未发送');
       continued = await send(true);
     }
-    if (continued != null) {
+    if (continued != null && active()) {
       _upsertSession(continued);
+      return continued;
     }
-    return continued;
+    return null;
   }
 
   Future<BridgeSessionSummary?> submitQuestionAnswer(
@@ -1402,9 +1478,17 @@ class BridgeController extends ChangeNotifier {
     );
   }
 
+  void _clearStreams() {
+    for (final stream in _activeStreamBySession.values) {
+      stream.dispose();
+    }
+    _activeStreamBySession.clear();
+  }
+
   @override
   void dispose() {
     _manualDisconnect = true;
+    _clearStreams();
     alerts.reset();
     _invalidateConnection();
     _voiceEvents.close();

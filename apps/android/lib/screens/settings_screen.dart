@@ -526,6 +526,20 @@ class SettingsScreen extends StatelessWidget {
                     );
                   },
                 ),
+              SwitchListTile(
+                secondary: const Icon(Icons.bolt_rounded),
+                title: const Text('公网消息直连'),
+                subtitle: Text(
+                  controller.client.direct?.ready == true
+                      ? 'WebRTC 已验证 · 本次直连回执 ${controller.client.direct!.delivered} 条'
+                      : controller.allowDirect
+                          ? '公网连接后自动尝试，未就绪时沿用当前线路。对端和 STUN 服务可见网络地址。'
+                          : '已关闭，消息沿用当前线路',
+                  style: const TextStyle(fontSize: 12),
+                ),
+                value: controller.allowDirect,
+                onChanged: controller.setAllowDirect,
+              ),
               ListTile(
                 leading: const Icon(Icons.sync_rounded),
                 title: const Text('立即刷新同步'),

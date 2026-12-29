@@ -1450,7 +1450,8 @@ impl CodexAdapterState {
         }
         let already_loaded = self.loaded_threads.lock().await.contains(thread_id);
         if !already_loaded {
-            match self.rpc_call("thread/resume", json!({ "threadId": thread_id })).await {
+            // History is paged separately. Do not return the entire transcript before turn/start.
+            match self.rpc_call("thread/resume", json!({ "threadId": thread_id, "excludeTurns": true })).await {
                 Err(e) if queue::writer_conflict(thread_id, &e) => {
                     return self.queue_for_writer(thread_id, input, confirm_desktop_settings).await;
                 }

@@ -37,6 +37,7 @@ class MainActivity : FlutterActivity() {
     private var pcmBuffer: ByteArrayOutputStream? = null
     private var pendingStartResult: MethodChannel.Result? = null
     private var deviceChannel: MethodChannel? = null
+    private var directRpc: RtcRpc? = null
     private var alertPermission: MethodChannel.Result? = null
     private var pendingPairingUri: String? = null
     @Volatile
@@ -73,6 +74,7 @@ class MainActivity : FlutterActivity() {
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        directRpc = RtcRpc(this, flutterEngine.dartExecutor.binaryMessenger)
         val channel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "agent_bridge/device")
         deviceChannel = channel
         channel.setMethodCallHandler { call, result ->
@@ -457,6 +459,7 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onDestroy() {
+        directRpc?.dispose()
         if (isFinishing) ConversationAlerts.background(this, false)
         stopRecorderInternal()
         super.onDestroy()

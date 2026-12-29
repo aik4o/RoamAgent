@@ -88,9 +88,13 @@ class _Client extends BridgeClient {
   final attempts = <String>[];
   bool rejectFirst = false;
   Future<void>? firstReady;
+  int discoveries = 0;
 
   @override
-  Future<List<String>> discoverEndpointsFromRelay(String relaySecret) async => _host.endpoints;
+  Future<List<String>> discoverEndpointsFromRelay(String relaySecret) async {
+    discoveries++;
+    return _host.endpoints;
+  }
   Future<Map<String, dynamic>> Function()? snapshot;
 
   @override
@@ -110,7 +114,100 @@ class _Client extends BridgeClient {
 }
 
 void main() {
+  testWidgets('a rotated tunnel can win before the old TLS timeout and late upgrades close', (tester) async {
+    final gate = Completer<void>();
+    final client = _Client()..firstReady = gate.future;
+    final config = _host.copyWith(
+      activeEndpoint: 'https://old.trycloudflare.com', endpoints: [], relaySecret: 'test',
+    );
+    client.setConfig(config);
+    var upgrades = 0;
+    PairedHostConfig? result;
+    final attempt = client.resolveReachableEndpoint(config, onUpgrade: (_) => upgrades++)
+        .then((v) => result = v);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 350));
+    expect(client.discoveries, 0);
+    await tester.pump(const Duration(milliseconds: 350));
+    expect(result?.activeEndpoint, _host.activeEndpoint);
+    expect(client.discoveries, 1);
+    gate.complete();
+    await tester.pump();
+    await attempt;
+    expect(client.sockets.single.sink.closed.isCompleted, isTrue);
+    expect(upgrades, 0);
+  });
+
+  testWidgets('fast saved tunnel uses no discovery, even after the head start expires', (tester) async {
+    final client = _Client();
+    final config = _host.copyWith(
+      activeEndpoint: 'https://ok.trycloudflare.com', endpoints: [], relaySecret: 'test',
+    );
+    client.setConfig(config);
+    expect((await client.resolveReachableEndpoint(config)).activeEndpoint, config.activeEndpoint);
+    await tester.pump(const Duration(seconds: 1));
+    expect(client.discoveries, 0);
+  });
+
+  testWidgets('failed fresh probes do not strand the USB fallback after the saved timeout', (tester) async {
+    final gate = Completer<void>();
+    final client = _Client(probe: (r) async => r.url.host == '127.0.0.1'
+        ? http.Response('{"ok":true}', 200) : http.Response('', 503))
+      ..firstReady = gate.future;
+    final config = _host.copyWith(
+      activeEndpoint: 'https://old.trycloudflare.com', endpoints: [], relaySecret: 'test',
+    );
+    client.setConfig(config);
+    PairedHostConfig? result;
+    final attempt = client.resolveReachableEndpoint(config, onUpgrade: (_) => fail('late upgrade'))
+        .then((v) => result = v);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 650));
+    expect(client.discoveries, 1);
+    expect(result, isNull);
+    await tester.pump(const Duration(seconds: 7));
+    expect(result?.activeEndpoint, 'http://127.0.0.1:19528');
+    gate.complete();
+    await attempt;
+    expect(client.sockets.single.sink.closed.isCompleted, isTrue);
+  });
+
   setUp(() => SharedPreferences.setMockInitialValues({}));
+
+  testWidgets('a burst of deltas only repaints the live bubble and finish is immediate', (tester) async {
+    final api = _Client();
+    final c = BridgeController(client: api);
+    await c.connectToSavedHost(_host);
+    final input = api.sockets.single.input;
+    void frame(String type, [int? index]) => input.add(jsonEncode({
+      'type': 'message.stream_$type', 'agentId': 'codex', 'sessionId': 'one', 'attemptId': 'a',
+      if (index != null) ...{'channel': index.isEven ? 'text' : 'reasoning', 'delta': '$index '},
+    }));
+    frame('start');
+    await tester.pump();
+    final buffer = c.activeStreamFor('one')!;
+    var global = 0, local = 0;
+    c.addListener(() => global++);
+    buffer.addListener(() => local++);
+    for (var i = 0; i < 100; i++) {
+      frame('delta', i);
+    }
+    await tester.pump();
+    expect(global, 0);
+    expect(local, 1);
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(local, 2);
+    expect(buffer.text.toString(), [for (var i = 0; i < 100; i += 2) '$i '].join());
+    expect(buffer.reasoning.toString(), [for (var i = 1; i < 100; i += 2) '$i '].join());
+    frame('delta', 100);
+    frame('end');
+    await tester.pump();
+    expect(c.activeStreamFor('one'), isNull);
+    expect(global, 1);
+    await tester.pump(const Duration(milliseconds: 60));
+    expect(local, 2);
+    c.dispose();
+  });
 
   testWidgets('live events notify once and resolve the correct paired host and agent', (tester) async {
     final api = _Client();

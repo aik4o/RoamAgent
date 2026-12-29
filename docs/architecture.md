@@ -50,14 +50,15 @@ flowchart LR
 - 对长音频按静音停顿切分为 ≤14 秒窗口分段识别并附带 CTC 重复崩塌保护，移除易产生卡顿重复的流式模型与外部 LLM 润色，不落盘任何语音文本日志。
 
 ### 5. Android 移动端（`apps/android`）
-- [客户端](../apps/android/lib/services/bridge_client.dart)和[控制器](../apps/android/lib/services/bridge_controller.dart)保存主机，[E2EE v2](../apps/android/lib/services/e2ee_v2.dart) 直连上次无线地址并探测备选，失败后可走 USB 转发端口 19528。WebSocket 可用 `snapshot=zlib` 请求压缩首份快照，验帧后解压 `snapshotZlib`。
+- [客户端](../apps/android/lib/services/bridge_client.dart)和[控制器](../apps/android/lib/services/bridge_controller.dart)并行探测无线地址，失败后可走 USB 19528。首份快照经 E2EE v2 验帧再解压。
+- 公网连接在加密 WebSocket 协商 [WebRTC 直连](glossary.md#webrtc)。[手机](../apps/android/lib/services/direct_rpc.dart)和 [Hub](../crates/bridge-hub/src/server/rtc.rs)验证加密探测后，短消息和新建对话可走直连。订阅和大请求沿用原线路。
 - [聊天页](../apps/android/lib/screens/workspace_home_screen.dart)左滑或点分栏图标看侧聊，右滑看按更新时间排序的项目与对话。点标题设置模型、思考强度和权限。支持分页、工具折叠、提问、草稿、附件和 `/` 命令。
 - [设置](../apps/android/lib/screens/settings_screen.dart)管理主机、线路、ASR、Agent 和后台持续连接。[更新器](../apps/android/lib/services/app_updater.dart)检查 GitHub Release。
 - 状态、审批、`session.question` 和 `session.result` 触发通知，按主机、Agent、对话跳转。
 
 ### 6. 版本发布与兼容
 
-- [GitHub Actions](../.github/workflows/android-auto-release.yml) 从同一份 main 提交构建 APK 和 Windows ZIP，验签后随包发布校验文件和 `update.json`。两端从固定的 `releases/latest/download/update.json` 读取版本、大小和 SHA-256，按版本拼接[下载地址](../.agents/notes/implemented/bug-fix/2026-12-27-release-download.md)并验包。[Windows 更新器](../scripts/update-windows.ps1) 用本机回环接口 `GET /api/v1/local/update-status` 核对版本、进程和空闲状态，切换后检查健康状态。发布与回退约束见[联合发布决策](../.agents/notes/implemented/process/2026-12-27-coordinated-release.md)。
+- [GitHub Actions](../.github/workflows/android-auto-release.yml) 从 main 构建 APK 和 Windows ZIP。[真机验收](release-verification.md)通过后手动发布同一份原包、摘要和 `update.json`。两端按[清单](../.agents/notes/implemented/bug-fix/2026-12-27-release-download.md)校验下载。[Windows 更新器](../scripts/update-windows.ps1)在回环接口核对版本、进程和空闲状态，切换后检查健康状态。
 - 快照可带 `hubVersion` 和[能力清单](glossary.md#features)。能力随连接刷新，配对不看版本。旧 Hub 缺清单时沿用原接口，发附件前以加密只读请求核实支持情况。
 
 ## 核心数据流
@@ -67,4 +68,4 @@ flowchart LR
    - `session-options` 查询、选模和切换权限。目录可带 `efforts` 和 `defaultEffort`。[思考强度](glossary.md#reasoning-effort)用 `effort` 传递，独立 ID 由[手机端](../apps/android/lib/models/model_groups.dart)分组。Codex 按模型声明 `supportsPersistent` 和 `supportsFast`，选择、回执和当前值用 `persistent` 和 `fast` 分别传递[持续](glossary.md#persistent-mode)与 [Fast](glossary.md#fast-mode)。同一 Codex 服务中的空闲对话通过 `thread/settings/update` 写入。核对成功返回 `appliedToOwner: true` 与 `deferred: false`。
    - [附件](../crates/bridge-hub/src/files.rs)仅走 E2EE v2。`POST …/attachments` 发送，`GET …/attachments/{id}` 凭对话内引用下载。
    - 反重力的 `POST …/messages` 互斥接收 `text` 或 `questionAnswer`（`callId` 与逐题选择、自填答案）。同一提问的完成回执或工具结果确认已答。
-2. **多服务商语音识别流**：手机按下麦克风开始本地 16kHz 录音（仅显示时长与音量，不覆盖输入框）→ 停录打包完整 WAV 经 E2EE RPC 发送至 `/api/v1/voice/transcribe` → Hub 按配置直接调用硅基流动 / Groq / 自定义 OpenAI 兼容 `/audio/transcriptions` 接口，或送入本地离线 `SenseVoiceSmall` Worker → 返回带标点结果追加到当前输入框。
+2. **语音**：手机录制 16 kHz WAV，经 E2EE RPC 发送至 `/api/v1/voice/transcribe`。识别结果追加到起录时的草稿，切换主机后丢弃。

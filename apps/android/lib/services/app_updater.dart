@@ -5,6 +5,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
 
+typedef DownloadProgress = void Function(double progress, int receivedBytes, int totalBytes);
+
 class AppUpdateRelease {
   final String tagName;
   final String title;
@@ -13,6 +15,7 @@ class AppUpdateRelease {
   final int apkSizeBytes;
   final int remoteBuildNumber;
   final String apkSha256;
+  final bool androidUnchanged;
 
   const AppUpdateRelease({
     required this.tagName,
@@ -22,6 +25,7 @@ class AppUpdateRelease {
     required this.apkSizeBytes,
     required this.remoteBuildNumber,
     required this.apkSha256,
+    this.androidUnchanged = false,
   });
 
   String get formattedSize {
@@ -53,6 +57,7 @@ class AppUpdater {
   static const _releases = 'https://github.com/$githubRepo/releases';
   static const _apkName = 'AgentBridge-android.apk';
   static String? _dismissedTagThisSession;
+  static bool _dialogOpen = false;
 
   static Future<(String versionName, int buildNumber)> currentVersionInfo() async {
     try {
@@ -104,7 +109,11 @@ class AppUpdater {
     return false;
   }
 
-  static Future<AppUpdateRelease?> checkLatestRelease({http.Client? client}) async {
+  static Future<AppUpdateRelease?> checkLatestRelease({
+    http.Client? client,
+    bool automatic = false,
+    String installedRevision = const String.fromEnvironment('ANDROID_REVISION'),
+  }) async {
     final httpClient = client ?? http.Client();
     final shouldClose = client == null;
     try {
@@ -143,6 +152,10 @@ class AppUpdater {
         return null;
       }
 
+      // Joint releases can advance the Hub version without any Android changes.
+      final unchanged = RegExp(r'^[a-f0-9]{64}$').hasMatch(installedRevision) &&
+          asset['revision'] == installedRevision;
+      if (automatic && unchanged) return null;
       return AppUpdateRelease(
         tagName: tag,
         title: 'RoamAgent $tag',
@@ -151,6 +164,7 @@ class AppUpdater {
         apkSizeBytes: apkSize,
         remoteBuildNumber: remoteBuild,
         apkSha256: digest,
+        androidUnchanged: unchanged,
       );
     } finally {
       if (shouldClose) httpClient.close();
@@ -159,7 +173,7 @@ class AppUpdater {
 
   static Future<String> downloadApk(
     AppUpdateRelease release, {
-    required void Function(double progress, int receivedBytes, int totalBytes) onProgress,
+    required DownloadProgress onProgress,
   }) async {
     final cacheDir = await _deviceChannel.invokeMethod<String>('getUpdatesCacheDir');
     if (cacheDir == null || cacheDir.isEmpty) {
@@ -183,7 +197,7 @@ class AppUpdater {
       var received = 0;
       final sink = file.openWrite();
       try {
-        await for (final chunk in resp.stream) {
+        await for (final chunk in resp.stream.timeout(const Duration(seconds: 25))) {
           sink.add(chunk);
           received += chunk.length;
           final pct = total > 0 ? (received / total).clamp(0.0, 1.0) : 0.0;
@@ -216,7 +230,7 @@ class AppUpdater {
   }) async {
     final AppUpdateRelease? release;
     try {
-      release = await checkLatestRelease();
+      release = await checkLatestRelease(automatic: !manual);
     } catch (_) {
       if (manual && context.mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
@@ -243,7 +257,13 @@ class AppUpdater {
     await showUpdateDialog(context, release);
   }
 
-  static Future<void> showUpdateDialog(BuildContext context, AppUpdateRelease release) async {
+  static Future<void> showUpdateDialog(
+    BuildContext context,
+    AppUpdateRelease release, {
+    Future<String> Function(AppUpdateRelease, {required DownloadProgress onProgress}) download = downloadApk,
+  }) async {
+    if (_dialogOpen) return;
+    _dialogOpen = true;
     var downloading = false;
     var progress = 0.0;
     var downloadedMb = 0.0;
@@ -253,17 +273,19 @@ class AppUpdater {
 
     await showDialog<void>(
       context: context,
-      barrierDismissible: !downloading,
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setDialogState) {
           Future<void> startOrInstall() async {
+            if (downloading) return;
             setDialogState(() {
               downloading = true;
+              progress = 0;
+              downloadedMb = 0;
               errMsg = null;
             });
             try {
               final path = downloadedPath ??
-                  await downloadApk(
+                  await download(
                     release,
                     onProgress: (p, rec, tot) {
                       if (!ctx.mounted) return;
@@ -274,29 +296,28 @@ class AppUpdater {
                       });
                     },
                   );
+              if (!ctx.mounted) return;
               downloadedPath = path;
+              if (ModalRoute.of(ctx)?.isCurrent != true) return;
               await installDownloadedApk(path);
-              if (ctx.mounted) {
-                setDialogState(() => downloading = false);
+              if (ctx.mounted && ModalRoute.of(ctx)?.isCurrent == true) {
+                _dismissedTagThisSession = release.tagName;
+                Navigator.pop(ctx);
               }
             } on PlatformException catch (e) {
-              if (ctx.mounted) {
-                setDialogState(() {
-                  downloading = false;
-                  errMsg = e.message ?? e.code;
-                });
-              }
+              errMsg = e.code == 'NEED_INSTALL_PERM'
+                  ? '请允许安装此来源的应用，返回后点“立即安装”。'
+                  : e.message ?? e.code;
             } catch (e) {
-              if (ctx.mounted) {
-                setDialogState(() {
-                  downloading = false;
-                  errMsg = e.toString();
-                });
-              }
+              errMsg = e.toString();
+            } finally {
+              if (ctx.mounted) setDialogState(() => downloading = false);
             }
           }
 
-          return AlertDialog(
+          final dialog = AlertDialog(
+            insetPadding: const EdgeInsets.symmetric(horizontal: 20, vertical: 12),
+            contentPadding: const EdgeInsets.fromLTRB(24, 14, 24, 12),
             title: Row(
               children: [
                 Icon(Icons.system_update_rounded, color: Theme.of(ctx).colorScheme.primary),
@@ -309,58 +330,77 @@ class AppUpdater {
                 ),
               ],
             ),
-            content: SingleChildScrollView(
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  if (release.formattedSize.isNotEmpty)
-                    Padding(
-                      padding: const EdgeInsets.only(bottom: 8),
-                      child: Text(
-                        '安装包大小：${release.formattedSize} · 来源：GitHub Releases',
-                        style: TextStyle(
-                          fontSize: 12,
-                          color: Theme.of(ctx).colorScheme.onSurfaceVariant,
-                        ),
-                      ),
+            content: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Flexible(
+                  child: SingleChildScrollView(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        if (release.androidUnchanged)
+                          const Padding(
+                            padding: EdgeInsets.only(bottom: 8),
+                            child: Text('手机端代码未变，可跳过本次更新。'),
+                          ),
+                        if (release.formattedSize.isNotEmpty)
+                          Padding(
+                            padding: const EdgeInsets.only(bottom: 8),
+                            child: Text(
+                              '${release.formattedSize} · GitHub Releases',
+                              style: TextStyle(
+                                fontSize: 12,
+                                color: Theme.of(ctx).colorScheme.onSurfaceVariant,
+                              ),
+                            ),
+                          ),
+                        if (release.notes.isNotEmpty)
+                          Container(
+                            padding: const EdgeInsets.all(10),
+                            decoration: BoxDecoration(
+                              color: Theme.of(ctx).colorScheme.surfaceContainerHighest.withValues(alpha: 0.5),
+                              borderRadius: BorderRadius.circular(10),
+                            ),
+                            child: Text(
+                              release.notes,
+                              style: const TextStyle(fontSize: 12.5, height: 1.45),
+                            ),
+                          ),
+                      ],
                     ),
-                  if (release.notes.isNotEmpty)
-                    Container(
-                      width: double.infinity,
-                      padding: const EdgeInsets.all(10),
-                      decoration: BoxDecoration(
-                        color: Theme.of(ctx).colorScheme.surfaceContainerHighest.withValues(alpha: 0.5),
-                        borderRadius: BorderRadius.circular(10),
-                      ),
-                      child: Text(
-                        release.notes,
-                        style: const TextStyle(fontSize: 12.5, height: 1.45),
-                      ),
+                  ),
+                ),
+                if (downloading) ...[
+                  const SizedBox(height: 14),
+                  LinearProgressIndicator(
+                    value: progress > 0 ? progress : null,
+                    minHeight: 6,
+                    borderRadius: BorderRadius.circular(3),
+                  ),
+                  const SizedBox(height: 6),
+                  Text(
+                    downloadedPath != null
+                        ? '正在打开系统安装器…'
+                        : progress == 1
+                            ? '正在校验安装包…'
+                            : '正在下载 ${downloadedMb.toStringAsFixed(1)} / ${totalMb.toStringAsFixed(1)} MB (${(progress * 100).round()}%)',
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: Theme.of(ctx).colorScheme.onSurfaceVariant,
                     ),
-                  if (downloading) ...[
-                    const SizedBox(height: 14),
-                    LinearProgressIndicator(value: progress > 0 ? progress : null),
-                    const SizedBox(height: 6),
-                    Text(
-                      totalMb > 0
-                          ? '正在下载 ${downloadedMb.toStringAsFixed(1)} / ${totalMb.toStringAsFixed(1)} MB (${(progress * 100).round()}%)'
-                          : '正在下载安装包...',
-                      style: TextStyle(
-                        fontSize: 12,
-                        color: Theme.of(ctx).colorScheme.onSurfaceVariant,
-                      ),
-                    ),
-                  ],
-                  if (errMsg != null) ...[
-                    const SizedBox(height: 10),
-                    Text(
-                      errMsg!,
-                      style: TextStyle(fontSize: 12, color: Theme.of(ctx).colorScheme.error),
-                    ),
-                  ],
+                  ),
                 ],
-              ),
+                if (errMsg != null) ...[
+                  const SizedBox(height: 10),
+                  Text(
+                    errMsg!,
+                    maxLines: 3,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(fontSize: 12, color: Theme.of(ctx).colorScheme.error),
+                  ),
+                ],
+              ],
             ),
             actions: [
               TextButton(
@@ -378,8 +418,9 @@ class AppUpdater {
               ),
             ],
           );
+          return PopScope(canPop: !downloading, child: dialog);
         },
       ),
-    );
+    ).whenComplete(() => _dialogOpen = false);
   }
 }

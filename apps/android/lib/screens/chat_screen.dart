@@ -183,7 +183,10 @@ class _ChatScreenState extends State<ChatScreen> {
                                   onExpand: () => c.expandMessageDetail(liveSession, msg.seq),
                                 );
                               }
-                              return _StreamingBubble(buffer: stream!);
+                              return ListenableBuilder(
+                                listenable: stream!,
+                                builder: (_, _) => _StreamingBubble(buffer: stream),
+                              );
                             },
                           ),
           ),

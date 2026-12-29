@@ -18,6 +18,7 @@ use tower_http::cors::CorsLayer;
 
 use crate::adapter_bus::HubBus;
 use crate::auth::PairingAuthStore;
+mod rtc;
 use crate::e2ee::{
     aead_open, aead_seal, derive_pair_keys, derive_rpc_req_key, derive_rpc_resp_key,
     derive_ws_auth_key, derive_ws_session_keys, ephemeral_x25519_exchange, open_ws_frame,
@@ -677,6 +678,7 @@ async fn dispatch_e2ee_inner(
     let method_upper = method.trim().to_ascii_uppercase();
 
     match (method_upper.as_str(), seg_refs.as_slice()) {
+        ("GET", ["api", "v1", "rtc", "probe"]) => (200, json!({"ok":true})),
         ("GET", ["api", "v1", "snapshot"]) => match state.bus.build_snapshot().await {
             Ok(snap) => (200, serde_json::to_value(snap).unwrap_or(Value::Null)),
             Err((c, m)) => (c, json!({ "error": m })),
@@ -1024,30 +1026,47 @@ async fn post_e2ee_rpc(
     else {
         return err_response(401, "Missing ephemeral X25519 key");
     };
-    let Some((_device_id, master_key)) = state.auth.resolve_e2ee_device(kid) else {
-        return err_response(401, "Unknown or revoked E2EE device");
+    let (server_epk, cipher) = match encrypted_rpc(&state, kid, client_epk, &body).await {
+        Ok(reply) => reply,
+        Err((status, reason)) => return err_response(status, reason),
     };
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "text/plain; charset=utf-8".to_string()),
+            (header::HeaderName::from_static("x-ab-epk"), server_epk),
+        ],
+        cipher,
+    ).into_response()
+}
+
+async fn encrypted_rpc(
+    state: &AppState,
+    kid: &str,
+    client_epk: &str,
+    body: &str,
+) -> Result<(String, String), (u16, &'static str)> {
+    let (_, master_key) = state.auth.resolve_e2ee_device(kid)
+        .ok_or((401, "Unknown or revoked E2EE device"))?;
     let k_req = derive_rpc_req_key(&master_key);
     let req_aad = format!("ab2:rpc:req:{kid}:{client_epk}");
-    let Some(plain) = aead_open(&k_req, req_aad.as_bytes(), &body) else {
-        return err_response(401, "E2EE v2 decryption or AAD/Poly1305 verification failed");
-    };
-    let Ok(inner) = serde_json::from_slice::<E2eeRpcInner>(&plain) else {
-        return err_response(400, "Invalid E2EE RPC payload");
-    };
+    let plain = aead_open(&k_req, req_aad.as_bytes(), body)
+        .ok_or((401, "E2EE v2 decryption or AAD/Poly1305 verification failed"))?;
+    let inner = serde_json::from_slice::<E2eeRpcInner>(&plain)
+        .map_err(|_| (400, "Invalid E2EE RPC payload"))?;
     if !state
         .replay
         .check_and_record(&format!("rpc:{kid}"), inner.ts, &inner.nonce)
     {
-        return err_response(401, "Expired or replayed E2EE RPC request");
+        return Err((401, "Expired or replayed E2EE RPC request"));
     }
 
     let Some((server_epk, dh_shared)) = ephemeral_x25519_exchange(client_epk) else {
-        return err_response(400, "Invalid client X25519 ephemeral key");
+        return Err((400, "Invalid client X25519 ephemeral key"));
     };
 
     let (status_code, resp_body) =
-        dispatch_e2ee_inner(&state, &inner.method, &inner.path, inner.body).await;
+        dispatch_e2ee_inner(state, &inner.method, &inner.path, inner.body).await;
     let envelope = json!({
         "status": status_code,
         "body": resp_body,
@@ -1056,18 +1075,7 @@ async fn post_e2ee_rpc(
     let k_resp = derive_rpc_resp_key(&dh_shared, &master_key, &inner.nonce);
     let resp_aad = format!("ab2:rpc:resp:{kid}:{}:{server_epk}", inner.nonce);
     let cipher = aead_seal(&k_resp, resp_aad.as_bytes(), &encoded);
-    (
-        StatusCode::OK,
-        [
-            (header::CONTENT_TYPE, "text/plain; charset=utf-8".to_string()),
-            (
-                header::HeaderName::from_static("x-ab-epk"),
-                server_epk,
-            ),
-        ],
-        cipher,
-    )
-        .into_response()
+    Ok((server_epk, cipher))
 }
 
 async fn get_snapshot(State(state): State<AppState>, headers: HeaderMap) -> Response {
@@ -1709,6 +1717,7 @@ async fn handle_mobile_ws(
             "hostName": state.bus.host_name(),
             "protocolVersion": 2,
             "e2ee": is_e2ee,
+            "rtcRpc": is_e2ee,
             "endpoints": endpoints,
             "relaySecret": state.auth.relay_secret(),
         })
@@ -1739,6 +1748,7 @@ async fn handle_mobile_ws(
         }
     });
 
+    let mut direct = rtc::Signaling::default();
     let mut last_c2s_seq: u64 = 0;
     while let Some(Ok(msg)) = stream.next().await {
         if let Message::Text(text) = msg {
@@ -1786,6 +1796,10 @@ async fn handle_mobile_ws(
                 let kind = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
                 if kind.starts_with("voice.") {
                     let _ = voice_tx.send(val);
+                } else if kind.starts_with("rtc.") {
+                    if let Some((kid, _)) = &reader_e2ee {
+                        direct.receive(&state, kid, &tx, val);
+                    }
                 }
             }
         }
