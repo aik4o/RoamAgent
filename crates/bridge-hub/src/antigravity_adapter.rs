@@ -17,6 +17,7 @@ use crate::adapter_bus::HubBus;
 
 #[cfg(windows)]
 mod discovery;
+mod local_projects;
 mod questions;
 mod options;
 mod side_chats;
@@ -268,6 +269,14 @@ fn save_custom_workspace(
         .trim_end_matches('\\')
         .to_lowercase();
 
+    let mut list = load_custom_workspaces();
+    // Keep the mobile ID (including existing drafts) after the first native conversation.
+    if let Some(ws) = list.iter().find(|w| {
+        w.path.replace('/', "\\").trim_end_matches('\\').to_lowercase() == norm
+    }) {
+        return Ok(ws.clone());
+    }
+
     // If this folder already belongs to an existing Antigravity project in SQLite, reuse it.
     for existing in load_projects_from_sqlite(db_path) {
         let ex_norm = existing
@@ -278,17 +287,6 @@ fn save_custom_workspace(
         if !ex_norm.is_empty() && ex_norm == norm {
             return Ok(existing);
         }
-    }
-
-    let mut list = load_custom_workspaces();
-    if let Some(existing) = list.iter().find(|w| {
-        w.path
-            .replace('/', "\\")
-            .trim_end_matches('\\')
-            .to_lowercase()
-            == norm
-    }) {
-        return Ok(existing.clone());
     }
 
     let default_name = basename_of_path(&canonical);
@@ -919,6 +917,13 @@ impl AntigravityAdapterState {
     }
 
     async fn list_sessions_internal(&self) -> Result<Vec<BridgeSessionSummary>, String> {
+        let mut rows = self.native_sessions().await?;
+        let custom = tokio::task::spawn_blocking(load_custom_workspaces).await.unwrap_or_default();
+        local_projects::restore_ids(&mut rows, &custom);
+        Ok(rows)
+    }
+
+    async fn native_sessions(&self) -> Result<Vec<BridgeSessionSummary>, String> {
         if let Some(conn) = self.cfg.connection().await {
             match self
                 .call_connect(
@@ -968,6 +973,7 @@ impl AntigravityAdapterState {
             tokio::task::spawn_blocking(move || {
                 let mut list = load_custom_workspaces();
                 let mut existing_ids: HashSet<String> = list.iter().map(|w| w.id.clone()).collect();
+                existing_ids.extend(list.iter().filter_map(|w| w.id.strip_prefix("custom-").map(String::from)));
                 for ws in load_projects_from_sqlite(&db_path) {
                     if existing_ids.insert(ws.id.clone()) {
                         list.push(ws);
@@ -1096,10 +1102,10 @@ impl AntigravityAdapterState {
                     .map(String::from);
 
                 let mut body = serde_json::Map::new();
-                if let Some(pid) = &workspace_id {
-                    if !pid.starts_with("custom-") {
-                        body.insert("projectId".into(), json!(pid));
-                    }
+                let binding = self.local_project_binding(workspace_id.as_deref()).await?;
+                let native_id = binding.as_ref().map(|(_, id)| id).or(workspace_id.as_ref());
+                if let Some(pid) = native_id {
+                    body.insert("projectId".into(), json!(pid));
                 }
                 if let Some(t) = &title {
                     body.insert("title".into(), json!(t));
@@ -1108,14 +1114,26 @@ impl AntigravityAdapterState {
                     body.insert("prompt".into(), json!([{ "text": prompt }]));
                 }
 
-                let res = self
-                    .call_conversation_service("CreateConversation", Value::Object(body))
-                    .await?;
+                let res = if let Some((conn, _)) = &binding {
+                    if self.require_connection().await? != *conn {
+                        return Err("反重力已切换，未发送，请刷新项目".into());
+                    }
+                    self.call_connect(conn, "product.v1.ConversationService", "CreateConversation",
+                        Value::Object(body), Duration::from_secs(10)).await?
+                } else {
+                    self.call_conversation_service("CreateConversation", Value::Object(body)).await?
+                };
                 let conv = res
                     .get("conversation")
                     .ok_or_else(|| "CreateConversation returned no conversation".to_string())?;
-                let summary = conversation_json_to_summary(conv)
+                let mut summary = conversation_json_to_summary(conv)
                     .ok_or_else(|| "Invalid conversation payload".to_string())?;
+                if let Some((_, expected)) = binding {
+                    if summary.workspace_id.as_ref() != Some(&expected) {
+                        return Err("反重力未确认对话所属项目，请在桌面核对，避免重复发送".into());
+                    }
+                    summary.workspace_id = workspace_id;
+                }
 
                 self.awaiting_listing.write().await.insert(summary.id.clone(), Instant::now());
                 self.last_sessions
@@ -1617,6 +1635,70 @@ mod tests {
     const SID: &str = "10cb11bd-ea66-4ff9-b43b-6d35cfe530f9";
     const MODELS: &str = "/exa.language_server_pb.LanguageServerService/GetAvailableModels";
     const SEND: &str = "/exa.language_server_pb.LanguageServerService/SendUserCascadeMessage";
+
+    #[tokio::test]
+    async fn custom_folder_is_registered_and_checked_before_the_first_prompt() {
+        let folder = std::env::temp_dir();
+        let uri = reqwest::Url::from_file_path(&folder).unwrap().to_string();
+        for mismatch in [false, true] {
+            let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let expected = uri.clone();
+            let (state, mut rx) = mock_service_with_body(move |path, body| {
+                let result = if path.ends_with("/ReadProjects") {
+                    assert_eq!(body["ids"], json!([SID]));
+                    if calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                        json!({"notFoundIds":[SID]})
+                    } else {
+                        let actual = if mismatch { "file:///different" } else { &expected };
+                        json!({"projects":[{"id":SID,"projectResources":{"resources":[{"folderUri":actual}]}}]})
+                    }
+                } else if path.ends_with("/CreateProject") {
+                    assert_eq!(body["backend"], "BACKEND_TYPE_LOCAL");
+                    assert_eq!(body["project"]["projectResources"]["resources"][0]["folderUri"], expected);
+                    assert!(body["project"].get("permissionGrants").is_none());
+                    json!({})
+                } else {
+                    assert!(path.ends_with("/CreateConversation"));
+                    assert_eq!(body["projectId"], SID);
+                    assert_eq!(body["prompt"][0]["text"], "hello");
+                    json!({"conversation":{"id":"new","metadata":{"projectId":SID}}})
+                };
+                (StatusCode::OK, result)
+            }).await;
+            let key = format!("custom-{SID}");
+            let ws = BridgeWorkspace {
+                id: key.clone(), agent_id: AGENT_ID.into(), title: "folder".into(),
+                path: folder.to_string_lossy().into_owned(), session_ids: Vec::new(),
+                created_at: String::new(), updated_at: String::new(),
+            };
+            state.last_workspaces.write().await.insert(key.clone(), ws.clone());
+            let result = state.handle_rpc("createSession", json!({
+                "workspaceId":key, "initialPrompt":"hello"
+            })).await;
+            let mut methods = Vec::new();
+            while let Ok((path, _, _)) = rx.try_recv() {
+                methods.push(path.rsplit('/').next().unwrap().to_owned());
+            }
+            if mismatch {
+                assert!(result.is_err());
+                assert_eq!(methods, ["ReadProjects", "CreateProject", "ReadProjects"]);
+            } else {
+                assert_eq!(result.unwrap()["workspaceId"], key);
+                assert_eq!(methods, ["ReadProjects", "CreateProject", "ReadProjects", "CreateConversation"]);
+                let mut rows = [conversation_json_to_summary(&json!({"id":"new","metadata":{"projectId":SID}})).unwrap()];
+                local_projects::restore_ids(&mut rows, &[ws]);
+                assert_eq!(rows[0].workspace_id.as_deref(), Some(key.as_str()));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_custom_workspace_never_silently_starts_an_unscoped_conversation() {
+        let (state, mut rx) = mock_service(|_| (StatusCode::OK, json!({}))).await;
+        let params = json!({"workspaceId":format!("custom-{SID}"),"initialPrompt":"hello"});
+        assert!(state.handle_rpc("createSession", params).await.is_err());
+        assert!(rx.try_recv().is_err());
+    }
 
     #[tokio::test]
     async fn native_side_questions_are_scoped_and_resume_on_the_child() {
