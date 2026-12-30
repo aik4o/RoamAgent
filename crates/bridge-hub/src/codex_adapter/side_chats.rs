@@ -2,7 +2,7 @@ use super::*;
 
 mod local_fork;
 
-fn version(init: &Value) -> Option<&str> {
+pub(super) fn version(init: &Value) -> Option<&str> {
     Some(init["userAgent"].as_str()?.split_whitespace().next()?.split_once('/')?.1)
 }
 
@@ -66,12 +66,13 @@ impl CodexAdapterState {
             {
                 return Err("此对话不支持新建侧边聊天，请选择支持分页历史的 Codex 主对话".into());
             }
-            let mut args = json!({"threadId":parent,"attachToSource":true,"excludeTurns":true});
+            let mut args = json!({"threadId":parent,"attachToSource":true,"excludeTurns":true,
+                "config":{"thread_unload_delay_secs":0}});
             if let Some(model) = t["model"].as_str() {
                 args["model"] = json!(model);
             }
             if let Some(effort) = t["reasoningEffort"].as_str() {
-                args["config"] = json!({"model_reasoning_effort":effort});
+                args["config"]["model_reasoning_effort"] = json!(effort);
             }
             // Never retry a fork after losing its receipt.
             let fork = match client.call("thread/fork", args.clone()).await {

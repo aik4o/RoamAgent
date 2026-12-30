@@ -105,6 +105,7 @@ Dot 行对应 [个人 Dot 主对话](glossary.md#dot)的本地实现，未计入
 | 范围 | 已有证据 | 尚未证明 |
 |---|---|---|
 | 未发布的[公网消息直连](../.agents/notes/implemented/architecture/2026-12-29-direct-rpc.md) | 手机 4 项测试覆盖选路和中断，Hub 3 项测试覆盖候选地址绑定和密文校验 | 签名 APK 上的首次收发、切网与断线回退 |
+| [手机先发时桌面控制](postmortem/0021-codex-desktop-writer.md) | 本机 Hub 向真实桌面首发、续聊，生成期间核对桌面原对话状态。隔离双进程核对结束和停止后释放 | 手机触屏、桌面按钮和附件 |
 | 未发布的[手机发送、局部刷新与寻址](../.agents/notes/implemented/feature/2026-12-29-mobile-send.md) | Flutter 102 项、Hub 的 Codex 测试 16 项通过，隔离 Codex 用 100 轮合成历史核对恢复响应大小 | 真机网络下的输入流畅度、收发耗时与穿透成功率 |
 | 未发布的手机端修复 | [排队](../apps/android/test/codex_queue_test.dart)与[语音回填](../apps/android/test/drawer_agent_test.dart)新增 9 项。旧代码复现 4 项失败，修复后对应测试通过 | 真实 Codex 队列、麦克风、在线识别质量及长时间稳定性 |
 | 未发布的更新弹窗与侧聊标识 | Flutter 全套 89 项通过。Android 10 真机独立包用示例数据核对[主侧聊切换及原图标比例](../.agents/notes/implemented/feature/2026-12-28-antigravity-side-chats.md)，用 USB 本地更新源验证[长说明、进度、安装权限与扫描提示](../.agents/notes/implemented/bug-fix/2026-12-27-release-download.md) | 正式签名包的覆盖安装及扫描频率、连接真实桌面账号后的表现 |

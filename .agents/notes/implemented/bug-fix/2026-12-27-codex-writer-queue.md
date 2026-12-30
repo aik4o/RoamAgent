@@ -8,7 +8,7 @@ Status: implemented
 
 ## Decision
 
-[适配器](../../../../crates/bridge-hub/src/codex_adapter.rs)声明实验接口能力。只有 `thread/resume` 明确报告同一 UUID 已有写入端才使用[原对话队列](../../../../docs/glossary.md#codex-queue)。把文字与原生图片输入一起交给 Codex，核对客户端消息 ID 和队列回执。原客户端自行消费，手机只为当前打开的对话刷新消息。
+[适配器](../../../../crates/bridge-hub/src/codex_adapter.rs)声明实验接口能力。恢复时只有 `thread/resume` 明确报告同一 UUID 已有写入端才转入[原对话队列](../../../../docs/glossary.md#codex-queue)。手机先发时另按[桌面接收条件](2026-12-30-codex-desktop-writer.md)主动入队。把文字与原生图片输入一起交给 Codex，核对客户端消息 ID 和队列回执。原客户端自行消费，手机只为当前打开的对话刷新消息。
 
 队列沿用原客户端设置。[原对话设置同步](2026-12-27-codex-owner-settings.md)已确认的选项不再暂存。仍有暂存选项时，Hub 在提交之前返回 412，手机显示[单次确认](../../../../apps/android/lib/screens/codex_queue.dart)。只有主机、连接、对话仍匹配且用户同意才沿用原客户端设置发送。手机覆盖值保留。
 

@@ -17,6 +17,7 @@ use tokio::sync::{mpsc, oneshot, Mutex, RwLock};
 
 use crate::adapter_bus::HubBus;
 
+mod desktop;
 pub(crate) mod dot;
 mod options;
 mod projects;
@@ -130,6 +131,7 @@ async fn desktop_server() -> Option<PathBuf> {
 }
 
 struct CodexRpcClient {
+    desktop: Option<PathBuf>,
     persistent_side_chats: bool,
     local_side_fork: bool,
     stdin: Mutex<ChildStdin>,
@@ -232,6 +234,7 @@ impl CodexRpcClient {
         });
 
         let mut client = Self {
+            desktop: None,
             persistent_side_chats: false,
             local_side_fork: false,
             stdin: Mutex::new(stdin),
@@ -255,6 +258,10 @@ impl CodexRpcClient {
             .await?;
         client.persistent_side_chats = side_chats::supported(&init);
         client.local_side_fork = side_chats::local_fork_supported(&init);
+        #[cfg(windows)]
+        if env::var_os("CODEX_BIN").is_none() {
+            client.desktop = desktop::wake_target(cmd.as_std().get_program(), &init);
+        }
         client.notify("initialized", json!({})).await?;
 
         Ok(Arc::new(client))
@@ -321,6 +328,7 @@ struct CodexAdapterState {
     bus: Arc<HubBus>,
     rpc: RwLock<Option<Arc<CodexRpcClient>>>,
     loaded_threads: Mutex<HashSet<String>>,
+    writers: Mutex<HashMap<String, std::sync::Weak<Mutex<()>>>>,
     running_threads: RwLock<HashSet<String>>,
     selections: RwLock<HashMap<String, options::Selection>>,
     applied_models: RwLock<HashMap<String, options::ModelChoice>>,
@@ -1312,6 +1320,7 @@ impl CodexAdapterState {
                 });
 
                 let mut start_params = serde_json::Map::new();
+                start_params.insert("config".into(), json!({"thread_unload_delay_secs":0}));
                 if let Some(wid) = &workspace_id {
                     if let Some((native, _)) = gstate.native_projects.iter().find(|(_, id)| *id == wid) {
                         start_params.insert("projectId".into(), json!(native));
@@ -1343,7 +1352,7 @@ impl CodexAdapterState {
                 }
 
                 if let Some(prompt) = initial_prompt {
-                    let _ = self.send_message_internal(&tid, &prompt, &[], false).await;
+                    self.send_message_internal(&tid, &prompt, &[], false).await?;
                 }
 
                 let overrides = self.workspace_overrides.read().await.clone();
@@ -1386,6 +1395,7 @@ impl CodexAdapterState {
                     .get("sessionId")
                     .and_then(|v| v.as_str())
                     .ok_or_else(|| "Missing sessionId".to_string())?;
+                let _writer = self.lock_writer(sid).await;
                 let _ = self
                     .rpc_call("thread/archive", json!({ "threadId": sid }))
                     .await?;
@@ -1416,6 +1426,7 @@ impl CodexAdapterState {
                     .get("title")
                     .and_then(|v| v.as_str())
                     .ok_or_else(|| "Missing title".to_string())?;
+                let _writer = self.lock_writer(sid).await;
                 let _ = self
                     .rpc_call("thread/name/set", json!({ "threadId": sid, "name": title }))
                     .await?;
@@ -1514,15 +1525,28 @@ impl CodexAdapterState {
         for f in files.iter().filter(|f| f["mediaType"].is_string()) {
             input.push(json!({"type":"localImage","path":f["path"]}));
         }
+        let _writer = self.lock_writer(thread_id).await;
+        let client = self.ensure_rpc().await?;
         let already_loaded = self.loaded_threads.lock().await.contains(thread_id);
-        if !already_loaded {
+        let selection = self.selections.read().await.get(thread_id).cloned();
+        let desktop = if confirm_desktop_settings || self.running_threads.read().await.contains(thread_id) {
+            None
+        } else {
+            client.desktop_route(thread_id, &self.bus.connections.mode(AGENT_ID), already_loaded).await?
+        };
+        // An existing desktop conversation needs no Hub writer unless the
+        // phone requested a settings change that the queue cannot carry.
+        let need_writer = desktop.is_none() || selection.is_some();
+        if !already_loaded && need_writer {
             // History is paged separately. Do not return the entire transcript before turn/start.
-            match self.rpc_call("thread/resume", json!({ "threadId": thread_id, "excludeTurns": true })).await {
+            match client.call("thread/resume", json!({ "threadId": thread_id, "excludeTurns": true,
+                "config":{"thread_unload_delay_secs":0} })).await {
                 Err(e) if queue::writer_conflict(thread_id, &e) => {
-                    return self.queue_for_writer(thread_id, input, confirm_desktop_settings).await;
+                    return self.queue_for_writer(&client, thread_id, input, confirm_desktop_settings).await;
                 }
                 Err(e) => return Err(e),
-                Ok(_) => {}
+                Ok(res) if res["thread"]["id"] == thread_id => {}
+                Ok(_) => return Err("无法核对 Codex 对话，未发送".into()),
             }
             self.loaded_threads
                 .lock()
@@ -1531,7 +1555,27 @@ impl CodexAdapterState {
         }
 
         if confirm_desktop_settings {
+            if !already_loaded {
+                self.release_if_idle(&client, thread_id).await;
+            }
             return Err("原客户端已释放对话，未发送。请核对手机选择的模型和权限后重新发送".into());
+        }
+
+        if let Some(link) = desktop {
+            if already_loaded || need_writer {
+                if let Err(error) = self.prepare_desktop(&client, thread_id, selection.as_ref()).await {
+                    self.release_if_idle(&client, thread_id).await;
+                    return Err(error);
+                }
+                // Verified settings are already durable, even if enqueue fails.
+                self.selections.write().await.remove(thread_id);
+            }
+            let receipt = self.queue_for_writer(&client, thread_id, input, false).await?;
+            if !client.wake(link).await {
+                self.bus.broadcast_global(&json!({"type":"session.error","agentId":AGENT_ID,
+                    "sessionId":thread_id,"message":"消息已排队，请在电脑打开原对话查看，避免重复发送"})).await;
+            }
+            return Ok(receipt);
         }
 
         // Emit immediate user message to subscribed mobile clients
@@ -1568,11 +1612,13 @@ impl CodexAdapterState {
             .await;
 
         let mut turn = json!({"threadId": thread_id, "input": input});
-        let selection = self.selections.read().await.get(thread_id).cloned();
         if let Some(s) = &selection {
             s.apply(&mut turn)?;
         }
-        self.rpc_call("turn/start", turn).await?;
+        if let Err(error) = self.rpc_call("turn/start", turn).await {
+            self.release_if_idle(&client, thread_id).await;
+            return Err(error);
+        }
         // Codex carries the overrides forward. Never reapply an old grant over later desktop changes.
         if let Some(accepted) = selection {
             if let Some(model) = &accepted.model {
@@ -1586,7 +1632,7 @@ impl CodexAdapterState {
         Ok(json!({"accepted":true}))
     }
 
-    async fn handle_notification(&self, method: &str, params: Value) {
+    async fn handle_notification(self: &Arc<Self>, method: &str, params: Value) {
         let tid = params
             .get("threadId")
             .and_then(|v| v.as_str())
@@ -1696,6 +1742,12 @@ impl CodexAdapterState {
                             },
                         )
                         .await;
+                    let state = Arc::downgrade(self);
+                    tokio::spawn(async move {
+                        if let Some(state) = state.upgrade() {
+                            state.release_idle(&tid).await;
+                        }
+                    });
                 }
             }
             "item/agentMessage/delta" => {
@@ -1846,6 +1898,7 @@ pub fn spawn_codex_adapter(bus: Arc<HubBus>) -> tokio::task::JoinHandle<()> {
             bus: Arc::clone(&bus),
             rpc: RwLock::new(Some(initial_rpc)),
             loaded_threads: Mutex::new(HashSet::new()),
+            writers: Mutex::default(),
             running_threads: RwLock::new(HashSet::new()),
             selections: RwLock::default(),
             applied_models: RwLock::default(),

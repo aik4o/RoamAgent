@@ -19,13 +19,14 @@ fn receipt(submitted: &Value, response: &Value) -> Result<Value, String> {
 impl CodexAdapterState {
     pub(super) async fn queue_for_writer(
         &self,
+        client: &CodexRpcClient,
         id: &str,
         input: Vec<Value>,
-        confirm_desktop_settings: bool,
+        settings_confirmed: bool,
     ) -> Result<Value, String> {
         // A queued submission inherits the writer's settings. Never drop a
         // pending model, reasoning effort or permission override silently.
-        if !confirm_desktop_settings && self.selections.read().await.contains_key(id) {
+        if !settings_confirmed && self.selections.read().await.contains_key(id) {
             return Err("CODEX_QUEUE_CONFIRM_SETTINGS".into());
         }
         let request = json!({
@@ -33,7 +34,6 @@ impl CodexAdapterState {
             "clientUserMessageId":uuid::Uuid::new_v4().to_string()
         });
         // The owner drains its own queue. A lost reply must not cause a second add.
-        let client = self.ensure_rpc().await?;
         let result = client.call("thread/queue/add", request.clone()).await.map_err(|e| {
             if e.contains("experimentalApi") || e.contains("not found") || e.contains("unknown method") {
                 "本机 Codex 不支持原对话排队，请更新 Codex 或在原客户端释放对话".to_owned()

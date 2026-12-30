@@ -231,6 +231,12 @@ impl CodexAdapterState {
             Some("active") => return Err("请等当前回复结束后再切换".into()),
             _ => return Ok(false),
         }
+        self.write_settings(&owner, id, choice).await
+    }
+
+    pub(super) async fn write_settings(
+        &self, owner: &CodexRpcClient, id: &str, choice: &Selection,
+    ) -> Result<bool, String> {
         let mut request = json!({"threadId":id});
         choice.apply(&mut request)?;
         if let Err(error) = owner.call("thread/settings/update", request).await {
@@ -298,6 +304,7 @@ impl CodexAdapterState {
                 "modelDeferred":true,"permissionDeferred":true
             }));
         }
+        let _writer = self.lock_writer(id).await;
         let session = self.connected_session(id).await;
         if id.is_empty() || (!self.loaded_threads.lock().await.contains(id) && session.is_none())
         {
