@@ -1,7 +1,7 @@
 name: agent_bridge_android
 description: "Unified Remote Agent Control Android Companion (DeepSeek Harness real-time bidirectional sync)"
 publish_to: 'none'
-version: 0.1.107+107
+version: 0.1.127+127
 
 environment:
   sdk: ^3.10.0
